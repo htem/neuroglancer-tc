@@ -16,6 +16,7 @@
 
 import "#src/layer/segmentation/style.css";
 import "#src/layer/segmentation/twig_capture.css";
+import "#src/layer/segmentation/twig_linkage.css";
 
 import type { CoordinateTransformSpecification } from "#src/coordinate_transform.js";
 import { emptyValidCoordinateSpace } from "#src/coordinate_transform.js";
@@ -36,6 +37,16 @@ import type { LoadedDataSubsource } from "#src/layer/layer_data_source.js";
 import { layerDataSourceSpecificationFromJson } from "#src/layer/layer_data_source.js";
 import * as json_keys from "#src/layer/segmentation/json_keys.js";
 import { registerLayerControls } from "#src/layer/segmentation/layer_controls.js";
+import {
+  TWIG_CAPTURE_JSON_KEY,
+  TwigCaptureState,
+  TwigCaptureTab,
+} from "#src/layer/segmentation/twig_capture_tab.js";
+import {
+  TWIG_LINKAGE_JSON_KEY,
+  TwigLinkageState,
+  TwigLinkageTab,
+} from "#src/layer/segmentation/twig_linkage_tab.js";
 import {
   MeshLayer,
   MeshSource,
@@ -73,11 +84,6 @@ import type {
   SegmentationGraphSource,
   SegmentationGraphSourceConnection,
 } from "#src/segmentation_graph/source.js";
-import {
-  TWIG_CAPTURE_JSON_KEY,
-  TwigCaptureState,
-  TwigCaptureTab,
-} from "#src/layer/segmentation/twig_capture_tab.js";
 import { SegmentationGraphSourceTab } from "#src/segmentation_graph/source.js";
 import { SharedDisjointUint64Sets } from "#src/shared_disjoint_sets.js";
 import { SharedWatchableValue } from "#src/shared_watchable_value.js";
@@ -629,6 +635,12 @@ const Base = UserLayerWithAnnotationsMixin(UserLayer);
 export class SegmentationUserLayer extends Base {
   /** Shareable Twig Capture state; see TwigCaptureState. */
   twigCapture = new TwigCaptureState();
+  /**
+   * Shareable Twig Linkage state. A SEPARATE object from twigCapture, under
+   * its own JSON key, because the two tabs read different result files and a
+   * shared key would make opening one of them silently retarget the other.
+   */
+  twigLinkage = new TwigLinkageState();
   sliceViewRenderScaleHistogram = new RenderScaleHistogram();
   sliceViewRenderScaleTarget = trackableRenderScaleTarget(1);
   codeVisible = new TrackableBoolean(true);
@@ -770,6 +782,19 @@ export class SegmentationUserLayer extends Base {
       label: "Twig Capture",
       order: -20,
       getter: () => new TwigCaptureTab(this),
+      hidden: hideGraphTab,
+    });
+    // Twig Linkage reviews orphan-first CHAINS (run_twigcapture_v2_orph.py):
+    // a walk outward from a seed fragment, where each hop attaches to the
+    // previous one rather than to the seed. It is a separate tab rather than
+    // a mode of Twig Capture because the unit of review differs -- a branch
+    // back to the seed, not a single pair -- and mixing the two would make
+    // every row ambiguous about what it is adjacent to.
+    this.twigLinkage.changed.add(this.specificationChanged.dispatch);
+    this.tabs.add("twigLinkage", {
+      label: "Twig Linkage",
+      order: -19,
+      getter: () => new TwigLinkageTab(this),
       hidden: hideGraphTab,
     });
     this.tabs.default = "rendering";
@@ -1034,6 +1059,7 @@ export class SegmentationUserLayer extends Base {
   restoreState(specification: any) {
     super.restoreState(specification);
     this.twigCapture.restoreState(specification[TWIG_CAPTURE_JSON_KEY]);
+    this.twigLinkage.restoreState(specification[TWIG_LINKAGE_JSON_KEY]);
     this.displayState.selectedAlpha.restoreState(
       specification[json_keys.SELECTED_ALPHA_JSON_KEY],
     );
@@ -1144,6 +1170,8 @@ export class SegmentationUserLayer extends Base {
     }
     const twig = this.twigCapture.toJSON();
     if (twig !== undefined) x[TWIG_CAPTURE_JSON_KEY] = twig;
+    const linkage = this.twigLinkage.toJSON();
+    if (linkage !== undefined) x[TWIG_LINKAGE_JSON_KEY] = linkage;
     x[json_keys.EQUIVALENCES_JSON_KEY] =
       this.displayState.originalSegmentationGroupState.localGraph.toJSON();
     if (linkedSegmentationGroup.root.value === this) {
