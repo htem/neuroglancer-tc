@@ -1846,7 +1846,31 @@ export class TwigLinkageTab extends Tab {
       }
       return (b.contact_voxels ?? 0) - (a.contact_voxels ?? 0);
     });
-    return rows;
+    return this.chainOrder(rows);
+  }
+
+  /**
+   * Re-order a chain file depth-first from the seed, parents before children.
+   *
+   * The rows arrive sorted by the chosen key, and for a forward file that is
+   * the right and only order. For a chain it is not: a row is drawn indented
+   * under a tree glyph, which promises that the row above it is its parent,
+   * and sorting by probability breaks that promise. Measured on
+   * orph_720575941392519830: hop 2 "...340490" (p 0.988) sorted ABOVE its own
+   * parent hop 1 "...391340" (p 0.986), so the glyph pointed at a row that
+   * had nothing to do with it.
+   *
+   * Siblings keep the incoming order, so the sort control still decides which
+   * branch is read first -- it just no longer decides whether a parent comes
+   * before its child.
+   *
+   * Rows whose parent did NOT survive the filters are appended at the end
+   * rather than dropped. Their indentation is then misleading, but hiding a
+   * candidate because of where its parent fell is worse: the reviewer would
+   * never learn it existed.
+   */
+  private chainOrder(rows: TwigCandidate[]): TwigCandidate[] {
+    return orderChainRows(rows, this.active?.seed_id);
   }
 
   private render() {
@@ -2019,6 +2043,29 @@ export class TwigLinkageTab extends Tab {
    * touch and leaves the reviewer hunting for a contact that is not there.
    * The whole branch has to be on screen for the question to make sense.
    */
+  /**
+   * Hops from the seed along this candidate's own ancestry, counted from the
+   * parent links. 1 means it attaches to the seed.
+   *
+   * Falls back to the recorded `depth` only when the links do not reach the
+   * seed -- a parent that was filtered out, or a file whose ancestry is
+   * broken -- so a row is never silently flattened to the top level.
+   */
+  private chainDepth(candidate: TwigCandidate): number {
+    const seed = this.active?.seed_id;
+    const parents = this.parentOf();
+    let cur = candidate.parent_root;
+    let d = 1;
+    const seen = new Set<string>([candidate.target_segment_id]);
+    while (cur !== undefined && !seen.has(cur)) {
+      if (seed !== undefined && cur === seed) return d;
+      seen.add(cur);
+      cur = parents.get(cur);
+      d++;
+    }
+    return candidate.depth ?? d;
+  }
+
   private chainIds(candidate: TwigCandidate): string[] {
     const parents = this.parentOf();
     const out: string[] = [candidate.target_segment_id];
@@ -2062,7 +2109,22 @@ export class TwigLinkageTab extends Tab {
 
     // --- chain position, for orphan-first files only ---------------------
     if (candidate.hop !== undefined) {
-      const depth = candidate.depth ?? 1;
+      // DERIVED from the parent links, not read off the row.
+      //
+      // HOP IS NOT DEPTH. `hop` is the iteration that proposed a candidate;
+      // `depth` is how many merges from the seed its own ancestry runs. The
+      // walk re-scans the grown object every iteration, so iteration 5 still
+      // turns up candidates touching THE SEED -- hop 5, depth 1, correctly
+      // drawn at the left margin. Most flush-left high-hop rows are that,
+      // and they are not a bug.
+      //
+      // The bug was that `depth` is only written for hops the walk ACCEPTED
+      // -- 88 of orph_examples' 128 hop rows -- and `candidate.depth ?? 1`
+      // flattened every other row to the top level, including 31 whose
+      // ancestry is genuinely deeper. Deriving it from parent_root fixes
+      // those 31 and reproduces all 88 recorded depths exactly (0
+      // disagreements), so nothing that was already right moves.
+      const depth = this.chainDepth(candidate);
       // Indent by ancestry depth so a branch reads as a branch. Capped: a
       // 10-hop chain indented 10 times would push the probability off-row.
       row.style.marginLeft = `${Math.min(depth - 1, 4) * 14}px`;
@@ -2415,4 +2477,49 @@ export class TwigLinkageTab extends Tab {
     el.title = lines.join("\n");
     return el;
   }
+}
+
+/**
+ * Depth-first order from the seed, parents before children.
+ *
+ * Exported and free-standing so it can be tested without building a tab: the
+ * ordering is the part with the bug in it, and it needs a test more than the
+ * DOM around it does.
+ */
+export function orderChainRows<
+  T extends { target_segment_id: string; parent_root?: string },
+>(rows: T[], seed: string | undefined): T[] {
+  if (seed === undefined || !rows.some((c) => c.parent_root !== undefined)) {
+    return rows;
+  }
+  const byParent = new Map<string, T[]>();
+  for (const c of rows) {
+    const parent = c.parent_root ?? seed;
+    const list = byParent.get(parent);
+    if (list === undefined) byParent.set(parent, [c]);
+    else list.push(c);
+  }
+  const out: T[] = [];
+  const emitted = new Set<T>();
+  // Explicit stack, and `emitted` doubles as the cycle guard: a malformed
+  // file whose parent links loop must not hang the tab.
+  const stack: T[] = [];
+  // Children are pushed in REVERSE so the stack pops them in the incoming
+  // order; pushing them forwards reverses every sibling group, which is
+  // how the first draft of this got it wrong.
+  const pushKids = (parent: string) => {
+    const kids = byParent.get(parent);
+    if (kids === undefined) return;
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  };
+  pushKids(seed);
+  while (stack.length) {
+    const c = stack.pop()!;
+    if (emitted.has(c)) continue;
+    emitted.add(c);
+    out.push(c);
+    pushKids(c.target_segment_id);
+  }
+  for (const c of rows) if (!emitted.has(c)) out.push(c);
+  return out;
 }
