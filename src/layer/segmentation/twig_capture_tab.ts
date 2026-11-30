@@ -62,6 +62,7 @@ import type {
 import {
   DecisionStore,
   decisionsAllowed,
+  foldDecision,
   isNotAMerge,
 } from "#src/layer/segmentation/twig_capture_decisions.js";
 import type {
@@ -773,6 +774,10 @@ export class TwigCaptureTab extends Tab {
   private proofreadScheduled = false;
   private proofreadFor = "";
   private proofreadFailed = false;
+  /** Cells recorded as new_neuron in twig_capture_decisions (any reviewer):
+   * counted as proofread. Loaded once per datastack; see proofreadMark. */
+  private newNeuronCells = new Set<string>();
+  private newNeuronCellsFor: string | undefined;
   /** A supervoxel of each queued root, to follow it if it is out of date. */
   private proofreadSv = new Map<string, string>();
   /** The result file of a queued neuron root, when no supervoxel is known. */
@@ -2412,7 +2417,36 @@ export class TwigCaptureTab extends Tab {
       this.proofread.clear();
       this.proofreadQueue.clear();
     }
+    if (this.newNeuronCellsFor !== datastack) {
+      this.newNeuronCellsFor = datastack;
+      this.newNeuronCells = new Set();
+      const store = this.decisionsAllowed() ? this.store(datastack) : undefined;
+      void store
+        ?.fetchNewNeuronCells()
+        .then((cells) => {
+          if (this.newNeuronCellsFor !== datastack || this.wasDisposed) return;
+          for (const c of cells) this.newNeuronCells.add(c);
+          this.render();
+        })
+        .catch(() => {}); // labels then fall back to the tables alone
+    }
     const mark = this.proofread.get(root);
+    // A cell someone recorded as a new neuron counts as proofread: it is a
+    // neuron of its own (and on its way into the table), so it should read
+    // that way, and "New neuron" on it again would be a duplicate.
+    if (
+      this.newNeuronCells.has(root) ||
+      (mark?.now !== undefined && this.newNeuronCells.has(mark.now))
+    ) {
+      const tables = proofreadTables(datastack);
+      const label =
+        (tables.length === 1 ? tables[0][1] : "proofread") + " (new neuron)";
+      return {
+        ...(mark ?? { current: true }),
+        labels: [...(mark?.labels ?? []), label],
+        current: true,
+      };
+    }
     if (mark !== undefined) return mark;
     this.proofreadQueue.add(root);
     if (sv) this.proofreadSv.set(root, sv);
@@ -2687,6 +2721,7 @@ export class TwigCaptureTab extends Tab {
     this.render();
     try {
       const id = await store.post(target, verdict, op);
+      if (verdict === "new_neuron" && cell) this.newNeuronCells.add(cell.root);
       const row: DecisionRow = {
         id,
         tag: verdict,
@@ -2697,10 +2732,11 @@ export class TwigCaptureTab extends Tab {
         created: Date.now(),
       };
       // Both views: the single-neuron map only if this is the neuron shown.
+      const cid = candidate.target_segment_id;
       if (this.isShown(result)) {
-        this.decisions.set(candidate.target_segment_id, row);
+        this.decisions.set(cid, foldDecision(this.decisions.get(cid), row));
       }
-      this.allDecisions.set(candidate.target_segment_id, row);
+      this.allDecisions.set(cid, foldDecision(this.allDecisions.get(cid), row));
       this.allDecisionsVersion++;
       return true;
     } catch (e) {
@@ -3383,6 +3419,7 @@ export class TwigCaptureTab extends Tab {
         },
         verdict,
       );
+      if (verdict === "new_neuron") this.newNeuronCells.add(p.root);
       const row: DecisionRow = {
         id,
         tag: verdict,
@@ -3390,8 +3427,15 @@ export class TwigCaptureTab extends Tab {
         tag2: `src=${src};cand=${p.root};cell=${p.root};side=sink`,
         created: Date.now(),
       };
-      this.decisions.set(this.cellOf(result).root, row);
-      this.allDecisions.set(p.root, row);
+      const cellRoot = this.cellOf(result).root;
+      this.decisions.set(
+        cellRoot,
+        foldDecision(this.decisions.get(cellRoot), row),
+      );
+      this.allDecisions.set(
+        p.root,
+        foldDecision(this.allDecisions.get(p.root), row),
+      );
       this.allDecisionsVersion++;
     } catch (e) {
       StatusMessage.showTemporaryMessage(
@@ -3991,7 +4035,8 @@ export class TwigCaptureTab extends Tab {
             "new_neuron",
             "split_needed",
           ].includes(this.review) &&
-          d?.tag !== this.review
+          d?.tag !== this.review &&
+          !(this.review === "new_neuron" && (d?.newNeuron?.length ?? 0) > 0)
         ) {
           return false;
         }
@@ -4624,6 +4669,15 @@ export class TwigCaptureTab extends Tab {
         `Recorded in CAVE as "${decided.tag}" (annotation ${decided.id}). ` +
         "Reviewing again adds a new row; the latest wins.";
       main.appendChild(chip);
+      if (decided.tag !== "new_neuron" && decided.newNeuron?.length) {
+        const nn = document.createElement("span");
+        nn.classList.add("neuroglancer-twig-capture-tag");
+        nn.textContent = "+ new neuron";
+        nn.title =
+          `Also marked new_neuron: ${decided.newNeuron.join(", ")}. A note ` +
+          "about that cell, kept beside the pair verdict.";
+        main.appendChild(nn);
+      }
     }
     row.appendChild(main);
 
@@ -4742,9 +4796,10 @@ export class TwigCaptureTab extends Tab {
           // A neuron under review is already a neuron; only an orphan side
           // can be newly found to be one.
           orph ? ["sink", "source"] : ["source"],
-          "is a whole neuron of its own: these two are not a merge, and that " +
-            "cell is a new neuron to add to the table (and to backbone " +
-            "proofread). Counts as a no_merge for training.",
+          "is a whole neuron of its own, to add to the table (and to " +
+            "backbone proofread). A note about that cell only: it says " +
+            "nothing about the pair, so Merge as well if the two belong " +
+            "together, or Not a merge if not. Counts as unsure for training.",
         ],
         [
           "split_needed",
@@ -4820,17 +4875,27 @@ export class TwigCaptureTab extends Tab {
             verdict === "new_neuron" &&
             mark !== undefined &&
             mark.labels.length > 0;
-          b.disabled = pending || joined || known;
-          b.title = joined
+          // New neuron is about the cell, so it stays open after a merge
+          // (the seed grown by this merge can still be a new neuron);
+          // Split needed is about judging the pair, which a merge settles.
+          const blockedByJoin = joined && verdict !== "new_neuron";
+          const already =
+            verdict === "new_neuron" &&
+            (decided?.newNeuron?.includes(root) ?? false);
+          if (already) b.textContent = "New neuron \u2713";
+          b.disabled = pending || blockedByJoin || known || already;
+          b.title = blockedByJoin
             ? "This candidate is already part of the neuron, so there is no " +
               "pair left to judge. Undo the merge first if it was wrong."
-            : known
-              ? `The ${role} (${mark!.now ?? root}) is already marked ` +
-                `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
-                "new neuron. If it should not join, use Not a merge."
-              : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
-                `row to twig_capture_decisions with cell=${root};side=${side}. ` +
-                "It does not change the segmentation.";
+            : already
+              ? `Already recorded: the ${role} (${root}) is a new neuron.`
+              : known
+                ? `The ${role} (${mark!.now ?? root}) is already marked ` +
+                  `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
+                  "new neuron. If it should not join, use Not a merge."
+                : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
+                  `row to twig_capture_decisions with cell=${root};side=${side}. ` +
+                  "It does not change the segmentation.";
           b.addEventListener("click", (event: MouseEvent) => {
             event.stopPropagation();
             void this.recordDecision(candidate, verdict, undefined, {

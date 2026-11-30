@@ -25,11 +25,15 @@
  *         result (run_twigcapture_v2_orph.py) the sink is the growing SEED and
  *         the source the candidate.
  *
- *         new_neuron    that cell is a whole neuron of its own, so the two
- *                       must not be merged. Training: a no_merge. Annotation:
- *                       a new cell for the dataset's table (and backbone
- *                       proofread) at that side's point. Neuron-first: only
- *                       the candidate can be it.
+ *         new_neuron    that cell is a whole neuron of its own: a new cell
+ *                       for the dataset's table (and backbone proofread) at
+ *                       that side's point. A note about the CELL, not a
+ *                       verdict on the pair: it combines with merge (a seed
+ *                       found to be a new neuron, and this candidate joined
+ *                       to it) or no_merge. Training: unsure, i.e. no label
+ *                       (twigcapture scripts/decision_tags.py, since
+ *                       2026-11-25). Neuron-first: only the candidate can be
+ *                       it.
  *         split_needed  that cell contains a false merge to resolve before
  *                       this pair can be judged. Either side. Training: left
  *                       out, like unsure. Not staged by Stage all.
@@ -139,10 +143,48 @@ export const SIDED_VERDICTS: readonly Verdict[] = [
   "split_needed",
 ];
 
-/** Verdicts that say "do not join these two": no_merge, and new_neuron (the
- * orphan is a neuron of its own, so it is also not part of this one). */
+/** Verdicts that say "do not join these two". Only no_merge: new_neuron is
+ * a note about one cell and combines with merge (see DecisionRow.newNeuron). */
 export function isNotAMerge(tag: string | undefined): boolean {
-  return tag === "no_merge" || tag === "new_neuron";
+  return tag === "no_merge";
+}
+
+/** The `cell=` root of a sided row's tag2, or "" if it has none. */
+export function cellOf(tag2: string): string {
+  return /(?:^|;)cell=(\d+)/.exec(tag2)?.[1] ?? "";
+}
+
+/**
+ * Fold one more row for the same candidate into what is known about it.
+ *
+ * The PAIR verdict (merge, no_merge, unsure, split_needed) is the latest
+ * such row -- by `created`, ties broken by `id` (see fetchRows). A
+ * new_neuron row never replaces it: it only adds its cell to `newNeuron`.
+ * It becomes the row's tag only while no pair verdict exists, so a pair
+ * marked "new neuron" alone still reads as reviewed.
+ */
+export function foldDecision(
+  prev: DecisionRow | undefined,
+  row: DecisionRow,
+): DecisionRow {
+  const marks = new Set(prev?.newNeuron ?? []);
+  if (row.tag === "new_neuron") {
+    const cell = cellOf(row.tag2);
+    if (cell) marks.add(cell);
+  }
+  for (const c of row.newNeuron ?? []) marks.add(c);
+  const newNeuron = marks.size > 0 ? [...marks] : undefined;
+  const later =
+    prev === undefined ||
+    row.created > prev.created ||
+    (row.created === prev.created && row.id > prev.id);
+  let base: DecisionRow;
+  if (prev === undefined) base = row;
+  else if (row.tag === "new_neuron") {
+    base = prev.tag === "new_neuron" && later ? row : prev;
+  } else if (prev.tag === "new_neuron") base = row;
+  else base = later ? row : prev;
+  return { ...base, newNeuron };
 }
 
 export interface DecisionRow {
@@ -152,6 +194,9 @@ export interface DecisionRow {
   cand: string;
   tag2: string;
   created: number;
+  /** Cells (roots at review) marked new_neuron on this candidate, by any
+   * row; kept alongside the pair verdict in `tag`. See foldDecision. */
+  newNeuron?: string[];
 }
 
 export interface DecisionTarget {
@@ -331,7 +376,8 @@ export class DecisionStore {
    * created table is not in any materialized version at all, and without
    * allow_missing_lookups the segmentation join 500s.
    *
-   * When a candidate has been reviewed more than once the LATEST row wins.
+   * When a candidate has been reviewed more than once the LATEST row wins;
+   * new_neuron rows are kept beside it (foldDecision).
    */
   async fetchForNeuron(rootId: string): Promise<Map<string, DecisionRow>> {
     // Built by hand, not JSON.stringify: rootId is above 2^53 and would be
@@ -347,6 +393,31 @@ export class DecisionStore {
    * One query: the tables hold tens of thousands of rows at most (Aedes,
    * 2026-11-20: ~27k).
    */
+  /**
+   * Every cell anyone has marked new_neuron, as root ids: the root at review
+   * (`cell=` in tag2) and the cell's root TODAY, read from the bound point
+   * of its side (pt for sink, pt2 for source), so a cell edited since still
+   * matches. Such a cell counts as proofread in the tab's labels.
+   */
+  async fetchNewNeuronCells(): Promise<Set<string>> {
+    const rows = await this.liveQuery(
+      TABLE,
+      new Date().toISOString(),
+      `,"filter_equal_dict":{"${TABLE}":{"tag":"new_neuron"}}`,
+    );
+    const out = new Set<string>();
+    for (const r of rows) {
+      const tag2 = String(r.tag2 ?? "");
+      const cell = cellOf(tag2);
+      if (cell) out.add(cell);
+      const now = /(?:^|;)side=source/.test(tag2)
+        ? r.pt2_root_id
+        : r.pt_root_id;
+      if (now != null && String(now) !== "0") out.add(String(now));
+    }
+    return out;
+  }
+
   async fetchAll(): Promise<Map<string, DecisionRow>> {
     return this.fetchRows("");
   }
@@ -438,12 +509,8 @@ export class DecisionStore {
       // WHOEVER BUILDS GROUND TRUTH FROM THIS TABLE MUST APPLY THE SAME RULE.
       // A candidate reviewed twice has two rows, and taking both yields
       // contradictory labels.
-      const prev = out.get(cand);
-      const newer =
-        prev === undefined ||
-        row.created > prev.created ||
-        (row.created === prev.created && row.id > prev.id);
-      if (newer) out.set(cand, row);
+      // new_neuron rows are folded in beside the pair verdict, not over it.
+      out.set(cand, foldDecision(out.get(cand), row));
     }
     return out;
   }
