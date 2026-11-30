@@ -45,7 +45,11 @@ import type { DecisionStore } from "#src/layer/segmentation/twig_capture_decisio
 export const PROOFREAD_TABLES: Record<string, readonly [string, string][]> = {
   brain_and_nerve_cord: [["backbone_proofread", "backbone proofread"]],
   kronauer_ant: [["backbone_proofread", "backbone proofread"]],
+  // FANC's cell-info table (neuron_information) carries no proofreading
+  // status; these tables do. proofreading_status_table_v0 is the Tuthill
+  // lab's older compilation, weaker than an explicit first pass.
   fanc_production_mar2021: [
+    ["proofreading_status_table_v0", "proofread (status v0)"],
     ["proofread_first_pass", "first-pass proofread"],
     ["proofread_second_pass", "second-pass proofread"],
   ],

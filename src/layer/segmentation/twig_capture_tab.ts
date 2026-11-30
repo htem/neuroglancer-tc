@@ -4523,13 +4523,24 @@ export class TwigCaptureTab extends Tab {
           const b = document.createElement("button");
           b.classList.add("neuroglancer-twig-capture-merge");
           b.textContent = pending ? "\u2026" : label;
-          b.disabled = pending || joined;
+          // A cell already in the proofreading table is already a neuron:
+          // "new neuron" would be a false label (and a no_merge for
+          // training that the table itself contradicts).
+          const known =
+            verdict === "new_neuron" &&
+            mark !== undefined &&
+            mark.labels.length > 0;
+          b.disabled = pending || joined || known;
           b.title = joined
             ? "This candidate is already part of the neuron, so there is no " +
               "pair left to judge. Undo the merge first if it was wrong."
-            : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
-              `row to twig_capture_decisions with cell=${root};side=${side}. ` +
-              "It does not change the segmentation.";
+            : known
+              ? `The ${role} (${mark!.now ?? root}) is already marked ` +
+                `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
+                "new neuron. If it should not join, use Not a merge."
+              : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
+                `row to twig_capture_decisions with cell=${root};side=${side}. ` +
+                "It does not change the segmentation.";
           b.addEventListener("click", (event: MouseEvent) => {
             event.stopPropagation();
             void this.recordDecision(candidate, verdict, undefined, {

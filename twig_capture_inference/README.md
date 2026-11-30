@@ -107,10 +107,11 @@ folder and re-run both scripts.
 
 **Proofread labels.** Beside **neuron …** and **candidate …** each row says
 whether that cell is marked as proofread in the dataset's CAVE tables
-(BANC and CRANTb `backbone_proofread`; FANC `proofread_first_pass` /
-`proofread_second_pass`), read live. "edited since" means it was marked on
+(BANC and CRANTb `backbone_proofread`; FANC `proofreading_status_table_v0`,
+`proofread_first_pass`, `proofread_second_pass`), read live. "edited since" means it was marked on
 an earlier version. A proofread **candidate** is shown in red: merging it
-joins two finished cells, which is rarely right. Aedes has no proofreading
+joins two finished cells, which is rarely right, and **New neuron** is
+disabled for a cell that is already proofread. Aedes has no proofreading
 table in CAVE, so it shows no label.
 
 Everything runs and is cached in your browser: the model is downloaded once,

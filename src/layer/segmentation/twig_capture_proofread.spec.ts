@@ -37,7 +37,7 @@ describe("twig_capture_proofread", () => {
     expect(proofreadTables("brain_and_nerve_cord").map(([t]) => t)).toEqual([
       "backbone_proofread",
     ]);
-    expect(proofreadTables("fanc_production_mar2021")).toHaveLength(2);
+    expect(proofreadTables("fanc_production_mar2021")).toHaveLength(3);
     expect(proofreadTables("wclee_aedes_brain")).toEqual([]);
     expect(proofreadTables(undefined)).toEqual([]);
   });
