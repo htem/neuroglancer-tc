@@ -1242,6 +1242,18 @@ export class SegmentationUserLayer extends Base {
         void this.twigSelector.predictFromHotkey(roots);
         break;
       }
+      case "twig-predict-visible": {
+        // Shift+T: every visible neuron of the selected layer, regardless of
+        // what is under the mouse.
+        if (this.manager.root.selectedLayer.layer?.layer !== this) break;
+        void this.twigSelector.predictFromHotkey(
+          [
+            ...this.displayState.segmentationGroupState.value.visibleSegments,
+          ].map(String),
+          "Shift+T",
+        );
+        break;
+      }
       case "select":
       case "star": {
         if (!this.pick.value) break;

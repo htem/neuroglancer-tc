@@ -96,7 +96,9 @@ folder and re-run both scripts.
    - **Add visible segments**;
    - paste root ids;
    - point at a neuron and press **Alt+T** (Option+T on a Mac). This queues
-     the neuron and starts the model.
+     the neuron and starts the model;
+   - press **Shift+T** to queue every neuron shown in the selected layer
+     and start the model.
 3. Press **Run**. Every queued neuron runs in turn, on the GPU (WebGPU)
    where there is one, otherwise on the CPU (slower, but it works).
 4. **Open in Twig Capture** shows the suggestions. To work on several

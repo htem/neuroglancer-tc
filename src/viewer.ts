@@ -1184,7 +1184,7 @@ export class Viewer extends RefCounted implements ViewerState {
       });
     }
 
-    for (const action of ["select", "star", "twig-predict"]) {
+    for (const action of ["select", "star", "twig-predict", "twig-predict-visible"]) {
       this.bindAction(action, () => {
         this.mouseState.updateUnconditionally();
         this.layerManager.invokeAction(action);

@@ -486,7 +486,7 @@ export class TwigSelectorState {
     const graph = this.graph();
     if (!dataset || !graph) {
       StatusMessage.showTemporaryMessage(
-        "Twig Selector: this layer is not a BANC, Aedes or CRANTb graphene layer.",
+        "Twig Selector: this layer is not a BANC, FANC, Aedes or CRANTb graphene layer.",
         5000,
       );
       return;
@@ -647,14 +647,14 @@ export class TwigSelectorState {
   }
 
   /**
-   * Alt+T: queue these roots and run. A run already going picks them up (it
+   * Alt+T / Shift+T: queue these roots and run. A run already going picks them up (it
    * walks the live queue); roots with a result at this level are shown done.
    */
-  async predictFromHotkey(roots: string[]) {
+  async predictFromHotkey(roots: string[], key = "Alt+T") {
     const ds = this.dataset();
     if (!ds) {
       StatusMessage.showTemporaryMessage(
-        "Twig Capture: Alt+T works on a BANC, Aedes or CRANTb graphene layer.",
+        `Twig Capture: ${key} works on a BANC, Aedes or CRANTb graphene layer.`,
         4000,
       );
       return;
@@ -662,7 +662,9 @@ export class TwigSelectorState {
     const wanted = roots.filter((r) => /^\d+$/.test(r) && r !== "0");
     if (wanted.length === 0) {
       StatusMessage.showTemporaryMessage(
-        "Twig Capture: point at a neuron (or show some) and press Alt+T.",
+        key === "Alt+T"
+          ? "Twig Capture: point at a neuron (or show some) and press Alt+T."
+          : `Twig Capture: show some neurons, then press ${key}.`,
         4000,
       );
       return;

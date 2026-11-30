@@ -196,6 +196,13 @@ const STATIC_COMMANDS: readonly BuiltinCommand[] = [
       "Twig Selector and run in-browser merge prediction on it.",
   },
   {
+    id: "twig-predict-visible",
+    label: "Twig Capture: Predict Merges for All Visible",
+    description:
+      "Queue every visible segment of the selected layer in the Twig " +
+      "Selector and run in-browser merge prediction on them.",
+  },
+  {
     id: "clear-segments",
     label: "Clear Selected Segments",
     description: "Deselect all currently selected segments.",
