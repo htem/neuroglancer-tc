@@ -84,6 +84,7 @@ import {
 import type { ProofreadMark } from "#src/layer/segmentation/twig_capture_proofread.js";
 import {
   fetchProofread,
+  isKnownCell,
   proofreadTables,
   proofreadText,
 } from "#src/layer/segmentation/twig_capture_proofread.js";
@@ -2431,23 +2432,23 @@ export class TwigCaptureTab extends Tab {
         .catch(() => {}); // labels then fall back to the tables alone
     }
     const mark = this.proofread.get(root);
-    // A cell someone recorded as a new neuron counts as proofread: it is a
-    // neuron of its own (and on its way into the table), so it should read
-    // that way, and "New neuron" on it again would be a duplicate.
-    if (
+    // A cell someone recorded as a new neuron reads "new neuron" until a
+    // proofreading table marks it (then the table's label wins), and
+    // "New neuron" on it again would be a duplicate.
+    const recorded =
       this.newNeuronCells.has(root) ||
-      (mark?.now !== undefined && this.newNeuronCells.has(mark.now))
-    ) {
-      const tables = proofreadTables(datastack);
-      const label =
-        (tables.length === 1 ? tables[0][1] : "proofread") + " (new neuron)";
-      return {
-        ...(mark ?? { current: true }),
-        labels: [...(mark?.labels ?? []), label],
-        current: true,
-      };
+      (mark?.now !== undefined && this.newNeuronCells.has(mark.now));
+    if (recorded && mark !== undefined) return { ...mark, newNeuron: true };
+    if (recorded && !this.proofreadQueue.has(root)) {
+      this.queueProofread(root, sv, file);
     }
+    if (recorded) return { labels: [], current: true, newNeuron: true };
     if (mark !== undefined) return mark;
+    this.queueProofread(root, sv, file);
+    return undefined;
+  }
+
+  private queueProofread(root: string, sv?: string, file?: string) {
     this.proofreadQueue.add(root);
     if (sv) this.proofreadSv.set(root, sv);
     else if (file) this.proofreadFile.set(root, file);
@@ -2455,7 +2456,6 @@ export class TwigCaptureTab extends Tab {
       this.proofreadScheduled = true;
       setTimeout(() => void this.loadProofread(), 0);
     }
-    return undefined;
   }
 
   /**
@@ -3322,7 +3322,7 @@ export class TwigCaptureTab extends Tab {
       const tag = document.createElement("span");
       tag.classList.add("neuroglancer-twig-capture-tag");
       tag.classList.add("neuroglancer-twig-capture-tag-proofread");
-      if (mark.labels.length > 0) {
+      if (isKnownCell(mark)) {
         tag.classList.add("neuroglancer-twig-capture-tag-proofread-yes");
       }
       tag.textContent = proofreadText(mark, this.listDataset());
@@ -3355,18 +3355,17 @@ export class TwigCaptureTab extends Tab {
         ]);
       }
       for (const [verdict, label, help] of verdicts) {
-        const known =
-          verdict === "new_neuron" &&
-          mark !== undefined &&
-          mark.labels.length > 0;
+        const known = verdict === "new_neuron" && isKnownCell(mark);
         const b = document.createElement("button");
         b.classList.add("neuroglancer-twig-capture-merge");
         b.textContent = pending ? "\u2026" : label;
         b.disabled = pending || known;
         b.title = known
-          ? `The ${role} is already marked ` +
-            `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
-            "new neuron."
+          ? mark!.labels.length === 0
+            ? `The ${role} is already recorded as a new neuron.`
+            : `The ${role} is already marked ` +
+              `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
+              "new neuron."
           : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
             "row to twig_capture_decisions about this cell alone (cand= its " +
             "root, side=sink, both points inside it). It does not change " +
@@ -4834,9 +4833,12 @@ export class TwigCaptureTab extends Tab {
           const tag = document.createElement("span");
           tag.classList.add("neuroglancer-twig-capture-tag");
           tag.classList.add("neuroglancer-twig-capture-tag-proofread");
-          if (mark.labels.length > 0) {
+          // Red only for a candidate still apart: once joined, its root is
+          // the neuron's, so the neuron's own status is not a warning.
+          const warn = role === "candidate" && !joined;
+          if (isKnownCell(mark)) {
             tag.classList.add(
-              role === "candidate"
+              warn
                 ? "neuroglancer-twig-capture-tag-warn"
                 : "neuroglancer-twig-capture-tag-proofread-yes",
             );
@@ -4853,12 +4855,15 @@ export class TwigCaptureTab extends Tab {
               ? "This root id has been edited since inference, so its " +
                 "status cannot be read under it."
               : mark.labels.length === 0
-                ? "No proofreading mark on this root."
+                ? mark.newNeuron
+                  ? "Recorded as a new neuron in twig_capture_decisions; not " +
+                    "yet in a proofreading table."
+                  : "No proofreading mark on this root."
                 : (mark.current
                     ? "Marked on this exact root."
                     : "Marked on an earlier version; the cell has been " +
                       "edited since.") +
-                  (role === "candidate"
+                  (warn
                     ? " The candidate is a proofread cell: merging joins two " +
                       "finished cells, which is rarely right."
                     : ""));
@@ -4871,10 +4876,7 @@ export class TwigCaptureTab extends Tab {
           // A cell already in the proofreading table is already a neuron:
           // "new neuron" would be a false label (and a no_merge for
           // training that the table itself contradicts).
-          const known =
-            verdict === "new_neuron" &&
-            mark !== undefined &&
-            mark.labels.length > 0;
+          const known = verdict === "new_neuron" && isKnownCell(mark);
           // New neuron is about the cell, so it stays open after a merge
           // (the seed grown by this merge can still be a new neuron);
           // Split needed is about judging the pair, which a merge settles.
@@ -4889,13 +4891,16 @@ export class TwigCaptureTab extends Tab {
               "pair left to judge. Undo the merge first if it was wrong."
             : already
               ? `Already recorded: the ${role} (${root}) is a new neuron.`
-              : known
-                ? `The ${role} (${mark!.now ?? root}) is already marked ` +
-                  `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
-                  "new neuron. If it should not join, use Not a merge."
-                : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
-                  `row to twig_capture_decisions with cell=${root};side=${side}. ` +
-                  "It does not change the segmentation.";
+              : known && mark!.labels.length === 0
+                ? `The ${role} (${mark!.now ?? root}) is already recorded ` +
+                  "as a new neuron."
+                : known
+                  ? `The ${role} (${mark!.now ?? root}) is already marked ` +
+                    `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
+                    "new neuron. If it should not join, use Not a merge."
+                  : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
+                    `row to twig_capture_decisions with cell=${root};side=${side}. ` +
+                    "It does not change the segmentation.";
           b.addEventListener("click", (event: MouseEvent) => {
             event.stopPropagation();
             void this.recordDecision(candidate, verdict, undefined, {

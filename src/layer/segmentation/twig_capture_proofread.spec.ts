@@ -17,6 +17,7 @@
 import { describe, expect, it } from "vitest";
 import type { ProofreadMark } from "#src/layer/segmentation/twig_capture_proofread.js";
 import {
+  isKnownCell,
   applyRow,
   outdatedRoots,
   proofreadTables,
@@ -122,5 +123,29 @@ describe("twig_capture_proofread", () => {
       "not proofread",
     );
     expect(m.has(B)).toBe(false);
+  });
+});
+
+describe("recorded new neurons", () => {
+  it('read "new neuron" only while no table marks them', () => {
+    expect(
+      proofreadText(
+        { labels: [], current: true, newNeuron: true },
+        "brain_and_nerve_cord",
+      ),
+    ).toBe("new neuron");
+    expect(
+      proofreadText(
+        { labels: ["backbone proofread"], current: true, newNeuron: true },
+        "brain_and_nerve_cord",
+      ),
+    ).toBe("backbone proofread");
+  });
+  it("count as known cells", () => {
+    expect(isKnownCell({ labels: [], current: true, newNeuron: true })).toBe(
+      true,
+    );
+    expect(isKnownCell({ labels: [], current: true })).toBe(false);
+    expect(isKnownCell(undefined)).toBe(false);
   });
 });

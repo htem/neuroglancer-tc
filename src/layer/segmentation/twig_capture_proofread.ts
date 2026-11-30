@@ -64,6 +64,11 @@ export function proofreadTables(
 export interface ProofreadMark {
   /** Labels of the tables that mark this root, e.g. ["first pass"]. */
   labels: string[];
+  /**
+   * Recorded as new_neuron in twig_capture_decisions. Shown as "new neuron"
+   * only while no proofreading table marks it; once one does, its label wins.
+   */
+  newNeuron?: boolean;
   /** Some mark was made on this very root (valid_id == root). */
   current: boolean;
   /**
@@ -149,9 +154,15 @@ export function applyRow(
  * Short text for a mark, naming what was checked: "backbone proofread",
  * "not backbone proofread", "second-pass proofread (edited since)".
  */
+/** Proofread by a table, or recorded as a new neuron: a cell of its own. */
+export function isKnownCell(mark: ProofreadMark | undefined): boolean {
+  return mark !== undefined && (mark.labels.length > 0 || !!mark.newNeuron);
+}
+
 export function proofreadText(mark: ProofreadMark, datastack?: string): string {
   if (mark.outdated && mark.now === undefined) return "root out of date";
   if (mark.labels.length === 0) {
+    if (mark.newNeuron) return "new neuron";
     const all = proofreadTables(datastack).map(([, label]) => label);
     return all.length === 1 ? `not ${all[0]}` : "not proofread";
   }
