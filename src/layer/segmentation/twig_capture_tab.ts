@@ -4496,7 +4496,7 @@ export class TwigCaptureTab extends Tab {
                 : "neuroglancer-twig-capture-tag-proofread-yes",
             );
           }
-          tag.textContent = proofreadText(mark);
+          tag.textContent = proofreadText(mark, this.listDataset());
           tag.title =
             `From CAVE ${proofreadTables(this.listDataset())
               .map(([t]) => t)

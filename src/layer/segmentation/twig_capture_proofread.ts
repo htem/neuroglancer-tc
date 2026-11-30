@@ -38,13 +38,16 @@
 
 import type { DecisionStore } from "#src/layer/segmentation/twig_capture_decisions.js";
 
-/** Datastack -> [table, label] pairs, strongest last. */
+/**
+ * Where each project records proofreading: datastack -> [CAVE table, what a
+ * mark in it means], weakest first. Add a project here to give it labels.
+ */
 export const PROOFREAD_TABLES: Record<string, readonly [string, string][]> = {
-  brain_and_nerve_cord: [["backbone_proofread", "backbone"]],
-  kronauer_ant: [["backbone_proofread", "backbone"]],
+  brain_and_nerve_cord: [["backbone_proofread", "backbone proofread"]],
+  kronauer_ant: [["backbone_proofread", "backbone proofread"]],
   fanc_production_mar2021: [
-    ["proofread_first_pass", "first pass"],
-    ["proofread_second_pass", "second pass"],
+    ["proofread_first_pass", "first-pass proofread"],
+    ["proofread_second_pass", "second-pass proofread"],
   ],
 };
 
@@ -138,12 +141,20 @@ export function applyRow(
   }
 }
 
-/** Short text for a mark: "proofread: backbone", "not proofread". */
-export function proofreadText(mark: ProofreadMark): string {
+/**
+ * Short text for a mark, naming what was checked: "backbone proofread",
+ * "not backbone proofread", "second-pass proofread (edited since)".
+ */
+export function proofreadText(mark: ProofreadMark, datastack?: string): string {
   if (mark.outdated && mark.now === undefined) return "root out of date";
-  if (mark.labels.length === 0) return "not proofread";
-  return (
-    `proofread: ${mark.labels.join(", ")}` +
-    (mark.current ? "" : " (edited since)")
-  );
+  if (mark.labels.length === 0) {
+    const all = proofreadTables(datastack).map(([, label]) => label);
+    return all.length === 1 ? `not ${all[0]}` : "not proofread";
+  }
+  // The strongest mark says the most; a weaker one under it adds nothing.
+  const order = proofreadTables(datastack).map(([, label]) => label);
+  const best = [...mark.labels].sort(
+    (a, b) => order.indexOf(b) - order.indexOf(a),
+  )[0];
+  return best + (mark.current ? "" : " (edited since)");
 }

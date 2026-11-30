@@ -44,22 +44,36 @@ describe("twig_capture_proofread", () => {
 
   it("reads a mark on this exact root as current", () => {
     const m = blank(A);
-    applyRow(m, { pt_root_id: A, valid_id: A, proofread: true }, "backbone");
-    expect(proofreadText(m.get(A)!)).toBe("proofread: backbone");
+    applyRow(
+      m,
+      { pt_root_id: A, valid_id: A, proofread: true },
+      "backbone proofread",
+    );
+    expect(proofreadText(m.get(A)!, "brain_and_nerve_cord")).toBe(
+      "backbone proofread",
+    );
   });
 
   it("flags a mark made on an earlier version", () => {
     const m = blank(B);
-    applyRow(m, { pt_root_id: B, valid_id: A, proofread: true }, "backbone");
-    expect(proofreadText(m.get(B)!)).toBe("proofread: backbone (edited since)");
+    applyRow(
+      m,
+      { pt_root_id: B, valid_id: A, proofread: true },
+      "backbone proofread",
+    );
+    expect(proofreadText(m.get(B)!, "brain_and_nerve_cord")).toBe(
+      "backbone proofread (edited since)",
+    );
   });
 
   it("any current mark wins over an old one, and labels accumulate", () => {
     const m = blank(B);
-    applyRow(m, { pt_root_id: B, valid_id: A }, "first pass");
-    applyRow(m, { pt_root_id: B, valid_id: B }, "second pass");
-    applyRow(m, { pt_root_id: B, valid_id: B }, "second pass");
-    expect(proofreadText(m.get(B)!)).toBe("proofread: first pass, second pass");
+    applyRow(m, { pt_root_id: B, valid_id: A }, "first-pass proofread");
+    applyRow(m, { pt_root_id: B, valid_id: B }, "second-pass proofread");
+    applyRow(m, { pt_root_id: B, valid_id: B }, "second-pass proofread");
+    expect(proofreadText(m.get(B)!, "fanc_production_mar2021")).toBe(
+      "second-pass proofread",
+    );
   });
 
   it("reads CAVE's out-of-date root error", () => {
@@ -78,17 +92,35 @@ describe("twig_capture_proofread", () => {
 
   it("treats Postgres text 'f' as not proofread", () => {
     const m = blank(A);
-    applyRow(m, { pt_root_id: A, valid_id: A, proofread: "f" }, "backbone");
-    expect(proofreadText(m.get(A)!)).toBe("not proofread");
-    applyRow(m, { pt_root_id: A, valid_id: A, proofread: "t" }, "backbone");
-    expect(proofreadText(m.get(A)!)).toBe("proofread: backbone");
+    applyRow(
+      m,
+      { pt_root_id: A, valid_id: A, proofread: "f" },
+      "backbone proofread",
+    );
+    expect(proofreadText(m.get(A)!, "brain_and_nerve_cord")).toBe(
+      "not backbone proofread",
+    );
+    applyRow(
+      m,
+      { pt_root_id: A, valid_id: A, proofread: "t" },
+      "backbone proofread",
+    );
+    expect(proofreadText(m.get(A)!, "brain_and_nerve_cord")).toBe(
+      "backbone proofread",
+    );
   });
 
   it("ignores proofread=false rows and roots it was not asked about", () => {
     const m = blank(A);
-    applyRow(m, { pt_root_id: A, valid_id: A, proofread: false }, "backbone");
-    applyRow(m, { pt_root_id: B, valid_id: B }, "backbone");
-    expect(proofreadText(m.get(A)!)).toBe("not proofread");
+    applyRow(
+      m,
+      { pt_root_id: A, valid_id: A, proofread: false },
+      "backbone proofread",
+    );
+    applyRow(m, { pt_root_id: B, valid_id: B }, "backbone proofread");
+    expect(proofreadText(m.get(A)!, "fanc_production_mar2021")).toBe(
+      "not proofread",
+    );
     expect(m.has(B)).toBe(false);
   });
 });
