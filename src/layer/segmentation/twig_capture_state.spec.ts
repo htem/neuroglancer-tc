@@ -46,8 +46,17 @@ describe("TwigCaptureState legacy links", () => {
     expect(s.mito).toBe("hide");
   });
 
-  it("defaults review to any for a link that predates it", () => {
-    expect(restored({ hideMito: true }).review).toBe("any");
+  it("defaults review to not reviewed, including for older links", () => {
+    expect(restored({ hideMito: true }).review).toBe("none");
+    expect(new TwigCaptureState().review).toBe("none");
+  });
+
+  it("keeps an explicit review: any in the link", () => {
+    const s = new TwigCaptureState();
+    s.review = "any";
+    expect(s.toJSON()).toEqual({ review: "any" });
+    expect(restored({ review: "any" }).review).toBe("any");
+    expect(new TwigCaptureState().toJSON()).toBeUndefined();
   });
 
   it("prefers the new key when both somehow appear", () => {
@@ -57,7 +66,7 @@ describe("TwigCaptureState legacy links", () => {
   it("ignores junk rather than throwing", () => {
     // A restoreState that throws takes the whole viewer down, not one tab.
     expect(restored({ mito: "nonsense", review: 7 }).mito).toBe("any");
-    expect(restored({ mito: "nonsense", review: 7 }).review).toBe("any");
+    expect(restored({ mito: "nonsense", review: 7 }).review).toBe("none");
     expect(() => restored(null)).not.toThrow();
     expect(() => restored("a string")).not.toThrow();
   });

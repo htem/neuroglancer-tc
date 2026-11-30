@@ -164,8 +164,12 @@ export class TwigCaptureState {
   mito = "any";
   /** "any" | "hide" | "only": rows found only through --contact_gap. */
   gap = "any";
-  /** "any" | "none" | "done" | or one of the verdicts. */
-  review = "any";
+  /**
+   * "any" | "none" | "done" | or one of the verdicts. Defaults to "none"
+   * (not reviewed): a reviewer opening a neuron wants what is left to do,
+   * not rows someone has already judged.
+   */
+  review = "none";
   sortKey = "prob";
   /** SeaTable neuron filters: field -> value; absent means any. */
   neuron: NeuronFilters = {};
@@ -182,7 +186,7 @@ export class TwigCaptureState {
     if (this.probOp !== ">=") x.probOp = this.probOp;
     if (this.mito !== "any") x.mito = this.mito;
     if (this.gap !== "any") x.gap = this.gap;
-    if (this.review !== "any") x.review = this.review;
+    if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "prob") x.sortKey = this.sortKey;
     if (hasNeuronFilters(this.neuron)) {
       const n: { [k: string]: string } = {};
@@ -225,7 +229,7 @@ export class TwigCaptureState {
       "split_needed",
     ].includes(o.review)
       ? o.review
-      : "any";
+      : "none";
     if (["prob", "size", "contact", "synapses"].includes(o.sortKey))
       this.sortKey = o.sortKey;
     // Only known fields with string values; anything else is dropped.
@@ -844,7 +848,7 @@ export class TwigCaptureTab extends Tab {
   private probOp: ">=" | "<=" = ">=";
   private mito = "any";
   private gap = "any";
-  private review = "any";
+  private review = "none";
   private sortKey: "prob" | "size" | "contact" | "synapses" = "prob";
 
   /**
@@ -2057,7 +2061,10 @@ export class TwigCaptureTab extends Tab {
     if (this.gapSelect !== undefined) this.gapSelect.value = this.gap;
     if (this.probOpSelect !== undefined) this.probOpSelect.value = this.probOp;
     if (this.reviewSelect !== undefined) {
-      this.reviewSelect.value = this.review;
+      // With no decisions to filter on the filter is skipped (see
+      // filterAndSort), so show "any" rather than a "not reviewed" that is
+      // not being applied.
+      this.reviewSelect.value = this.decisionsAllowed() ? this.review : "any";
       this.reviewSelect.disabled = !this.decisionsAllowed();
     }
   }
