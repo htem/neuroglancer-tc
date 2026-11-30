@@ -52,10 +52,11 @@ export function getDefaultGlobalBindings() {
     map.set("keyc", "tool-C");
     map.set("keyf", "tool-F");
 
-    // Shift+T: every visible neuron into the Twig Selector, and run. Takes
+    // T / Shift+T: every visible neuron into the Twig Selector, and run. Takes
     // plain Shift+T from the tool slots above (no link here binds a tool to
     // T); Alt/Control+Shift+T remain tool keys.
     map.set("shift+keyt", "twig-predict-visible");
+    map.set("keyt", "twig-predict-visible");
 
     map.set("keyn", "add-layer");
     map.set("keyh", "help");
