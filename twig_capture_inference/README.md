@@ -122,6 +122,14 @@ joins two finished cells, which is rarely right, and **New neuron** is
 disabled for a cell that is already proofread. Aedes has no proofreading
 table in CAVE, so it shows no label.
 
+**Review while it runs.** As soon as a running neuron has found something,
+its row offers **Open so far**. Twig Capture lists it as **[running]**,
+says how many regions are done, and says "more found, press Refresh" when
+there is more; **Refresh** adds it without losing your place, merges or
+verdicts. If the run is stopped or fails, what it found stays, marked
+**[stopped]**; it never counts as a finished result, so the neuron is run
+again next time.
+
 Everything runs and is cached in your browser: the model is downloaded once,
 and results survive a reload. Verdicts are still recorded in the dataset's
 `twig_capture_decisions` CAVE table, as for cluster results.

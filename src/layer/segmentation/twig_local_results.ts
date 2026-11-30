@@ -153,10 +153,15 @@ export class LocalTwigResults {
     return this.results.find((r) => r.name === name);
   }
 
-  /** Latest result for a root in a dataset, if any. */
-  forRoot(rootId: string, dataset?: string) {
+  /**
+   * Latest result for a root in a dataset, if any. A partial one (a run
+   * still going, or stopped) only with `partial`: it must never count as a
+   * finished result that makes a re-run unnecessary.
+   */
+  forRoot(rootId: string, dataset?: string, partial = false) {
     for (let i = this.results.length - 1; i >= 0; --i) {
       const r = this.results[i];
+      if (r.partial === true && !partial) continue;
       if (
         r.root_id === rootId &&
         (dataset === undefined || r.dataset === dataset)
@@ -172,6 +177,22 @@ export class LocalTwigResults {
     else this.results.push(result);
     if (open) this.pendingOpen = result.name;
     void idbPut(RESULTS, result.name, result);
+    this.changed.dispatch();
+  }
+
+  /**
+   * The suggestions so far of a run still going (runTwigCapture onPartial).
+   * Kept in memory only, not in IndexedDB: the finished result, under the
+   * same name, replaces it and is the one persisted.
+   */
+  setPartial(result: LocalResultJson) {
+    const i = this.results.findIndex((r) => r.name === result.name);
+    if (i >= 0) {
+      if (this.results[i].partial !== true) return; // finished already
+      this.results[i] = result;
+    } else {
+      this.results.push(result);
+    }
     this.changed.dispatch();
   }
 

@@ -484,6 +484,15 @@ interface TwigResult {
   /** Product along the ancestry of the cell reached -- NOT over all merges. */
   path_probability?: number | null;
   path_to_cell?: string[];
+  // --- in-browser runs still going --------------------------------------
+  /** The suggestions so far of a Twig Selector run that has not finished. */
+  partial?: boolean;
+  /** A partial result whose run was stopped or failed: it will not grow. */
+  stopped?: boolean;
+  binned_regions_searched?: number;
+  binned_regions_total?: number;
+  /** The store's object this was parsed from, to tell when it is stale. */
+  source?: unknown;
 }
 
 /** One list of the candidates of several neurons' results. */
@@ -546,6 +555,10 @@ function parseResultObject(name: string, obj: any): TwigResult {
     path_to_cell: Array.isArray(obj.path_to_cell)
       ? (obj.path_to_cell as string[])
       : undefined,
+    partial: obj.partial === true ? true : undefined,
+    stopped: obj.stopped === true ? true : undefined,
+    binned_regions_searched: obj.binned_regions_searched,
+    binned_regions_total: obj.binned_regions_total,
   };
 }
 
@@ -937,10 +950,13 @@ export class TwigCaptureTab extends Tab {
       "Re-resolve every listed candidate against the live graph and flag any " +
       "that are already part of this neuron. Does not recompute contact, " +
       "enclosure or EM -- those come from the inference run.";
-    this.refreshButton.addEventListener(
-      "click",
-      () => void this.refreshAgainstGraph(),
-    );
+    this.refreshButton.addEventListener("click", () => {
+      // An in-browser result can have moved on since it was opened: a run
+      // still going adds suggestions, and its finished result replaces the
+      // partial one. Take the newest copy first, then re-check the graph.
+      this.reloadLocalActive();
+      void this.refreshAgainstGraph();
+    });
     countRow.appendChild(this.refreshButton);
     // BULK MERGING, IN TWO DELIBERATE STEPS, ONE NEURON AT A TIME.
     //
@@ -1866,6 +1882,7 @@ export class TwigCaptureTab extends Tab {
       const existing = this.results.find((r) => r.name === json.name);
       if (existing && json.name !== want) continue;
       const result = parseResultObject(json.name, json as LocalResultJson);
+      result.source = json;
       if (json.name === want) {
         this.addResult(result);
         this.publish();
@@ -1887,6 +1904,25 @@ export class TwigCaptureTab extends Tab {
       }
     }
     this.render();
+  }
+
+  /**
+   * Replace the open in-browser result with the store's newest copy, if it
+   * has changed (more suggestions from a run still going, or the finished
+   * result). Merge state and verdicts carry over: they are keyed by file
+   * and candidate id, and browser candidate ids are segment ids.
+   */
+  private reloadLocalActive(): boolean {
+    const a = this.active;
+    if (a === undefined || a.members !== undefined) return false;
+    if (!a.name.startsWith(LOCAL_RESULT_PREFIX)) return false;
+    const json = this.layer.localTwigResults.get(a.name);
+    if (json === undefined || json === a.source) return false;
+    const result = parseResultObject(json.name, json as LocalResultJson);
+    result.source = json;
+    this.addResult(result);
+    this.publish();
+    return true;
   }
 
   private async loadUrl(url: string) {
@@ -4021,7 +4057,13 @@ export class TwigCaptureTab extends Tab {
       const option = document.createElement("option");
       option.textContent =
         `${result.root_id}  (${result.candidates.length})` +
-        (result.name.startsWith(LOCAL_RESULT_PREFIX) ? "  [this browser]" : "");
+        (result.partial
+          ? result.stopped
+            ? "  [stopped]"
+            : "  [running]"
+          : result.name.startsWith(LOCAL_RESULT_PREFIX)
+            ? "  [this browser]"
+            : "");
       option.title = result.name;
       this.fileSelect.appendChild(option);
     }
@@ -4064,6 +4106,20 @@ export class TwigCaptureTab extends Tab {
       }
       bits.push(
         `${result.n_merges ?? 0} merge(s) over ${result.n_hops ?? 0} hop(s)`,
+      );
+    }
+    if (result.partial) {
+      const total = result.binned_regions_total;
+      const fresh =
+        this.layer.localTwigResults.get(result.name) !== result.source;
+      const regions =
+        `${result.binned_regions_searched ?? "?"}` +
+        `${total ? `/${total}` : ""} regions`;
+      bits.push(
+        result.stopped
+          ? `stopped after ${regions}: incomplete`
+          : `still running (${regions})` +
+              (fresh ? ": more found, press Refresh" : ""),
       );
     }
     const annot = this.neuronMeta?.neurons.get(result.root_id);

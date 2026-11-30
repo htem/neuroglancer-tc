@@ -64,6 +64,13 @@ export interface GraphAccess {
 }
 
 export interface RunOptions {
+  /**
+   * The suggestions so far, while the run goes on: called every few seconds
+   * when more have been found, with a result of the same name the final one
+   * will have, marked `partial: true`. Twig Capture lists it, and its
+   * Refresh button picks up the newer copies.
+   */
+  onPartial?: (partial: LocalResultJson) => void;
   /** Region cap per level. */
   maxRegions: number;
   /**
@@ -381,6 +388,9 @@ function unpackPatch(b: Uint8Array): Float32Array {
   return x;
 }
 
+/** How often a run hands Twig Capture its suggestions so far (ms). */
+const PARTIAL_EVERY_MS = 5000;
+
 async function pool<T>(items: T[], n: number, f: (t: T) => Promise<void>) {
   let i = 0;
   await Promise.all(
@@ -417,6 +427,9 @@ export async function runTwigCapture(
   const ds = ctx.dataset;
   const { svNm, binNm, zRes, emPerSv } = gridOf(ds);
   const t0 = performance.now();
+  // One name for the whole run, so the partial copies and the final result
+  // replace each other rather than piling up.
+  const runName = `browser_${root}_${stamp(new Date())}.json`;
   const prog: Progress = {
     phase: "L2 graph",
     done: 0,
@@ -480,6 +493,67 @@ export async function runTwigCapture(
     if (!gap) return list;
     const touching = list.filter((x) => !x.gap);
     return touching.length && gapMode === "nontouching" ? touching : list;
+  };
+  // Result rows from the pairs scored so far. Ids are the segment id, not
+  // a rank: a partial result is refreshed as more are found, and a rank
+  // would move under rows already merged or judged.
+  const buildCandidates = () =>
+    [...best.entries()]
+      .filter(([, b]) => b.p > P.reportThreshold)
+      .sort(([, a], [, b]) => a.row.hop - b.row.hop || b.p - a.p)
+      .map(([seg, b]) => {
+        const { _emCentre, _reject, ...row } = b.row;
+        _emCentre;
+        _reject;
+        return {
+          id: `cand_${seg}`,
+          ...row,
+          confidence: +b.p.toFixed(3),
+          prob_merge: +b.p.toFixed(4),
+          pred_local: +b.p.toFixed(2),
+          pred_context: null,
+          contact_sites_found: b.found,
+          contact_sites_scored: b.scored,
+          synapses_local: null,
+          synapses_wide: null,
+          cand_synapses_total: null,
+          description:
+            `browser: max over ${b.scored} site(s)` +
+            (b.row.hop > 1 ? `; level ${b.row.hop}` : ""),
+        };
+      });
+  let lastPartialAt = 0;
+  let lastPartialFound = 0;
+  // At most every PARTIAL_EVERY_MS, and only when more have been found.
+  const emitPartial = () => {
+    if (opts.onPartial === undefined || prog.found === lastPartialFound) return;
+    const now = performance.now();
+    if (now - lastPartialAt < PARTIAL_EVERY_MS) return;
+    lastPartialAt = now;
+    lastPartialFound = prog.found;
+    const candidates = buildCandidates();
+    opts.onPartial({
+      name: runName,
+      root_id: root,
+      requested_root_id: root,
+      timestamp: new Date().toISOString(),
+      dataset: ds.datastack,
+      mode: "browser",
+      partial: true,
+      models_used: `local (in-browser, ${model.backend})`,
+      local_model: opts.modelUrl,
+      connectivity: 3,
+      contact_gap_voxels: gap,
+      contact_gap_mode: gapMode,
+      decision_rule: "raw_local_prob",
+      merge_threshold: P.reportThreshold,
+      level: opts.level,
+      chain_threshold: opts.chainThreshold,
+      binned_regions_searched: regionsSearched,
+      binned_regions_total: regionsTotal,
+      candidate_count: candidates.length,
+      candidates,
+    });
   };
   const applySite = (b: SiteBuilt, p: number, hop: number, found: number) => {
     let list = pairSites.get(b.pair);
@@ -1105,6 +1179,7 @@ export async function runTwigCapture(
               (b) => b.p > P.reportThreshold,
             ).length;
             report();
+            emitPartial();
           } catch (e) {
             // As a region whose scoring failed before: counted, logged, and
             // the run goes on. A cancel stops the run when drained.
@@ -1284,33 +1359,10 @@ export async function runTwigCapture(
   }
 
   // 10. Result JSON, schema of run_twigcapture_v2.py.
-  const rows = [...best.values()]
-    .filter((b) => b.p > P.reportThreshold)
-    .sort((a, b) => a.row.hop - b.row.hop || b.p - a.p);
-  const candidates = rows.map((b, i) => {
-    const { _emCentre, _reject, ...row } = b.row;
-    _emCentre;
-    _reject;
-    return {
-      id: `cand_${i}`,
-      ...row,
-      confidence: +b.p.toFixed(3),
-      prob_merge: +b.p.toFixed(4),
-      pred_local: +b.p.toFixed(2),
-      pred_context: null,
-      contact_sites_found: b.found,
-      contact_sites_scored: b.scored,
-      synapses_local: null,
-      synapses_wide: null,
-      cand_synapses_total: null,
-      description:
-        `browser: max over ${b.scored} site(s)` +
-        (b.row.hop > 1 ? `; level ${b.row.hop}` : ""),
-    };
-  });
+  const candidates = buildCandidates();
   const now = new Date();
   return {
-    name: `browser_${root}_${stamp(now)}.json`,
+    name: runName,
     root_id: root,
     requested_root_id: root,
     timestamp: now.toISOString(),

@@ -589,6 +589,9 @@ export class TwigSelectorState {
               contactGap: st.contactGap,
               earlyStopP: st.earlyStop ? EARLY_STOP_P : undefined,
               modelUrl: st.modelUrl,
+              onPartial: (partial) => {
+                this.layer.localTwigResults.setPartial(partial);
+              },
             },
             (p) => {
               item.progress = p;
@@ -618,6 +621,12 @@ export class TwigSelectorState {
           item.resultName = result.name;
           this.layer.localTwigResults.add(result, false);
         } catch (e) {
+          // What was found before a stop or a failure stays reviewable,
+          // marked stopped so it never passes for a finished result.
+          const sofar = this.partial(item.root);
+          if (sofar !== undefined) {
+            this.layer.localTwigResults.setPartial({ ...sofar, stopped: true });
+          }
           if ((e as any)?.name === "AbortError") {
             item.status = "cancelled";
           } else {
@@ -711,9 +720,20 @@ export class TwigSelectorState {
     panel.selectedTab.value = "twigCapture";
   }
 
-  /** Show a root's result in the Twig Capture tab. */
+  /** The suggestions so far of a root's run in progress, if any. */
+  partial(root: string) {
+    const r = this.layer.localTwigResults.forRoot(
+      root,
+      this.dataset()?.datastack,
+      true,
+    );
+    return r?.partial === true ? r : undefined;
+  }
+
+  /** Show a root's result in the Twig Capture tab (so far, while running). */
   open(root: string) {
-    const r = this.cached(root) ?? this.cachedAnyLevel(root);
+    const r =
+      this.cached(root) ?? this.cachedAnyLevel(root) ?? this.partial(root);
     if (!r) return;
     const store = this.layer.localTwigResults;
     store.pendingOpen = r.name;
@@ -1284,6 +1304,18 @@ export class TwigSelectorTab extends Tab {
         const open = document.createElement("button");
         open.classList.add("neuroglancer-twig-capture-merge");
         open.textContent = "Open in Twig Capture";
+        open.addEventListener("click", () => state.open(item.root));
+        actions.appendChild(open);
+      } else if (state.partial(item.root) !== undefined) {
+        // Review can start while the neuron is still running: this opens
+        // what has been found so far, and Refresh in Twig Capture adds the
+        // rest as it comes.
+        const open = document.createElement("button");
+        open.classList.add("neuroglancer-twig-capture-merge");
+        open.textContent = "Open so far";
+        open.title =
+          "Open the suggestions found so far in Twig Capture. The run goes " +
+          "on; press Refresh there to add what it finds next.";
         open.addEventListener("click", () => state.open(item.root));
         actions.appendChild(open);
       }
