@@ -30,6 +30,7 @@
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 import { DecisionStore } from "#src/layer/segmentation/twig_capture_decisions.js";
+import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   DEFAULT_MODEL_URL,
@@ -755,6 +756,7 @@ export class TwigSelectorTab extends Tab {
     const { element } = this;
     element.classList.add("neuroglancer-twig-capture-tab");
     element.classList.add("neuroglancer-twig-selector-tab");
+    releaseFocusAfterUse(element);
 
     this.header.classList.add("neuroglancer-twig-capture-summary");
     element.appendChild(this.header);

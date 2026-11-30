@@ -92,6 +92,7 @@ import {
   fetchCandidateTable,
   passesProb,
 } from "#src/layer/segmentation/twig_capture_table.js";
+import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   LARGE_MERGE_L2,
@@ -924,6 +925,7 @@ export class TwigCaptureTab extends Tab {
     this.neuronFilters = { ...saved.neuron };
     const { element } = this;
     element.classList.add("neuroglancer-twig-capture-tab");
+    releaseFocusAfterUse(element);
     // Results computed in this browser (Twig Selector). The store is on the
     // layer because this tab is disposed whenever the panel hides.
     const local = layer.localTwigResults;
@@ -1160,7 +1162,10 @@ export class TwigCaptureTab extends Tab {
     // `change` on blur cannot load it twice.
     this.rootInput.addEventListener("input", () => {
       const value = this.rootInput.value.trim();
-      if (value && this.catalog.some((e) => e.root_id === value)) open();
+      if (value && this.catalog.some((e) => e.root_id === value)) {
+        open();
+        this.rootInput.blur();
+      }
       // Emptying the box is "no root id selected": every neuron.
       else if (value === "" && this.active !== undefined) this.showAll();
     });
