@@ -89,6 +89,20 @@ folder and re-run both scripts.
   seen FANC yet, so treat FANC probabilities as uncalibrated until a model
   trained with FANC data (see twigcapture `docs/fanc/PLAN.md`) is published.
 
+## Keyboard shortcuts
+
+| Key | Does |
+|---|---|
+| **m** or Shift+M | merge tool (click two segments) |
+| **c** or Shift+C | multicut (split) tool |
+| **f** or Shift+F | find path tool |
+| **Alt+T** | queue the neuron under the mouse in the Twig Selector and run |
+| **Shift+T** | queue every visible neuron and run |
+| Esc | leave the current tool |
+
+Shortcuts are ignored while you type in a text box; the Twig panels hand
+the keyboard back to the view after you pick from a menu or press Enter.
+
 ## Predicting merges for your own neurons
 
 1. Select the segmentation layer and open the **Twig Selector** tab.

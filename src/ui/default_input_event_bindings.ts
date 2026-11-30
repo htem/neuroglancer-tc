@@ -43,6 +43,15 @@ export function getDefaultGlobalBindings() {
       map.set(`alt?+control?+shift+key${lowercase}`, `tool-${uppercase}`);
     }
 
+    // Plain M / C / F: the same tool slots as Shift+M / C / F, which this
+    // build fills with graphene merge, multicut and find path (see
+    // SegmentationUserLayer.bindDefaultGraphTools) -- so proofreaders used
+    // to one-key merge and cut need no Shift. A link binding other tools to
+    // these letters gets those instead, exactly as with Shift.
+    map.set("keym", "tool-M");
+    map.set("keyc", "tool-C");
+    map.set("keyf", "tool-F");
+
     // Shift+T: every visible neuron into the Twig Selector, and run. Takes
     // plain Shift+T from the tool slots above (no link here binds a tool to
     // T); Alt/Control+Shift+T remain tool keys.
