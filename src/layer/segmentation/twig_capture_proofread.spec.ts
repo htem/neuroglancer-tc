@@ -1,0 +1,94 @@
+/**
+ * @license
+ * Copyright 2026 Kevin Delgado
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { describe, expect, it } from "vitest";
+import type { ProofreadMark } from "#src/layer/segmentation/twig_capture_proofread.js";
+import {
+  applyRow,
+  outdatedRoots,
+  proofreadTables,
+  proofreadText,
+} from "#src/layer/segmentation/twig_capture_proofread.js";
+
+const A = "720575941555197697";
+const B = "720575941668521137";
+
+function blank(...roots: string[]) {
+  const m = new Map<string, ProofreadMark>();
+  for (const r of roots) m.set(r, { labels: [], current: false });
+  return m;
+}
+
+describe("twig_capture_proofread", () => {
+  it("knows each dataset's tables, and none for Aedes", () => {
+    expect(proofreadTables("brain_and_nerve_cord").map(([t]) => t)).toEqual([
+      "backbone_proofread",
+    ]);
+    expect(proofreadTables("fanc_production_mar2021")).toHaveLength(2);
+    expect(proofreadTables("wclee_aedes_brain")).toEqual([]);
+    expect(proofreadTables(undefined)).toEqual([]);
+  });
+
+  it("reads a mark on this exact root as current", () => {
+    const m = blank(A);
+    applyRow(m, { pt_root_id: A, valid_id: A, proofread: true }, "backbone");
+    expect(proofreadText(m.get(A)!)).toBe("proofread: backbone");
+  });
+
+  it("flags a mark made on an earlier version", () => {
+    const m = blank(B);
+    applyRow(m, { pt_root_id: B, valid_id: A, proofread: true }, "backbone");
+    expect(proofreadText(m.get(B)!)).toBe("proofread: backbone (edited since)");
+  });
+
+  it("any current mark wins over an old one, and labels accumulate", () => {
+    const m = blank(B);
+    applyRow(m, { pt_root_id: B, valid_id: A }, "first pass");
+    applyRow(m, { pt_root_id: B, valid_id: B }, "second pass");
+    applyRow(m, { pt_root_id: B, valid_id: B }, "second pass");
+    expect(proofreadText(m.get(B)!)).toBe("proofread: first pass, second pass");
+  });
+
+  it("reads CAVE's out-of-date root error", () => {
+    expect(
+      outdatedRoots(
+        "CAVE query on backbone_proofread failed (500): 400 Bad Request: " +
+          "Some root_ids passed are not valid at the query timestamp: " +
+          `[${A} ${B}]`,
+      ),
+    ).toEqual([A, B]);
+    expect(outdatedRoots("something else")).toEqual([]);
+    expect(proofreadText({ labels: [], current: false, outdated: true })).toBe(
+      "root out of date",
+    );
+  });
+
+  it("treats Postgres text 'f' as not proofread", () => {
+    const m = blank(A);
+    applyRow(m, { pt_root_id: A, valid_id: A, proofread: "f" }, "backbone");
+    expect(proofreadText(m.get(A)!)).toBe("not proofread");
+    applyRow(m, { pt_root_id: A, valid_id: A, proofread: "t" }, "backbone");
+    expect(proofreadText(m.get(A)!)).toBe("proofread: backbone");
+  });
+
+  it("ignores proofread=false rows and roots it was not asked about", () => {
+    const m = blank(A);
+    applyRow(m, { pt_root_id: A, valid_id: A, proofread: false }, "backbone");
+    applyRow(m, { pt_root_id: B, valid_id: B }, "backbone");
+    expect(proofreadText(m.get(A)!)).toBe("not proofread");
+    expect(m.has(B)).toBe(false);
+  });
+});

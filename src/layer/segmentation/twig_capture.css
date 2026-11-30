@@ -368,6 +368,22 @@
   opacity: 0.8;
   margin-right: 2px;
 }
+/* Proofread mark beside a side label. A proofread NEURON is the normal case
+   (green); a proofread CANDIDATE reuses the warn colour, since merging it
+   joins two finished cells. "not proofread" stays plain. */
+.neuroglancer-twig-capture-tag-proofread {
+  margin-right: 4px;
+  color: #999;
+  border-color: #555;
+}
+.neuroglancer-twig-capture-tag-proofread.neuroglancer-twig-capture-tag-proofread-yes {
+  color: #8fd18f;
+  border-color: #4f8f4f;
+}
+.neuroglancer-twig-capture-tag-proofread.neuroglancer-twig-capture-tag-warn {
+  color: #f88;
+  border-color: #733;
+}
 
 /* Orphan-first chains (run_twigcapture_v2_orph.py).
    A hop whose ancestry a reviewer has already rejected is dimmed rather than

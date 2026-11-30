@@ -105,6 +105,14 @@ folder and re-run both scripts.
    **Split needed**. Or **Stage all → Merge staged**: staging edits nothing,
    so untick what you don't want before merging.
 
+**Proofread labels.** Beside **neuron …** and **candidate …** each row says
+whether that cell is marked as proofread in the dataset's CAVE tables
+(BANC and CRANTb `backbone_proofread`; FANC `proofread_first_pass` /
+`proofread_second_pass`), read live. "edited since" means it was marked on
+an earlier version. A proofread **candidate** is shown in red: merging it
+joins two finished cells, which is rarely right. Aedes has no proofreading
+table in CAVE, so it shows no label.
+
 Everything runs and is cached in your browser: the model is downloaded once,
 and results survive a reload. Verdicts are still recorded in the dataset's
 `twig_capture_decisions` CAVE table, as for cluster results.

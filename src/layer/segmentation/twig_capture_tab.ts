@@ -80,6 +80,12 @@ import {
   neuronTooltip,
   passesNeuronFilters,
 } from "#src/layer/segmentation/twig_capture_neurons.js";
+import type { ProofreadMark } from "#src/layer/segmentation/twig_capture_proofread.js";
+import {
+  fetchProofread,
+  proofreadTables,
+  proofreadText,
+} from "#src/layer/segmentation/twig_capture_proofread.js";
 import type { CandidateTable } from "#src/layer/segmentation/twig_capture_table.js";
 import {
   CANDIDATE_TABLE_FILE,
@@ -740,6 +746,21 @@ export class TwigCaptureTab extends Tab {
   private lastRenderedFile: string | undefined;
   private decisions = new Map<string, DecisionRow>();
   private decisionStore: DecisionStore | undefined;
+  /**
+   * Proofread marks by root id (twig_capture_proofread.ts), for the labels
+   * beside "neuron ..." and "candidate ...". Fetched lazily for the rows on
+   * screen, in one batch per render; `proofreadFor` is the datastack the
+   * cache belongs to.
+   */
+  private proofread = new Map<string, ProofreadMark>();
+  private proofreadQueue = new Set<string>();
+  private proofreadScheduled = false;
+  private proofreadFor = "";
+  private proofreadFailed = false;
+  /** A supervoxel of each queued root, to follow it if it is out of date. */
+  private proofreadSv = new Map<string, string>();
+  /** The result file of a queued neuron root, when no supervoxel is known. */
+  private proofreadFile = new Map<string, string>();
   /** Rows (rowKey) whose decision POST is in flight, so the row can show it. */
   private deciding = new Set<string>();
   /**
@@ -2325,6 +2346,105 @@ export class TwigCaptureTab extends Tab {
    */
   private decisionsAllowed(): boolean {
     return decisionsAllowed(this.sourceUrls());
+  }
+
+  /**
+   * The proofread mark for a root, or undefined when there is none to show
+   * yet: the dataset has no proofreading table, or the root is queued for
+   * the next batch (which re-renders when it lands).
+   */
+  private proofreadMark(
+    root: string,
+    sv?: string,
+    file?: string,
+  ): ProofreadMark | undefined {
+    const datastack = this.listDataset();
+    if (proofreadTables(datastack).length === 0 || this.proofreadFailed) {
+      return undefined;
+    }
+    if (this.proofreadFor !== datastack) {
+      this.proofreadFor = datastack!;
+      this.proofread.clear();
+      this.proofreadQueue.clear();
+    }
+    const mark = this.proofread.get(root);
+    if (mark !== undefined) return mark;
+    this.proofreadQueue.add(root);
+    if (sv) this.proofreadSv.set(root, sv);
+    else if (file) this.proofreadFile.set(root, file);
+    if (!this.proofreadScheduled) {
+      this.proofreadScheduled = true;
+      setTimeout(() => void this.loadProofread(), 0);
+    }
+    return undefined;
+  }
+
+  /**
+   * A root's id today, followed through one of its supervoxels: the row's
+   * own, or for a compact all-neurons row (which has none) the first sink
+   * supervoxel in the neuron's result file. [] when it cannot be followed.
+   * (The chunkedgraph's latest_roots would avoid the file, but it is not
+   * reachable from the browser: CORS.)
+   */
+  private async rootsToday(root: string): Promise<string[]> {
+    const graph = this.graphene();
+    if (graph?.getRoot === undefined) return [];
+    try {
+      let sv = this.proofreadSv.get(root);
+      const file = this.proofreadFile.get(root);
+      if (sv === undefined && file !== undefined) {
+        const result = await this.fetchResultFile(file);
+        sv = result.candidates.find((c) => c.merge_sink)?.merge_sink
+          ?.supervoxel_id;
+      }
+      if (sv === undefined) return [];
+      return [String(await graph.getRoot(BigInt(sv)))];
+    } catch {
+      return []; // Unfollowable: the label stays "root out of date".
+    }
+  }
+
+  private async loadProofread() {
+    this.proofreadScheduled = false;
+    const datastack = this.proofreadFor;
+    const roots = [...this.proofreadQueue];
+    this.proofreadQueue.clear();
+    const store = this.store(datastack);
+    if (roots.length === 0 || store === undefined) return;
+    try {
+      const marks = await fetchProofread(store, datastack, roots);
+      // An out-of-date root (the neuron gained merges since inference) is
+      // followed to its root(s) today and read there: through a supervoxel
+      // when the row has one, else the chunkedgraph's latest_roots (the
+      // compact all-neurons rows carry no supervoxels).
+      const follow = roots.filter((r) => marks.get(r)!.outdated);
+      if (follow.length > 0) {
+        const now = await Promise.all(follow.map((r) => this.rootsToday(r)));
+        const later = await fetchProofread(store, datastack, [
+          ...new Set(now.flat()),
+        ]);
+        follow.forEach((r, i) => {
+          // A split leaves several: prefer one that carries a mark.
+          const ids = now[i].filter((id) => !later.get(id)?.outdated);
+          const pick =
+            ids.find((id) => later.get(id)!.labels.length > 0) ?? ids[0];
+          if (pick !== undefined) {
+            marks.set(r, { ...later.get(pick)!, outdated: true, now: pick });
+          }
+        });
+      }
+      if (this.proofreadFor !== datastack) return; // switched meanwhile
+      for (const [root, mark] of marks) this.proofread.set(root, mark);
+      this.render();
+    } catch (e) {
+      // Once: a missing login or a refused table would otherwise retry on
+      // every render. Reloading the page tries again.
+      this.proofreadFailed = true;
+      StatusMessage.showTemporaryMessage(
+        `Twig Capture: could not read proofreading status: ${e}`,
+        5000,
+      );
+    }
   }
 
   /**
@@ -4358,6 +4478,47 @@ export class TwigCaptureTab extends Tab {
           `${role === "candidate" ? "The candidate" : role === "seed" ? "The seed being grown" : "The neuron under review"}: ` +
           `${root}. The buttons beside it are about this cell only.`;
         group.appendChild(who);
+        const mark = this.proofreadMark(
+          root,
+          side === "sink"
+            ? candidate.merge_sink?.supervoxel_id
+            : candidate.merge_source?.supervoxel_id,
+          side === "sink" && !candidate.via_root ? candidate._file : undefined,
+        );
+        if (mark !== undefined) {
+          const tag = document.createElement("span");
+          tag.classList.add("neuroglancer-twig-capture-tag");
+          tag.classList.add("neuroglancer-twig-capture-tag-proofread");
+          if (mark.labels.length > 0) {
+            tag.classList.add(
+              role === "candidate"
+                ? "neuroglancer-twig-capture-tag-warn"
+                : "neuroglancer-twig-capture-tag-proofread-yes",
+            );
+          }
+          tag.textContent = proofreadText(mark);
+          tag.title =
+            `From CAVE ${proofreadTables(this.listDataset())
+              .map(([t]) => t)
+              .join(" / ")}, read live for root ${mark.now ?? root}` +
+            (mark.now !== undefined
+              ? ` (the cell today; ${root} has been edited since inference). `
+              : ". ") +
+            (mark.outdated
+              ? "This root id has been edited since inference, so its " +
+                "status cannot be read under it."
+              : mark.labels.length === 0
+                ? "No proofreading mark on this root."
+                : (mark.current
+                    ? "Marked on this exact root."
+                    : "Marked on an earlier version; the cell has been " +
+                      "edited since.") +
+                  (role === "candidate"
+                    ? " The candidate is a proofread cell: merging joins two " +
+                      "finished cells, which is rarely right."
+                    : ""));
+          group.appendChild(tag);
+        }
         for (const [verdict, label, , help] of mine) {
           const b = document.createElement("button");
           b.classList.add("neuroglancer-twig-capture-merge");
