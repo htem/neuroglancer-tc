@@ -97,6 +97,8 @@ import {
   LARGE_MERGE_L2,
   datasetForUrls,
 } from "#src/layer/segmentation/twig_inference/datasets.js";
+import type { GraphAccess } from "#src/layer/segmentation/twig_inference/pipeline.js";
+import { pointInRoot } from "#src/layer/segmentation/twig_inference/pipeline.js";
 import {
   LOCAL_RESULT_PREFIX,
   type LocalResultJson,
@@ -761,6 +763,8 @@ export class TwigCaptureTab extends Tab {
   private proofreadSv = new Map<string, string>();
   /** The result file of a queued neuron root, when no supervoxel is known. */
   private proofreadFile = new Map<string, string>();
+  /** The result whose cell was last shown because it had no candidates. */
+  private cellShownFor = "";
   /** Rows (rowKey) whose decision POST is in flight, so the row can show it. */
   private deciding = new Set<string>();
   /**
@@ -3152,6 +3156,213 @@ export class TwigCaptureTab extends Tab {
   }
 
   /** Select-and-show one segment: the segment list keeps only selected ones visible. */
+  /** The neuron (or orphan seed) a result is about, as the file names it. */
+  private cellOf(result: TwigResult): { role: string; root: string } {
+    return result.mode === "orphan_first"
+      ? { role: "seed", root: result.seed_id ?? result.root_id }
+      : { role: "neuron", root: result.root_id };
+  }
+
+  private graphAccess(): GraphAccess | undefined {
+    const g = this.graphene() as any;
+    return g && typeof g.fetchGraph === "function" && g.info
+      ? (g as GraphAccess)
+      : undefined;
+  }
+
+  /**
+   * The cell's root today and a point inside it: from a sink supervoxel when
+   * the file has one, else the largest L2 node of the stored root.
+   */
+  private async cellPoint(
+    result: TwigResult,
+  ): Promise<{ root: string; coordinate_nm: number[] } | undefined> {
+    const graph = this.graphene();
+    const sink = result.candidates.find((c) => c.merge_sink)?.merge_sink;
+    if (sink && graph?.getRoot !== undefined) {
+      return {
+        root: String(await graph.getRoot(BigInt(sink.supervoxel_id))),
+        coordinate_nm: sink.coordinate_nm,
+      };
+    }
+    const g = this.graphAccess();
+    if (g === undefined) return undefined;
+    const p = await pointInRoot(g, this.cellOf(result).root);
+    if (p === undefined) return undefined;
+    const root =
+      graph?.getRoot !== undefined
+        ? String(await graph.getRoot(BigInt(p.l2)))
+        : this.cellOf(result).root;
+    return { root, coordinate_nm: p.coordinate_nm };
+  }
+
+  /** Show the result's cell on its own and fly to a point inside it. */
+  private async showCell(result: TwigResult) {
+    try {
+      const p = await this.cellPoint(result);
+      if (this.active !== result) return;
+      await this.showSegments([BigInt(p?.root ?? this.cellOf(result).root)]);
+      const position = p && this.nmToPosition(p.coordinate_nm);
+      if (position !== undefined) {
+        const { globalPosition } = this.layer.manager.root;
+        globalPosition.value.set(position);
+        globalPosition.changed.dispatch();
+      }
+    } catch (e) {
+      StatusMessage.showTemporaryMessage(
+        `Twig Capture: could not show ${this.cellOf(result).root}: ${e}`,
+        5000,
+      );
+    }
+  }
+
+  /**
+   * The row for the result's own cell, above its candidates: who it is, its
+   * proofread mark, and the verdicts about it alone (Split needed; New
+   * neuron for an orphan seed not already proofread). This is the only place
+   * to judge a cell whose result has no candidates at all.
+   */
+  private makeCellRow(result: TwigResult): HTMLElement {
+    const { role, root } = this.cellOf(result);
+    const box = document.createElement("div");
+    box.classList.add("neuroglancer-twig-capture-sides");
+    box.classList.add("neuroglancer-twig-capture-cell-row");
+    const group = document.createElement("div");
+    group.classList.add("neuroglancer-twig-capture-side");
+    const who = document.createElement("span");
+    who.classList.add("neuroglancer-twig-capture-side-label");
+    who.textContent = `${role} \u2026${root.slice(-6)}`;
+    who.title = `The ${role} this result is about: ${root}. Click to show it.`;
+    who.style.cursor = "pointer";
+    who.addEventListener("click", () => void this.showCell(result));
+    group.appendChild(who);
+    const mark = this.proofreadMark(
+      root,
+      result.candidates.find((c) => c.merge_sink)?.merge_sink?.supervoxel_id,
+      result.name,
+    );
+    if (mark !== undefined) {
+      const tag = document.createElement("span");
+      tag.classList.add("neuroglancer-twig-capture-tag");
+      tag.classList.add("neuroglancer-twig-capture-tag-proofread");
+      if (mark.labels.length > 0) {
+        tag.classList.add("neuroglancer-twig-capture-tag-proofread-yes");
+      }
+      tag.textContent = proofreadText(mark, this.listDataset());
+      group.appendChild(tag);
+    }
+    const decided = this.decisions.get(root);
+    if (decided !== undefined) {
+      const chip = document.createElement("span");
+      chip.classList.add("neuroglancer-twig-capture-tag");
+      chip.textContent = decided.tag.replace("_", " ");
+      chip.title = "Already recorded for this cell in twig_capture_decisions.";
+      group.appendChild(chip);
+    }
+    if (this.decisionsAllowed()) {
+      const key = `cell:${result.name}`;
+      const pending = this.deciding.has(key);
+      const verdicts: [Verdict, string, string][] = [
+        [
+          "split_needed",
+          "Split needed",
+          "contains a false merge that should be resolved.",
+        ],
+      ];
+      if (role === "seed") {
+        verdicts.unshift([
+          "new_neuron",
+          "New neuron",
+          "is a whole neuron of its own, to add to the table (and to " +
+            "backbone proofread).",
+        ]);
+      }
+      for (const [verdict, label, help] of verdicts) {
+        const known =
+          verdict === "new_neuron" &&
+          mark !== undefined &&
+          mark.labels.length > 0;
+        const b = document.createElement("button");
+        b.classList.add("neuroglancer-twig-capture-merge");
+        b.textContent = pending ? "\u2026" : label;
+        b.disabled = pending || known;
+        b.title = known
+          ? `The ${role} is already marked ` +
+            `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
+            "new neuron."
+          : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
+            "row to twig_capture_decisions about this cell alone (cand= its " +
+            "root, side=sink, both points inside it). It does not change " +
+            "the segmentation.";
+        b.addEventListener("click", (event: MouseEvent) => {
+          event.stopPropagation();
+          void this.recordCellDecision(result, verdict);
+        });
+        group.appendChild(b);
+      }
+    }
+    box.appendChild(group);
+    return box;
+  }
+
+  /**
+   * A verdict about the result's own cell, with no candidate: cand= and
+   * cell= are the cell's root (today's), side=sink, and pt/pt2 are a point
+   * inside it, so the row binds to the cell itself.
+   */
+  private async recordCellDecision(result: TwigResult, verdict: Verdict) {
+    if (!this.decisionsAllowed()) return;
+    const store = this.store(result.dataset);
+    if (store === undefined) {
+      StatusMessage.showTemporaryMessage(
+        "Twig Capture: no CAVE datastack for this layer; decision not saved.",
+        5000,
+      );
+      return;
+    }
+    const key = `cell:${result.name}`;
+    this.deciding.add(key);
+    this.render();
+    try {
+      const p = await this.cellPoint(result);
+      if (p === undefined || !/^\d+$/.test(p.root)) {
+        throw new Error("could not find a point inside the cell");
+      }
+      const point = { supervoxel_id: "", coordinate_nm: p.coordinate_nm };
+      const src = result.name.replace(/\.json$/, "");
+      const cell = { side: "sink" as const, root: p.root };
+      const id = await store.post(
+        {
+          sink: point,
+          source: point,
+          coordinate_nm: p.coordinate_nm,
+          cand: p.root,
+          src,
+          cell,
+        },
+        verdict,
+      );
+      const row: DecisionRow = {
+        id,
+        tag: verdict,
+        cand: p.root,
+        tag2: `src=${src};cand=${p.root};cell=${p.root};side=sink`,
+        created: Date.now(),
+      };
+      this.decisions.set(this.cellOf(result).root, row);
+      this.allDecisions.set(p.root, row);
+      this.allDecisionsVersion++;
+    } catch (e) {
+      StatusMessage.showTemporaryMessage(
+        `Twig Capture: decision NOT saved: ${e}`,
+        7000,
+      );
+    } finally {
+      this.deciding.delete(key);
+      this.render();
+    }
+  }
+
   private showSegment(root: bigint) {
     const group = this.layer.displayState.segmentationGroupState.value;
     this.ownEdit(() => {
@@ -3915,13 +4126,31 @@ export class TwigCaptureTab extends Tab {
         "returns to the filtered list.";
       this.listEl.appendChild(note);
     }
+    if (stage === undefined && result.members === undefined) {
+      this.listEl.appendChild(this.makeCellRow(result));
+    }
+    // A result with nothing to review still shows its cell, so it can be
+    // looked at and marked (New neuron / Split needed) from the row above.
+    if (
+      result.candidates.length === 0 &&
+      result.members === undefined &&
+      this.cellShownFor !== result.name
+    ) {
+      this.cellShownFor = result.name;
+      void this.showCell(result);
+    }
     for (const candidate of rows) {
       this.listEl.appendChild(this.makeRow(candidate));
     }
     if (rows.length === 0) {
       const empty = document.createElement("div");
       empty.classList.add("neuroglancer-twig-capture-hint");
-      empty.textContent = "No candidates pass the current filters.";
+      empty.textContent =
+        result.candidates.length === 0
+          ? result.mode === "orphan_first"
+            ? `No merge candidates (outcome: ${result.outcome ?? "?"}).`
+            : "No merge candidates."
+          : "No candidates pass the current filters.";
       this.listEl.appendChild(empty);
     }
     restoreScroll();

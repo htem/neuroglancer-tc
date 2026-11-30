@@ -290,6 +290,33 @@ async function getL2Attributes(
 }
 
 /**
+ * A point inside a root: the rep_coord of its largest L2 node, with that L2
+ * id (which resolves to the cell's root today through /node/<id>/root). For
+ * recording a verdict on a whole cell, where there is no contact point.
+ */
+export async function pointInRoot(
+  g: GraphAccess,
+  root: string,
+): Promise<
+  { l2: string; coordinate_nm: [number, number, number] } | undefined
+> {
+  const leaves = await getLeavesL2(g, root);
+  if (leaves.length === 0) return undefined;
+  const attrs = await getL2Attributes(g, leaves.slice(0, 2000));
+  let best: { l2: string; coordinate_nm: [number, number, number] } | undefined;
+  let bestSize = -1;
+  for (const [l2, a] of Object.entries(attrs)) {
+    if (!a?.rep_coord_nm) continue;
+    const size = a.size_nm3 ?? 0;
+    if (size > bestSize) {
+      bestSize = size;
+      best = { l2, coordinate_nm: a.rep_coord_nm };
+    }
+  }
+  return best;
+}
+
+/**
  * Roots of many supervoxels (chunkedgraph roots_binary, as caveclient).
  * With `stopLayer` 2, their L2 nodes instead.
  */

@@ -363,6 +363,12 @@
   align-items: center;
   gap: 4px;
 }
+/* The result's own cell, above its candidates. */
+.neuroglancer-twig-capture-cell-row {
+  border-bottom: 1px solid #3a3a3a;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+}
 .neuroglancer-twig-capture-side-label {
   font-family: monospace;
   opacity: 0.8;

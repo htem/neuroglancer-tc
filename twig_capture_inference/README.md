@@ -105,6 +105,14 @@ folder and re-run both scripts.
    **Split needed**. Or **Stage all → Merge staged**: staging edits nothing,
    so untick what you don't want before merging.
 
+**The cell row.** Above the candidates, a row names the neuron (or orphan
+seed) itself, with its proofread label and **Split needed** (plus **New
+neuron** for a seed that is not already proofread). A result with no
+candidates at all, such as an orphan seed already inside a typed cell
+(`seed_in_cell`), still shows its cell in the viewer so it can be judged
+there. These verdicts are written with the cell's root as `cand=` and a
+point inside it for both ends.
+
 **Proofread labels.** Beside **neuron …** and **candidate …** each row says
 whether that cell is marked as proofread in the dataset's CAVE tables
 (BANC and CRANTb `backbone_proofread`; FANC `proofreading_status_table_v0`,
