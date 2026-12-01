@@ -28,6 +28,29 @@
 
 import { ORT_VERSION } from "#src/layer/segmentation/twig_inference/ort_version.js";
 
+/**
+ * Time the page's main thread has spent in the pipeline's synchronous
+ * sections, by name (ms since the page loaded). The main thread feeds the
+ * GPU, so what holds it is what starves the model; a run reports its share
+ * as `benchmark.main_thread_seconds`.
+ */
+export const mainThreadMs: Record<string, number> = {};
+
+/** Count `ms` of main-thread time under `name`. */
+export function addMainThread(name: string, ms: number) {
+  mainThreadMs[name] = (mainThreadMs[name] ?? 0) + ms;
+}
+
+/** Run `f` now, counting its time under `name` in `mainThreadMs`. */
+export function onMainThread<T>(name: string, f: () => T): T {
+  const t = performance.now();
+  try {
+    return f();
+  } finally {
+    addMainThread(name, performance.now() - t);
+  }
+}
+
 export interface LogEntry {
   t: string;
   level: "info" | "warn" | "error";

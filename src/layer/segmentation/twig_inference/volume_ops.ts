@@ -445,8 +445,8 @@ export const PATCH_XY = 128;
 export const PATCH_VOXELS = PATCH_Z * PATCH_XY * PATCH_XY;
 
 /**
- * Writes the two mask channels of one patch into `out` (float32, length
- * 2*PATCH_VOXELS, (z, y, x) order) from the 32x32x18 crop of `lab` at
+ * Writes the two mask channels of one patch into `out` (float32 or bytes,
+ * 2*PATCH_VOXELS values from `offset`, (z, y, x) order) from the 32x32x18 crop of `lab` at
  * centroid c: 1 where the label is `a` (neuron), the second where it is `b`.
  * Returns false if the crop leaves the cutout (local_overflow).
  */
@@ -456,7 +456,7 @@ export function writeMasks(
   c: readonly number[],
   a: number,
   b: number,
-  out: Float32Array,
+  out: Float32Array | Uint8Array,
   offset: number,
 ): boolean {
   const x0 = c[0] - 16;
@@ -493,8 +493,8 @@ export function writeMasks(
  */
 export function organelleFeatures(
   em: Uint8Array,
-  maskTarget: Float32Array,
-  maskCand: Float32Array,
+  maskTarget: Float32Array | Uint8Array,
+  maskCand: Float32Array | Uint8Array,
 ): {
   enclosure: number | null;
   cand_em_mean: number | null;
@@ -535,4 +535,27 @@ export function organelleFeatures(
     cand_em_mean: mean,
     likely_mito: enc > 0.6 && mean !== null && mean < 100,
   };
+}
+
+/** A patch's em_zero_frac, as the result reports it (4 decimals). */
+export function emZeroFrac(zeros: number, voxels: number): number {
+  return +(zeros / voxels).toFixed(4);
+}
+
+/**
+ * The non-zero labels in `lab`, each once, in order of first appearance
+ * (what iterating a Set of them gave), for label indices below `labels`.
+ */
+export function presentLabels(lab: Uint32Array, labels: number): number[] {
+  const seen = new Uint8Array(labels);
+  seen[0] = 1;
+  const out: number[] = [];
+  for (let i = 0; i < lab.length; ++i) {
+    const l = lab[i];
+    if (!seen[l]) {
+      seen[l] = 1;
+      out.push(l);
+    }
+  }
+  return out;
 }

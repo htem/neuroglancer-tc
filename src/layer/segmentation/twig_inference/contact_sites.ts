@@ -15,8 +15,36 @@
  */
 
 import { registerAsyncComputation } from "#src/async_computation/handler.js";
-import { twigContactSites } from "#src/layer/segmentation/twig_inference/contact_sites_request.js";
-import { findContactSites } from "#src/layer/segmentation/twig_inference/volume_ops.js";
+import {
+  twigContactSites,
+  twigPatchChecks,
+  twigTouching,
+} from "#src/layer/segmentation/twig_inference/contact_sites_request.js";
+import {
+  PATCH_VOXELS,
+  emZeroFrac,
+  findContactSites,
+  organelleFeatures,
+  touchingLabelsCenter,
+} from "#src/layer/segmentation/twig_inference/volume_ops.js";
+
+registerAsyncComputation(twigTouching, async (lab, shape, target, opts) => ({
+  value: touchingLabelsCenter(lab, shape, target, opts),
+}));
+
+registerAsyncComputation(twigPatchChecks, async (em, patch, maxZeroFrac) => {
+  let zeros = 0;
+  for (let k = 0; k < em.length; ++k) if (em[k] === 0) zeros++;
+  if (emZeroFrac(zeros, em.length) > maxZeroFrac)
+    return { value: { zeros, patch }, transfer: [patch.buffer] };
+  const features = organelleFeatures(
+    em,
+    patch.subarray(PATCH_VOXELS, 2 * PATCH_VOXELS),
+    patch.subarray(2 * PATCH_VOXELS),
+  );
+  patch.set(em, 0);
+  return { value: { zeros, features, patch }, transfer: [patch.buffer] };
+});
 
 registerAsyncComputation(
   twigContactSites,
