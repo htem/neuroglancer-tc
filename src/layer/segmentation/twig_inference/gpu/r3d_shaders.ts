@@ -235,13 +235,17 @@ export function convWeightLayout(
 
 const u = (n: number) => `${n}u`;
 
-/** The epilogue as WGSL, on `v` for channel `m` at voxel `n`. */
-function epilogue(step: ConvStep): string {
+/**
+ * The epilogue as WGSL, on `v` for channel `m` at voxel `n`; `at` is the
+ * element's index in the output (and the residual), `m * voxels + n` for
+ * one patch.
+ */
+function epilogue(
+  step: ConvStep,
+  at = `m * ${u(voxelsOf(step.outShape))} + n`,
+): string {
   const lines = [`v = v + ep[m];`];
-  if (step.residual)
-    lines.push(
-      `v = max(v + f32(res[m * ${u(voxelsOf(step.outShape))} + n]), 0.0);`,
-    );
+  if (step.residual) lines.push(`v = max(v + f32(res[${at}]), 0.0);`);
   else if (step.relu) lines.push(`v = max(v, 0.0);`);
   return lines.join("\n    ");
 }
@@ -271,11 +275,18 @@ export function frugalShaders(
 /**
  * The convolution. Bindings: 0 input, 1 weights, 2 output (or partial sums
  * when split), 3 the bias, and 4 the residual, both only when not split.
+ *
+ * `batch` patches a pass: the voxel axis runs over every patch's voxels in
+ * turn (activations are [patch][C][D][H][W]), so a tile may hold the end of
+ * one patch and the start of the next, and a dispatch over fewer workgroups
+ * computes fewer patches. Each output is the same sum of the same terms in
+ * the same order as with one patch, whose shader text is left as it was.
  */
 export function convShader(
   step: ConvStep,
   layout: ConvLayout,
   form: ConvForm = {},
+  batch = 1,
 ): string {
   const { k, chunks, splits, tile } = layout;
   const TILE_M = tile.m;
@@ -297,6 +308,10 @@ export function convShader(
   const vi = D * H * W;
   const vo = OD * OH * OW;
   const cin = step.cin;
+  const many = batch > 1;
+  /** A column's voxel within its patch, and its patch's input offset. */
+  const gv = many ? "gv" : "gn";
+  const pin = many ? "pin + " : "";
   const perSplit = Math.ceil(chunks / splits);
   const fast = cin % TILE_K === 0;
   const MB = TILE_M / PER_M;
@@ -330,7 +345,7 @@ export function convShader(
       let c0 = (q % ${u(cin / TILE_K)}) * ${u(TILE_K)};${address("tap")}
       for (var i = 0u; i < ${u(loadsB)}; i++) {
         let r = kb + i * ${u(rowStep)};
-        Bs[r * ${u(TILE_N)} + nn] = select(${ST}(0), ${ST}(inp[(c0 + r) * ${u(vi)} + base]), inb);
+        Bs[r * ${u(TILE_N)} + nn] = select(${ST}(0), ${ST}(inp[${pin}(c0 + r) * ${u(vi)} + base]), inb);
       }
     }`
     : `
@@ -339,7 +354,7 @@ export function convShader(
       let kidx = q * ${u(TILE_K)} + r;
       let ci = kidx % ${u(cin)};
       let tap = kidx / ${u(cin)};${address("tap")}
-      Bs[r * ${u(TILE_N)} + nn] = select(${ST}(0), ${ST}(inp[ci * ${u(vi)} + base]), inb && kidx < ${u(k)});
+      Bs[r * ${u(TILE_N)} + nn] = select(${ST}(0), ${ST}(inp[${pin}ci * ${u(vi)} + base]), inb && kidx < ${u(k)});
     }`;
 
   const reductionStep = (
@@ -359,6 +374,23 @@ ${reductionStep("r")}
   const write = (r: number, s: number) => {
     const m = `(m0 + tm + ${u(r * MB)})`;
     const n = `(n0 + tn + ${u(s * NB)})`;
+    if (many) {
+      // The element in [patch][Cout][voxels], from the column across patches.
+      const at = `(col / ${u(vo)}) * ${u(step.cout * vo)} + m * ${u(vo)} + col % ${u(vo)}`;
+      return splits === 1
+        ? `  if (${n} < ${u(batch * vo)}) {
+    let m = ${m};
+    let col = ${n};
+        var v = f32(acc${r}_${s});
+    ${epilogue(step, "at").replace("v = v + ep[m];", `let at = ${at};\n    v = v + ep[m];`)}
+    outp[at] = ${ST}(v);
+  }`
+        : `  if (${n} < ${u(batch * vo)}) {
+    let m = ${m};
+    let col = ${n};
+    outp[wg.z * ${u(batch * step.cout * vo)} + ${at}] = f32(acc${r}_${s});
+  }`;
+    }
     return splits === 1
       ? `  if (${n} < ${u(vo)}) {
     let m = ${m};
@@ -392,10 +424,16 @@ ${both((r, s) => `  var acc${r}_${s} = ${MT}(0);`)}
   let nn = li % ${u(TILE_N)};
   let kb = li / ${u(TILE_N)};
   let gn = n0 + nn;
-  let valid = gn < ${u(vo)};
-  let cd = i32(gn / ${u(OH * OW)}) * ${SD} - ${PD};
-  let ch = i32((gn / ${u(OW)}) % ${u(OH)}) * ${SH} - ${PH};
-  let cw = i32(gn % ${u(OW)}) * ${SW} - ${PW};
+  let valid = gn < ${u(batch * vo)};${
+    many
+      ? `
+  let gv = gn % ${u(vo)};
+  let pin = select(0u, (gn / ${u(vo)}) * ${u(cin * vi)}, valid);`
+      : ""
+  }
+  let cd = i32(${gv} / ${u(OH * OW)}) * ${SD} - ${PD};
+  let ch = i32((${gv} / ${u(OW)}) % ${u(OH)}) * ${SH} - ${PH};
+  let cw = i32(${gv} % ${u(OW)}) * ${SW} - ${PW};
 
   let q0 = wg.z * ${u(perSplit)};
   let q1 = min(q0 + ${u(perSplit)}, ${u(chunks)});
@@ -415,15 +453,17 @@ ${both(write)}
 
 /**
  * Add a split step's partial sums and apply its epilogue. Bindings: 0
- * partials, 1 output, 2 bias, 3 the residual if any. A thread per element.
+ * partials ([split][patch][Cout][voxels]), 1 output, 2 bias, 3 the residual
+ * if any. A thread per element.
  */
 export function reduceShader(
   step: ConvStep,
   splits: number,
   precision: Precision = F32,
+  batch = 1,
 ): string {
   const vo = voxelsOf(step.outShape);
-  const total = step.cout * vo;
+  const total = batch * step.cout * vo;
   const ST = precision.store;
   return /* wgsl */ `${ST === "f16" ? "enable f16;" : ""}
 @group(0) @binding(0) var<storage, read> part: array<f32>;
@@ -435,25 +475,30 @@ ${step.residual ? `@group(0) @binding(3) var<storage, read> res: array<${ST}>;` 
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let e = id.x;
   if (e >= ${u(total)}) { return; }
-  let m = e / ${u(vo)};
+  let m = ${batch > 1 ? `(e / ${u(vo)}) % ${u(step.cout)}` : `e / ${u(vo)}`};
   let n = e % ${u(vo)};
   var v = 0.0;
   for (var s = 0u; s < ${u(splits)}; s++) { v = v + part[s * ${u(total)} + e]; }
-    ${epilogue(step)}
+    ${batch > 1 ? epilogue(step, "e") : epilogue(step)}
   outp[e] = ${ST}(v);
 }`;
 }
 
 /**
- * Global average pool, fc.0 + ReLU, fc.3: one workgroup, two logits out.
- * Bindings: 0 the last block's output, 1 the head's weights packed as
- * [w1 (hidden x channels), b1, w2 (2 x hidden), b2], 2 the two logits.
+ * Global average pool, fc.0 + ReLU, fc.3: one workgroup a patch, two logits
+ * out each. Bindings: 0 the last block's output, 1 the head's weights
+ * packed as [w1 (hidden x channels), b1, w2 (2 x hidden), b2], 2 the logits.
  */
-export function headShader(head: HeadStep, precision: Precision = F32): string {
+export function headShader(
+  head: HeadStep,
+  precision: Precision = F32,
+  batch = 1,
+): string {
   const ST = precision.store;
   const { channels: C, voxels: V, hidden: Hd } = head;
   const perC = Math.ceil(C / FLAT);
   const perH = Math.ceil(Hd / FLAT);
+  const many = batch > 1;
   const oB1 = Hd * C;
   const oW2 = oB1 + Hd;
   const oB2 = oW2 + 2 * Hd;
@@ -466,12 +511,12 @@ var<workgroup> hid: array<f32, ${Hd}>;
 var<workgroup> part: array<f32, ${FLAT}>;
 
 @compute @workgroup_size(${FLAT})
-fn main(@builtin(local_invocation_index) li: u32) {
+fn main(${many ? "@builtin(workgroup_id) wg: vec3u, " : ""}@builtin(local_invocation_index) li: u32) {
   for (var i = 0u; i < ${u(perC)}; i++) {
     let c = li + i * ${u(FLAT)};
     if (c < ${u(C)}) {
       var t = 0.0;
-      for (var n = 0u; n < ${u(V)}; n++) { t = t + f32(inp[c * ${u(V)} + n]); }
+      for (var n = 0u; n < ${u(V)}; n++) { t = t + f32(inp[${many ? `wg.x * ${u(C * V)} + ` : ""}c * ${u(V)} + n]); }
       feat[c] = t / ${V}.0;
     }
   }
@@ -494,7 +539,7 @@ fn main(@builtin(local_invocation_index) li: u32) {
       if (li < width) { part[li] = part[li] + part[li + width]; }
       workgroupBarrier();
     }
-    if (li == 0u) { outp[o] = part[0] + w[${u(oB2)} + o]; }
+    if (li == 0u) { outp[${many ? "wg.x * 2u + " : ""}o] = part[0] + w[${u(oB2)} + o]; }
     workgroupBarrier();
   }
 }`;
@@ -515,9 +560,16 @@ export interface ByteInput {
 /**
  * Bytes to the network's float input. Bindings: 0 the bytes (as u32 words,
  * little-endian, which every WebGPU platform is), 1 the table, 2 the input.
- * A thread per word; `lutFloats` is where the table's channels end.
+ * A thread per word; `lutFloats` is where the table's channels end in each
+ * patch. With `batch` patches, each starts on a word (the network pads a
+ * patch's bytes to whole words when it uploads them, see `byteStride`).
  */
-export function unpackShader(floats: number, lutFloats: number): string {
+export function unpackShader(
+  patchFloats: number,
+  lutFloats: number,
+  batch = 1,
+): string {
+  const floats = batch * patchFloats;
   const words = Math.ceil(floats / 4);
   return /* wgsl */ `
 @group(0) @binding(0) var<storage, read> src: array<u32>;
@@ -533,7 +585,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let e = w * 4u + k;
     if (e < ${u(floats)}) {
       let b = (word >> (8u * k)) & 255u;
-      if (e < ${u(lutFloats)}) { dst[e] = lut[b]; } else { dst[e] = f32(b); }
+      if (${batch > 1 ? `e % ${u(patchFloats)}` : "e"} < ${u(lutFloats)}) { dst[e] = lut[b]; } else { dst[e] = f32(b); }
     }
   }
 }`;

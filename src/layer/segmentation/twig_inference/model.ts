@@ -62,6 +62,11 @@ export type Backend = "auto" | "webgpu" | "webgpu-ort" | "wasm";
 export interface GpuOptions {
   precision?: Precision;
   tile?: Tile;
+  /**
+   * Patches a compute pass (default 1; R3dNetwork cuts it to what the GPU
+   * can hold). The answers are the same; see BRIEF.md, "Round 5".
+   */
+  batch?: number;
 }
 
 /** Largest |p| difference from ONNX Runtime the WebGPU network may show. */
@@ -439,7 +444,8 @@ async function openGpuNetwork(
       (gpuOptions.precision
         ? `:${gpuOptions.precision.store}${gpuOptions.precision.math}`
         : "") +
-      (gpuOptions.tile ? `:${Object.values(gpuOptions.tile).join("x")}` : "");
+      (gpuOptions.tile ? `:${Object.values(gpuOptions.tile).join("x")}` : "") +
+      (net.batch > 1 ? `:batch${net.batch}` : "");
     let verdict = await idbGet<{ ok: boolean; maxDp: number }>(CACHE, key);
     if (!verdict) {
       onProgress?.("checking the GPU model against ONNX Runtime (once)…");
@@ -510,11 +516,26 @@ async function openGpuNetwork(
     frugal?: boolean,
     gpuOptions?: GpuOptions,
   ) => MergeModel.create(url, backend, undefined, frugal, gpuOptions),
-  /** The WebGPU network alone, with no ONNX Runtime check (measuring). */
-  network: async (url: string, opts: GpuOptions & { frugal?: boolean } = {}) =>
+  /**
+   * The WebGPU network alone, with no ONNX Runtime check (measuring, and
+   * what another model of this family, such as the split model's stages,
+   * is built with): `extent` is the input's (depth, height, width), `bytes`
+   * the byte input (default the merge patch's).
+   */
+  network: async (
+    url: string,
+    opts: GpuOptions & {
+      frugal?: boolean;
+      extent?: [number, number, number];
+      bytes?: ByteInput;
+      memoryBudget?: number;
+    } = {},
+  ) =>
     R3dNetwork.build(
-      r3dPlan(readOnnx(new Uint8Array(await getModelBytes(url)))),
-      opts,
+      r3dPlan(readOnnx(new Uint8Array(await getModelBytes(url))), opts.extent),
+      { bytes: PATCH_BYTES, ...opts },
     ),
+  bytePatch,
+  unpackPatch,
   parityPatches,
 };

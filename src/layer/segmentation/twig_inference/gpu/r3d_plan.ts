@@ -108,12 +108,15 @@ const S1: Vec3 = [1, 1, 1];
 const S2: Vec3 = [2, 2, 2];
 const P1: Vec3 = [1, 1, 1];
 
-/** The convolutions in file order (torchvision's: conv1, conv2, downsample). */
-export function r3dSpecs(): Spec[] {
+/**
+ * The convolutions in file order (torchvision's: conv1, conv2, downsample).
+ * `stemChannels` is the input's channel count (3: EM and two masks).
+ */
+export function r3dSpecs(stemChannels = 3): Spec[] {
   const out: Spec[] = [
     {
       name: "stem",
-      cin: 3,
+      cin: stemChannels,
       cout: 64,
       kernel: [3, 7, 7],
       stride: [1, 2, 2],
@@ -201,15 +204,39 @@ export function unstackDepthTaps(
   return out;
 }
 
-/** The model input the plan is built for. */
+/** The merge model's input: the plan's default extent. */
 export const R3D_INPUT: readonly [number, number, number, number] = [
   3, 18, 128, 128,
 ];
 
-/** Read the network from an ONNX graph, or throw PlanError saying why not. */
-export function r3dPlan(graph: OnnxGraph): R3dPlan {
-  const specs = r3dSpecs();
+/**
+ * Read the network from an ONNX graph, or throw PlanError saying why not.
+ *
+ * `extent` is the input's (depth, height, width): the merge model's
+ * 18 x 128 x 128 unless given. The weights do not depend on it (the head
+ * pools globally), so the same file can be planned for another cutout size,
+ * as the split model's low-resolution scan needs. The input's channel count
+ * is read from the stem's weights.
+ */
+export function r3dPlan(
+  graph: OnnxGraph,
+  extent: Vec3 = [R3D_INPUT[1], R3D_INPUT[2], R3D_INPUT[3]],
+): R3dPlan {
   const convNodes = graph.nodes.filter((n) => n.opType === "Conv");
+  // The stem's weights say how many channels the input has: (Cout, Cin, 3,
+  // 7, 7), or (Cout, 3 * Cin, 7, 7) in the Conv2d rewrite.
+  const stemDims = graph.initializers.get(convNodes[0]?.inputs[1])?.dims;
+  const stemChannels =
+    stemDims?.length === 5
+      ? stemDims[1]
+      : stemDims?.length === 4
+        ? stemDims[1] / 3
+        : R3D_INPUT[0];
+  if (!Number.isInteger(stemChannels) || stemChannels < 1)
+    throw new PlanError(`stem: weight is ${stemDims?.join("x")}`);
+  if (extent.some((v) => !Number.isInteger(v) || v < 1))
+    throw new PlanError(`input extent ${extent.join("x")}`);
+  const specs = r3dSpecs(stemChannels);
   const gemms = graph.nodes.filter((n) => n.opType === "Gemm");
   if (convNodes.length !== specs.length)
     throw new PlanError(
@@ -231,9 +258,7 @@ export function r3dPlan(graph: OnnxGraph): R3dPlan {
     return t;
   };
 
-  const shapes = new Map<string, Vec3>([
-    ["input", [R3D_INPUT[1], R3D_INPUT[2], R3D_INPUT[3]]],
-  ]);
+  const shapes = new Map<string, Vec3>([["input", extent]]);
   let flops = 0;
   const steps = new Map<string, ConvStep>();
   specs.forEach((sp, i) => {
@@ -281,6 +306,10 @@ export function r3dPlan(graph: OnnxGraph): R3dPlan {
     const outShape = [0, 1, 2].map((d) =>
       outExtent(inShape[d], sp.kernel[d], sp.stride[d], sp.pad[d]),
     ) as unknown as Vec3;
+    if (outShape.some((v) => v < 1))
+      throw new PlanError(
+        `${what}: an input of ${extent.join("x")} is too small`,
+      );
     const hasDown = specs.some((o) => o.name === `${block}.downsample`);
     const residual = isConv2
       ? sp.name.endsWith(".0.conv2") && hasDown
@@ -363,7 +392,7 @@ export function r3dPlan(graph: OnnxGraph): R3dPlan {
       w2: fc2.data!().slice(),
       b2: fc2b.data!().slice(),
     },
-    input: R3D_INPUT,
+    input: [stemChannels, extent[0], extent[1], extent[2]],
     flops,
   };
 }
