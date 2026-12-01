@@ -759,7 +759,8 @@ jsdom. Neither was in the plan; they stand in for step 9 until it is done.
    row, and then wins under latest-wins: the site is two cells today.
 5. **On a site that is already cut** "Not a split" and "Unsure" are
    disabled, as the merge tab disables "Not a merge" on a joined candidate.
-   The first button reads "Record split" in two cases, which write
+   "Cut" is what the graph says today, not what was recorded: see 16. The
+   first button reads "Record split" in two cases, which write
    different rows: a cut made from this pane whose record did not reach
    CAVE (posted again with the operation id kept), and a site found already
    separated with no split recorded (`found=separated`, no `op=`).
@@ -791,6 +792,60 @@ jsdom. Neither was in the plan; they stand in for step 9 until it is done.
     after the verdicts arrive and after the panel is rebuilt.
 15. **A reply to `/split` without `new_root_ids`** is an error, as it was
     before `edit_response.ts` (then a TypeError), not "No split found".
+
+Added on 2026-12-01, from a review of the pane:
+
+16. **An undone cut can be judged again.** "Already cut" is decided from
+    today's roots, looked up afresh, and from a cut of this pane's still to
+    be recorded; never from the cached verdict. A site whose latest verdict
+    is `split_executed` and whose two sides are one cell again (the cut was
+    undone, or merged back) gets its three buttons back, with a chip "one
+    cell again", and `recordVerdict` writes for it. A row drawn before its
+    sides have been looked up keeps the buttons disabled if a split is
+    recorded; clicking the row looks them up. A `split_rejected` written
+    this way is the latest verdict, over the `split_executed` of the cut
+    that was undone; the earlier row stays in the table.
+17. **A verdict and a cut of one site in the same moments.** `recordVerdict`
+    asks again, after its lookups, whether the site's cut is being
+    submitted or waiting to be recorded, and looks the roots up once more
+    if any multicut finished while it was looking (its answers may be from
+    before the cut). Posts are one at a time per site: a second "Not a
+    split" is dropped, but a `split_executed` waits for a post in flight
+    and is then written, so it is the latest row. Before, it was dropped
+    and had to be retried by hand.
+18. **A cut whose sides cannot be looked up afterwards keeps its operation
+    id.** It is held like a cut whose post failed, with the roots the cut
+    made, and the row shows "cut, not recorded" and "Record split". That
+    button looks the sides up again and writes `split_executed` with `op=`
+    only if both are on those roots (the rule of 2.5). If they are one
+    cell, or apart on other roots (edited again since), nothing is written
+    with the id and the cut is no longer held; in the second case the site
+    then reads as found already separated. While it is held neither
+    "Not a split" nor a `found=separated` record is written for the site.
+    Held in memory only: a reload of the page loses it, as it loses a
+    failed post.
+19. **Root lookups are quiet.** The sweep, a row click and the checks
+    before a record go through `GrapheneGraphSource.getRootQuiet`, which
+    shows no status message and leaves none on failure. A sweep stops at
+    its first failed lookup (at most the eight in flight are let finish)
+    and that page is not swept again until the reload button or a cut; one
+    line under the list says so. Other pages are still tried, each to its
+    own first failure.
+20. **Another file asked for stops a row click still in flight**: the
+    pending `arm()` is cancelled when the file is asked for
+    (`cancelPendingArm`), not when it arrives. One pick of a root fetches
+    its file once.
+21. **Stale roots after a cut made by hand.** A finished multicut that is
+    not the armed site's, but is on a root one of the open file's rows is
+    on, drops the cached roots, and the page is swept again.
+22. **The proofread label** is asked for again after the reload button, and
+    after the layer changes datastack; one failed query no longer silences
+    it for the life of the layer.
+23. **A directory listing with a link that cannot be decoded** (a stray
+    `%`) loses that link only. Both panes read listings through this.
+24. **After a multicut the roots of the submitted points are deselected**,
+    as the loop in `submitMulticut` always meant to: it read the point sets
+    after they had been emptied, so it never ran.
 
 ### 5.3 Not verified: needs a live CAVE or chunkedgraph session
 
@@ -839,6 +894,22 @@ row was made during development.
     can still both post, and latest-wins then picks one of two equivalent
     rows), and that CAVE accepts a `tag2` ending in `;found=separated`.
     Tested against stand-ins only.
+
+13. **Quiet lookups against a real server.** That `getRootQuiet` shows
+    nothing while a page is swept and after a refused lookup (a 4xx or 5xx
+    from the chunkedgraph, or an expired login), and what the server
+    answers for a supervoxel it does not know: any failure stops that
+    page's sweep, so a file with one bad id leaves the rest of its page
+    unlabelled until the rows are clicked.
+14. **Undo, then judge again** (5.2 item 16): cut a site on a test layer,
+    undo the cut, reload the roots, and check the row offers its three
+    buttons and that "Not a split" is accepted by CAVE as the latest row.
+15. **The races of 5.2 items 17 and 18** were driven with stand-ins whose
+    answers were held back; in a browser they need the `/split`, the
+    `/root` and the decision post throttled in devtools.
+16. **Deselecting the roots of the submitted points** (5.2 item 24) after a
+    real multicut: `submitMulticut` has no unit test, only the helper that
+    names the roots.
 
 A fixture for step 9 is `SPLIT_FIXTURE_TEXT` in `twig_splitter_fixture.ts`.
 Its ids are invented, so it shows the list and navigation but resolves no

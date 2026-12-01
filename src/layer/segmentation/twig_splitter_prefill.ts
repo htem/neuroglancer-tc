@@ -86,6 +86,8 @@ export interface GrapheneStateLike {
 /** graphene's GrapheneGraphSource, as far as the splitter touches it. */
 export interface SplitterGraph {
   getRoot?(id: bigint): Promise<bigint>;
+  /** getRoot without its status messages: see GrapheneGraphSource. */
+  getRootQuiet?(id: bigint): Promise<bigint>;
   state?: GrapheneStateLike;
 }
 

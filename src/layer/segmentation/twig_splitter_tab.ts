@@ -204,6 +204,12 @@ export class TwigSplitterTab extends Tab {
   private result: SplitResult | undefined;
   /** Bumped per file open; an older fetch that returns late is dropped. */
   private fileLoad = 0;
+  /**
+   * The file being fetched, "" when none is. One pick of a root reaches
+   * openFile two or three times (`input`, the `change` its blur fires,
+   * Enter): the file is downloaded once.
+   */
+  private fetching = "";
   private page = 0;
 
   private catalogStatus = document.createElement("span");
@@ -238,11 +244,13 @@ export class TwigSplitterTab extends Tab {
   /** Supervoxels a finished sweep has asked about, per file and roots epoch. */
   private swept = { key: "", svs: new Set<string>() };
   /**
-   * The file and roots epoch of a sweep that stopped short for a reason of
-   * the session's (it was disposed, the graph went away). Not tried again
-   * until the epoch changes: see maybeSweep.
+   * The file, roots epoch and page of a sweep that stopped short: a lookup
+   * failed, or for a reason of the session's (it was disposed, the graph
+   * went away). Not tried again until the epoch changes: see maybeSweep.
    */
   private sweepStalled = "";
+  /** The page (as sweepStalled) the "could not be looked up" line is for. */
+  private sweepNote = "";
 
   constructor(public layer: SegmentationUserLayer) {
     super();
@@ -470,6 +478,7 @@ export class TwigSplitterTab extends Tab {
 
   private reload() {
     this.session.forgetRoots();
+    this.session.retryProofread();
     this.swept = { key: "", svs: new Set() };
     void this.session.loadDecisions(true);
     if (this.catalogUrl) void this.loadCatalog(true);
@@ -547,6 +556,7 @@ export class TwigSplitterTab extends Tab {
       return;
     }
     // Both `input` and `change` reach here for one pick; once is enough.
+    // (While the file is still on its way, openFile is what says so.)
     if (this.result?.name === entry.file) return;
     void this.openFile(entry.file);
   }
@@ -586,12 +596,20 @@ export class TwigSplitterTab extends Tab {
       this.message(`"${name}" is not a split result file name.`, 5000);
       return;
     }
+    // Already on its way: the same pick, heard a second time.
+    if (name === this.fetching) return;
     // Another file is about to replace the one shown. The site armed from
     // the old file goes NOW, not when the fetch returns: the control that
     // asked for this has just handed the keyboard back to the viewer, where
-    // Enter submits whatever the multicut tool holds.
-    if (name !== this.result?.name) this.session.clearPrefill();
+    // Enter submits whatever the multicut tool holds. So does a row click
+    // still looking its roots up: left alone it would place its points
+    // while the new file is being fetched.
+    if (name !== this.result?.name) {
+      this.session.clearPrefill();
+      this.session.cancelPendingArm();
+    }
     const load = ++this.fileLoad;
+    this.fetching = name;
     const url = this.base() + name;
     try {
       const response = await fetch(url);
@@ -602,6 +620,8 @@ export class TwigSplitterTab extends Tab {
     } catch (e) {
       if (load !== this.fileLoad || this.wasDisposed) return;
       this.message(`could not open ${url}: ${e}`, 6000);
+    } finally {
+      if (load === this.fileLoad) this.fetching = "";
     }
   }
 
@@ -641,6 +661,7 @@ export class TwigSplitterTab extends Tab {
   private closeResult() {
     if (this.result === undefined && !this.state.file) return;
     this.fileLoad++;
+    this.fetching = "";
     this.result = undefined;
     this.page = 0;
     this.state.file = "";
@@ -988,7 +1009,19 @@ export class TwigSplitterTab extends Tab {
       }
     }
     const executed = status.verdict?.tag === "split_executed";
-    const cut = status.separated !== undefined || status.unrecorded || executed;
+    // A split was recorded AND the two sides are one cell today: the cut
+    // was undone, or merged back. The site is uncut and can be judged, and
+    // cut, again.
+    const rejoined = executed && status.joined;
+    // Cut, as far as the row can tell: what the graph says today, a cut
+    // made here still to be recorded, or a recorded split whose sides have
+    // not been looked up yet (the sweep is on its way, or failed; a click
+    // on the row looks them up). The session decides again, from fresh
+    // lookups, whatever is drawn here.
+    const cut =
+      status.separated !== undefined ||
+      status.unrecorded ||
+      (executed && !status.joined);
     if (status.verdict !== undefined) {
       row.classList.add("neuroglancer-twig-capture-row-done");
     }
@@ -1045,10 +1078,14 @@ export class TwigSplitterTab extends Tab {
     } else if (status.verdict !== undefined) {
       add(
         SPLIT_VERDICT_LABELS[status.verdict.tag],
-        status.verdict.found
-          ? "The latest verdict recorded in CAVE: the site was found " +
+        rejoined
+          ? "The latest verdict recorded in CAVE. The two sides are one " +
+              "cell again today (the cut was undone, or merged back), so " +
+              "the site can be judged or cut again."
+          : status.verdict.found
+            ? "The latest verdict recorded in CAVE: the site was found " +
               "already separated, not cut from this pane."
-          : "The latest verdict recorded in CAVE.",
+            : "The latest verdict recorded in CAVE.",
         "neuroglancer-twig-capture-tag",
         `neuroglancer-twig-splitter-verdict-${status.verdict.tag}`,
       );
@@ -1060,6 +1097,15 @@ export class TwigSplitterTab extends Tab {
           "Record split.",
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-verdict-split_executed",
+      );
+    }
+    if (rejoined && !status.posting && !status.unrecorded) {
+      add(
+        "one cell again",
+        "A split is recorded for this site, but its two sides are one " +
+          "cell today: the cut was undone, or merged back.",
+        "neuroglancer-twig-capture-tag",
+        "neuroglancer-twig-capture-tag-warn",
       );
     }
     if (status.armed) {
@@ -1114,7 +1160,7 @@ export class TwigSplitterTab extends Tab {
               "made from this pane. Record that in CAVE as a split found " +
               "already separated (no operation id), attributed to you. " +
               "Nothing in the segmentation changes."
-            : executed
+            : executed && !rejoined
               ? "This split is already recorded."
               : status.separated !== undefined
                 ? "The two sides are already separate cells and a split " +
@@ -1184,8 +1230,19 @@ export class TwigSplitterTab extends Tab {
    * supervoxels of the rows on this page, at most 200 lookups, eight at a
    * time. Each supervoxel is asked once per file and roots epoch. Progress
    * is patched into one line; the list is rebuilt once, at the end.
+   *
+   * A sweep that meets a failing lookup stops there, and this page is not
+   * swept again until the roots epoch changes (the reload button, a cut):
+   * the lookups are made unasked, and a server that is down is not to be
+   * asked a hundred times a page. One line under the list says so.
    */
   private async maybeSweep(result: SplitResult, shown: readonly SplitSite[]) {
+    const stallKey = `${result.name}|${this.session.rootsEpoch}|${this.page}`;
+    // The line about a failed sweep is about one page of one file.
+    if (!this.sweeping && this.sweepNote && this.sweepNote !== stallKey) {
+      this.sweepNote = "";
+      this.checkEl.textContent = "";
+    }
     if (
       this.sweeping ||
       this.session.wasDisposed ||
@@ -1195,7 +1252,7 @@ export class TwigSplitterTab extends Tab {
       return;
     }
     const key = `${result.name}|${this.session.rootsEpoch}`;
-    if (this.sweepStalled === key) return;
+    if (this.sweepStalled === stallKey) return;
     if (this.swept.key !== key) this.swept = { key, svs: new Set() };
     const swept = this.swept;
     const todo = shown.filter(
@@ -1213,8 +1270,9 @@ export class TwigSplitterTab extends Tab {
       this.swept === swept;
     this.sweeping = true;
     let finished = false;
+    let failed = false;
     try {
-      finished = await this.session.sweep(
+      const outcome = await this.session.sweep(
         result,
         todo,
         current,
@@ -1223,6 +1281,8 @@ export class TwigSplitterTab extends Tab {
           this.checkEl.textContent = `checking roots ${done}/${total}`;
         },
       );
+      finished = outcome === "done";
+      failed = outcome === "failed";
       if (finished) {
         for (const s of todo) {
           swept.svs.add(s.side_a.point.supervoxel_id);
@@ -1238,12 +1298,21 @@ export class TwigSplitterTab extends Tab {
           // meanwhile this also starts the sweep for the rows now showing.
           this.render();
         } else {
-          // It stopped short and nothing here changed: the reason is the
-          // session's (disposed with its layer, or the graph went away) and
-          // will be the same next time. Rendering would start the same
-          // sweep again, without end and without a pause; wait for the
-          // roots epoch to change (a reload, a cut) instead.
-          this.sweepStalled = key;
+          // It stopped short and nothing here changed: a lookup failed, or
+          // the reason is the session's (disposed with its layer, or the
+          // graph went away), and it will be the same next time. Rendering
+          // would start the same sweep again, without end and without a
+          // pause; wait for the roots epoch to change (a reload, a cut)
+          // instead.
+          this.sweepStalled = stallKey;
+          if (failed) {
+            this.sweepNote = stallKey;
+            this.checkEl.textContent =
+              "today's roots could not be looked up for every row here; " +
+              "↻ tries again";
+            // With the roots that did arrive.
+            this.render();
+          }
         }
       }
     }

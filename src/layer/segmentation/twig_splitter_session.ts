@@ -119,6 +119,12 @@ export type ArmOutcome =
   /** A later click took over while this one was still looking things up. */
   | "superseded";
 
+/**
+ * What a page sweep came to: it ran to the end, the tab moved on (or the
+ * session went away), or a lookup failed and the rest were not asked.
+ */
+export type SweepOutcome = "done" | "stopped" | "failed";
+
 /** What recording a site found already separated came to. */
 export type FoundOutcome =
   /** One split_executed row with found=separated was written. */
@@ -149,6 +155,12 @@ export interface SiteStatus {
   posting: boolean;
   /** The two sides are on different roots today. */
   separated: { rootA: bigint; rootB: bigint } | undefined;
+  /**
+   * Both sides were looked up and are on ONE root today. With a latest
+   * verdict of split_executed this is a cut that was undone (or merged
+   * back): the site can be judged, and cut, again.
+   */
+  joined: boolean;
   /** A cut was made from this pane and its record did not go through. */
   unrecorded: boolean;
   armed: boolean;
@@ -189,11 +201,27 @@ export class TwigSplitterSession extends RefCounted {
   /** Sites whose "found already separated" record is being checked. */
   private recording = new Set<string>();
   /**
-   * Cuts made from this pane whose split_executed row failed to post. Kept
-   * with the operation id, which cannot be recovered later; the row's Split
-   * button retries from here.
+   * Cuts made from this pane whose split_executed row is still to be
+   * written: the post failed, or the roots could not be looked up after
+   * the cut. Kept with the operation id, which cannot be recovered later;
+   * the row's Record split button retries from here.
+   *
+   * `unchecked` is set when the lookups after the cut failed, so it is not
+   * yet known that the cut separated the site's two sides. It holds the
+   * roots the cut made; split() looks the sides up again and posts only if
+   * both are on those roots.
    */
-  private unrecorded = new Map<string, { cell: string; op?: string }>();
+  private unrecorded = new Map<
+    string,
+    { cell: string; op?: string; unchecked?: readonly bigint[] }
+  >();
+  /** One post at a time per site: the post in flight, or the queue's end. */
+  private postQueue = new Map<string, Promise<unknown>>();
+  /**
+   * Bumped by every finished multicut, as it is reported. A root looked up
+   * before that may be from before the cut: recordVerdict looks again.
+   */
+  private cuts = 0;
 
   /** Today's root per supervoxel, for one result file at a time. */
   private rootsFile = "";
@@ -311,11 +339,21 @@ export class TwigSplitterSession extends RefCounted {
     return this.graph()?.getRoot !== undefined;
   }
 
+  /**
+   * Today's root of a supervoxel; undefined when it cannot be read.
+   *
+   * QUIETLY: graphene's own getRoot puts up a status message per call and
+   * leaves a sticky error behind when the server refuses, which is right
+   * for one lookup the user asked for and not for a page of them made
+   * unasked. Its quiet form is used where the graph has one.
+   */
   private async rootOf(sv: string): Promise<bigint | undefined> {
     const graph = this.graph();
     if (graph?.getRoot === undefined) return undefined;
     try {
-      return await graph.getRoot(BigInt(sv));
+      return graph.getRootQuiet !== undefined
+        ? await graph.getRootQuiet(BigInt(sv))
+        : await graph.getRoot(BigInt(sv));
     } catch {
       return undefined;
     }
@@ -483,6 +521,7 @@ export class TwigSplitterSession extends RefCounted {
       splitRecorded: this.hasExecuted(key),
       posting: this.posting.has(key) || this.recording.has(key),
       separated: this.separation(result, site),
+      joined: this.joined(result, site),
       unrecorded: this.unrecorded.has(key),
       armed:
         this.armed !== undefined &&
@@ -518,6 +557,16 @@ export class TwigSplitterSession extends RefCounted {
     }
   }
 
+  /**
+   * Stop an arm() that is still looking roots up: it places nothing when
+   * its lookups return. For the moment the reviewer asks for another file,
+   * which is before that file has arrived (fileOpened comes too late: the
+   * lookups of a row clicked just before can return during the fetch).
+   */
+  cancelPendingArm() {
+    this.clicks++;
+  }
+
   /** The tab no longer shows any file (it connected to another catalog). */
   fileClosed() {
     // As in fileOpened: a pending arm() is for a file no longer shown.
@@ -549,6 +598,16 @@ export class TwigSplitterSession extends RefCounted {
     return { rootA, rootB };
   }
 
+  /** Both sides looked up, and on one root today. */
+  private joined(result: SplitResult, site: SplitSite): boolean {
+    if (this.rootsFile !== result.name) return false;
+    const rootA = this.roots.get(site.side_a.point.supervoxel_id);
+    return (
+      rootA !== undefined &&
+      rootA === this.roots.get(site.side_b.point.supervoxel_id)
+    );
+  }
+
   /**
    * The neuron's root today: the root most of the file's resolved points
    * are on. Never the file's root_id, which goes out of date with any edit.
@@ -573,16 +632,19 @@ export class TwigSplitterSession extends RefCounted {
    * say so. Supervoxels already resolved are skipped.
    *
    * `current` is asked before each lookup; the sweep stops when it turns
-   * false (another file or page). Returns whether it ran to the end. The
-   * caller re-renders once then; `progress` is for patching one line.
+   * false (another file or page). It also stops at the first lookup that
+   * fails: a server that is down or refusing would otherwise be asked up to
+   * 200 times, unasked. The lookups already on their way (at most eight)
+   * are let finish. The caller re-renders once after "done"; `progress` is
+   * for patching one line.
    */
   async sweep(
     result: SplitResult,
     sites: readonly SplitSite[],
     current: () => boolean,
     progress?: (done: number, total: number) => void,
-  ): Promise<boolean> {
-    if (!this.hasGraph() || this.foreign(result)) return false;
+  ): Promise<SweepOutcome> {
+    if (!this.hasGraph() || this.foreign(result)) return "stopped";
     this.useFile(result.name);
     const roots = this.roots;
     const wanted = new Set<string>();
@@ -596,15 +658,21 @@ export class TwigSplitterSession extends RefCounted {
     }
     const list = [...wanted];
     let done = 0;
+    let failed = false;
     await runPool(list, LOOKUPS_AT_ONCE, async (sv) => {
-      if (!current() || this.wasDisposed) return;
+      if (failed || !current() || this.wasDisposed) return;
       const root = await this.rootOf(sv);
+      if (root === undefined) {
+        failed = true;
+        return;
+      }
       // Into the map this sweep started with: if the file changed meanwhile
       // that map has been dropped, and the answer with it.
-      if (root !== undefined) roots.set(sv, root);
+      roots.set(sv, root);
       progress?.(++done, list.length);
     });
-    return current() && !this.wasDisposed;
+    if (!current() || this.wasDisposed) return "stopped";
+    return failed ? "failed" : "done";
   }
 
   // ---- proofread label of the neuron ---------------------------------------
@@ -616,18 +684,17 @@ export class TwigSplitterSession extends RefCounted {
    */
   proofreadMark(root: string): ProofreadMark | undefined {
     const datastack = this.layerDatastack();
-    if (
-      datastack === undefined ||
-      proofreadTables(datastack).length === 0 ||
-      this.proofreadFailed
-    ) {
+    if (datastack === undefined || proofreadTables(datastack).length === 0) {
       return undefined;
     }
     if (this.proofreadFor !== datastack) {
+      // Another datastack: its marks, and a failure, are not this one's.
       this.proofreadFor = datastack;
       this.proofread = new Map();
       this.proofreadAsked = new Set();
+      this.proofreadFailed = false;
     }
+    if (this.proofreadFailed) return undefined;
     const mark = this.proofread.get(root);
     if (mark !== undefined || this.proofreadAsked.has(root)) return mark;
     const store = this.store();
@@ -640,11 +707,23 @@ export class TwigSplitterSession extends RefCounted {
         this.changed.dispatch();
       })
       .catch(() => {
+        if (this.proofreadFor !== datastack) return;
         // Once: a missing login would otherwise retry on every render. The
-        // label is context, so its absence is not worth a toast.
+        // label is context, so its absence is not worth a toast. Until the
+        // reviewer reloads: see retryProofread.
         this.proofreadFailed = true;
+        this.proofreadAsked.delete(root);
       });
     return undefined;
+  }
+
+  /**
+   * Ask for proofread marks again after a failed query (the reload button).
+   * One failure otherwise silences the label for the life of the layer,
+   * and the usual cause, a login that had run out, is one a reviewer fixes.
+   */
+  retryProofread() {
+    this.proofreadFailed = false;
   }
 
   // ---- arming: pre-fill the multicut tool ------------------------------------
@@ -842,8 +921,22 @@ export class TwigSplitterSession extends RefCounted {
   // ---- a multicut finished -------------------------------------------------
 
   private async onCompleted(completion: MulticutCompletionLike) {
+    // A root looked up before this moment may be from before the cut.
+    this.cuts++;
     const armed = this.armed;
-    if (!completionConcerns(armed, completion)) return;
+    if (!completionConcerns(armed, completion)) {
+      // Not the armed site's cut, but perhaps a cut of a cell the open
+      // file's rows are on (made by hand in the tool): their roots are
+      // then out of date, and so is "already separated" on every row.
+      const touched = new Set([completion.oldRoot, ...completion.newRoots]);
+      for (const root of this.roots.values()) {
+        if (!touched.has(root)) continue;
+        this.forgetRoots();
+        this.changed.dispatch();
+        break;
+      }
+      return;
+    }
     // The tool has emptied the multicut state: nothing of ours is in it.
     this.armed = undefined;
     this.clearAfterSubmit = false;
@@ -864,17 +957,18 @@ export class TwigSplitterSession extends RefCounted {
       }
     }
     const outcome = splitOutcome(armed, completion, rootA, rootB);
+    const key = splitKey(result.src, site.id);
+    // An operation id that is not a plain number cannot go into tag2.
+    const op =
+      completion.operationId !== undefined &&
+      /^\d+$/.test(completion.operationId)
+        ? completion.operationId
+        : undefined;
     if (outcome.kind === "executed") {
-      const key = splitKey(result.src, site.id);
       const refusal = this.refusal(result);
       if (refusal !== undefined) {
         this.notify(`the cut was made but not recorded: ${refusal}.`, 7000);
       } else {
-        // An operation id that is not a plain number cannot go into tag2.
-        const op =
-          outcome.operationId !== undefined && /^\d+$/.test(outcome.operationId)
-            ? outcome.operationId
-            : undefined;
         // Held BEFORE the post, so a failed post can be retried with the
         // operation id, which nothing can recover afterwards.
         this.unrecorded.set(key, { cell: String(outcome.cell), op });
@@ -915,11 +1009,27 @@ export class TwigSplitterSession extends RefCounted {
         8000,
       );
     } else if (outcome.kind === "unknown") {
-      this.notify(
-        "a cut was made, but the site's sides could not be looked up " +
-          "afterwards, so nothing was recorded. Click the row to check it.",
-        8000,
-      );
+      // Whether this cut separated the two sides is not known yet. Its
+      // operation id is kept all the same, with the roots it made: were it
+      // dropped, the site would later be seen as "found already separated"
+      // and a cut made from this pane recorded without its id. Record split
+      // looks the sides up again (see split).
+      const refusal = this.refusal(result);
+      if (refusal !== undefined) {
+        this.notify(`the cut was made but not recorded: ${refusal}.`, 7000);
+      } else {
+        this.unrecorded.set(key, {
+          cell: String(completion.oldRoot),
+          op,
+          unchecked: [...completion.newRoots],
+        });
+        this.notify(
+          "a cut was made, but the site's sides could not be looked up " +
+            "afterwards, so it is NOT recorded yet. Press Record split on " +
+            "the row to check again and record it.",
+          9000,
+        );
+      }
     }
     this.changed.dispatch();
   }
@@ -930,6 +1040,12 @@ export class TwigSplitterSession extends RefCounted {
    * Post one row. Refuses when decisions are not allowed for the layer or
    * the file belongs to another datastack. A missing CAVE token makes the
    * store throw: it never opens a login.
+   *
+   * One post at a time per site. While one is in flight a second
+   * split_rejected / split_unsure is dropped (a double click), but a
+   * split_executed WAITS for it and is then posted: it records an edit
+   * that has been made, and written after the other row it is the latest,
+   * which is what a site that was cut must read as.
    */
   private async post(
     result: SplitResult,
@@ -947,32 +1063,50 @@ export class TwigSplitterSession extends RefCounted {
     const store = this.store();
     if (store === undefined) return false;
     const key = splitKey(result.src, site.id);
-    if (this.posting.has(key)) return false;
+    if (this.postQueue.has(key)) {
+      if (verdict !== "split_executed") return false;
+      for (
+        let ahead = this.postQueue.get(key);
+        ahead !== undefined;
+        ahead = this.postQueue.get(key)
+      ) {
+        await ahead;
+      }
+      // From the top: the layer may have changed datastack meanwhile.
+      return this.post(result, site, verdict, cell, op, found);
+    }
     const forStore = this.decisionsFor;
+    const posting = (async () => {
+      try {
+        const row = await postSplitDecision(store, {
+          src: result.src,
+          site,
+          verdict,
+          cell,
+          op,
+          found,
+        });
+        if (verdict === "split_executed") this.unrecorded.delete(key);
+        if (this.decisionsFor === forStore) {
+          if (verdict === "split_executed") this.ownExecuted.add(key);
+          this.ownPosts.push({ at: Date.now(), row });
+          // The new row is the latest whatever the clocks say: the cached
+          // one was read before it was written.
+          this.decisions.set(key, row);
+        }
+        return true;
+      } catch (e) {
+        this.notify(`decision NOT saved: ${e}`, 7000);
+        return false;
+      }
+    })();
+    this.postQueue.set(key, posting);
     this.posting.add(key);
     this.changed.dispatch();
     try {
-      const row = await postSplitDecision(store, {
-        src: result.src,
-        site,
-        verdict,
-        cell,
-        op,
-        found,
-      });
-      if (verdict === "split_executed") this.unrecorded.delete(key);
-      if (this.decisionsFor === forStore) {
-        if (verdict === "split_executed") this.ownExecuted.add(key);
-        this.ownPosts.push({ at: Date.now(), row });
-        // The new row is the latest whatever the clocks say: the cached one
-        // was read before it was written.
-        this.decisions.set(key, row);
-      }
-      return true;
-    } catch (e) {
-      this.notify(`decision NOT saved: ${e}`, 7000);
-      return false;
+      return await posting;
     } finally {
+      this.postQueue.delete(key);
       this.posting.delete(key);
       this.changed.dispatch();
     }
@@ -992,13 +1126,21 @@ export class TwigSplitterSession extends RefCounted {
    * Record "Not a split" or "Unsure". Writes one row and changes nothing in
    * the segmentation. `cell=` is the root of both sides today.
    *
-   * ONLY FOR A SITE THAT IS STILL UNCUT, checked here and not left to the
+   * ONLY FOR A SITE THAT IS UNCUT TODAY, checked here and not left to the
    * disabled button, which is drawn from a sweep and a verdict cache that
    * may both be out of date. A split_rejected row written after the cut
    * would replace split_executed under latest-wins and read as a hard
-   * negative in training. So both sides are looked up afresh (two lookups),
-   * and nothing is written when they are on different roots, when this
-   * session knows the site as cut, or while its cut is being submitted.
+   * negative in training. "Uncut" is what the GRAPH says, asked afresh (two
+   * lookups): nothing is written when the sides are on different roots.
+   * Not what the verdict cache says: a site whose latest verdict is
+   * split_executed and whose two sides are one cell again (the cut was
+   * undone, or merged back) can be judged again.
+   *
+   * Nor is anything written while this session still has a cut of its own
+   * to record for the site, or while the site's cut is being submitted;
+   * both are asked again after the lookups. A multicut that finishes while
+   * the lookups are in flight makes them be asked once more, since their
+   * answers may be from before it.
    */
   async recordVerdict(
     result: SplitResult,
@@ -1011,32 +1153,27 @@ export class TwigSplitterSession extends RefCounted {
       return false;
     }
     const key = splitKey(result.src, site.id);
-    const knownCut = () =>
-      this.unrecorded.has(key) ||
-      this.decisions.get(key)?.tag === "split_executed";
-    const refuseCut = () => {
-      this.notify(
-        "this site is already cut, so there is no split decision left to " +
-          "record; nothing was written.",
-        6000,
-      );
-      return false;
-    };
-    if (knownCut()) return refuseCut();
-    if (this.submittingSite(result, site)) {
-      this.notify(
-        "this site's cut is being submitted; nothing was written. Wait for " +
-          "the server's answer.",
-        6000,
-      );
+    const held = (): string | undefined =>
+      this.unrecorded.has(key)
+        ? "a cut made from this pane is still to be recorded for this " +
+          "site; nothing was written. Press Record split on the row first."
+        : this.submittingSite(result, site)
+          ? "this site's cut is being submitted; nothing was written. " +
+            "Wait for the server's answer."
+          : undefined;
+    const heldAtClick = held();
+    if (heldAtClick !== undefined) {
+      this.notify(heldAtClick, 6000);
       return false;
     }
     const svA = site.side_a.point.supervoxel_id;
     const svB = site.side_b.point.supervoxel_id;
-    const [rootA, rootB] = await Promise.all([
-      this.rootOf(svA),
-      this.rootOf(svB),
-    ]);
+    let rootA: bigint | undefined;
+    let rootB: bigint | undefined;
+    for (let cuts = -1; cuts !== this.cuts; ) {
+      cuts = this.cuts;
+      [rootA, rootB] = await Promise.all([this.rootOf(svA), this.rootOf(svB)]);
+    }
     if (this.rootsFile === result.name) {
       if (rootA !== undefined) this.roots.set(svA, rootA);
       if (rootB !== undefined) this.roots.set(svB, rootB);
@@ -1058,10 +1195,17 @@ export class TwigSplitterSession extends RefCounted {
       );
       return false;
     }
-    // A cut made from this pane may have been recorded during the lookups.
-    if (knownCut()) return refuseCut();
+    // The reviewer may have submitted this site's cut during the lookups,
+    // or a cut of it may have come back and still be waiting to be recorded.
+    const heldNow = held();
+    if (heldNow !== undefined) {
+      this.changed.dispatch();
+      this.notify(heldNow, 6000);
+      return false;
+    }
     const saved = await this.post(result, site, verdict, String(rootA));
-    // The verdict is in: the pre-fill for this site has done its job.
+    // The verdict is in: the pre-fill for this site has done its job. Not
+    // if its cut was submitted meanwhile: clearPrefill puts that off.
     if (
       saved &&
       this.armed !== undefined &&
@@ -1069,16 +1213,20 @@ export class TwigSplitterSession extends RefCounted {
       this.armed.site === site.id
     ) {
       this.clearPrefill();
-      this.changed.dispatch();
     }
+    // The roots just read may have changed what the row shows.
+    this.changed.dispatch();
     return saved;
   }
 
   /**
    * The Split button. One of two things:
    *
-   *   1. a cut made from this pane whose record failed: post it again, with
-   *      the cell and the operation id that were kept;
+   *   1. a cut made from this pane that is still to be recorded: post it,
+   *      with the cell and the operation id that were kept. If the roots
+   *      could not be looked up after the cut, they are looked up now
+   *      first, and the row is written only if both sides are on roots that
+   *      cut made (the test splitOutcome applies straight after a cut);
    *   2. otherwise arm the site, exactly as clicking the row does.
    *
    * It never cuts anything itself, and it never records a split this
@@ -1095,6 +1243,12 @@ export class TwigSplitterSession extends RefCounted {
     const key = splitKey(result.src, site.id);
     const kept = this.unrecorded.get(key);
     if (kept !== undefined) {
+      // A second click while the first is still checking or posting.
+      if (this.recording.has(key) || this.posting.has(key)) {
+        return "not-recorded";
+      }
+      if (kept.unchecked !== undefined && !(await this.checkKept(result, site)))
+        return "not-recorded";
       return (await this.post(
         result,
         site,
@@ -1106,6 +1260,77 @@ export class TwigSplitterSession extends RefCounted {
         : "not-recorded";
     }
     return this.arm(result, site);
+  }
+
+  /**
+   * A cut made from this pane whose two sides could not be looked up after
+   * it: look them up now. True when both are on roots that cut made, so
+   * the cut separated them and its row may be written with its operation
+   * id. Otherwise nothing is to be posted, and why is said:
+   *
+   *   - a lookup failed again: the cut stays held, to be tried again;
+   *   - the sides are one cell: the cut was elsewhere on the cell (or has
+   *     been undone), and there is nothing to record. No longer held;
+   *   - the sides are apart but not both on that cut's roots: later edits
+   *     have moved them on, or they were apart before it. That this cut
+   *     separated them can no longer be shown, so its id is not put on a
+   *     row. No longer held; the site reads as found already separated.
+   */
+  private async checkKept(
+    result: SplitResult,
+    site: SplitSite,
+  ): Promise<boolean> {
+    const key = splitKey(result.src, site.id);
+    const svA = site.side_a.point.supervoxel_id;
+    const svB = site.side_b.point.supervoxel_id;
+    this.recording.add(key);
+    this.changed.dispatch();
+    try {
+      const [rootA, rootB] = await Promise.all([
+        this.rootOf(svA),
+        this.rootOf(svB),
+      ]);
+      const kept = this.unrecorded.get(key);
+      if (kept?.unchecked === undefined) return kept !== undefined;
+      if (rootA === undefined || rootB === undefined) {
+        this.notify(
+          "this site's two sides still cannot be looked up in the " +
+            "chunkedgraph; nothing was written. The cut is kept, with its " +
+            "operation id: try Record split again.",
+          7000,
+        );
+        return false;
+      }
+      if (this.rootsFile === result.name) {
+        this.roots.set(svA, rootA);
+        this.roots.set(svB, rootB);
+      }
+      if (rootA === rootB) {
+        this.unrecorded.delete(key);
+        this.notify(
+          "the two sides of this site are one cell today, so the cut made " +
+            "here did not separate them (or was undone); nothing was " +
+            "recorded for it.",
+          8000,
+        );
+        return false;
+      }
+      if (!kept.unchecked.includes(rootA) || !kept.unchecked.includes(rootB)) {
+        this.unrecorded.delete(key);
+        this.notify(
+          "the two sides are separate cells, but no longer on the roots " +
+            "the cut made here left, so it cannot be shown that this cut " +
+            "separated them; nothing was recorded with its operation id.",
+          9000,
+        );
+        return false;
+      }
+      this.unrecorded.set(key, { cell: kept.cell, op: kept.op });
+      return true;
+    } finally {
+      this.recording.delete(key);
+      this.changed.dispatch();
+    }
   }
 
   /**

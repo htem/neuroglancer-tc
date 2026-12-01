@@ -481,6 +481,20 @@ describe("clearing the pre-fill", () => {
     expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(false);
   });
 
+  it("stops an arm still looking roots up as soon as another file is asked for", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const arming = w.session.arm(w.res, w.res.sites[0]);
+    // What the tab does the moment another file is picked, long before
+    // that file has arrived and fileOpened is called.
+    w.session.clearPrefill();
+    w.session.cancelPendingArm();
+    expect(await arming).toBe("superseded");
+    expect(w.sinks.size + w.sources.size).toBe(0);
+    expect(w.events).toEqual([]);
+    expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(false);
+  });
+
   it("stops an arm still looking roots up when the file is closed", async () => {
     const w = world();
     w.session.fileOpened(w.res);
@@ -730,13 +744,64 @@ describe("a finished multicut", () => {
     expect(w.messages.join(" ")).toMatch(/did not separate/);
   });
 
-  it("records nothing when the sides cannot be looked up afterwards", async () => {
+  it("keeps the operation id when the sides cannot be looked up afterwards, and Record split checks again", async () => {
     const w = world();
-    await w.session.arm(w.res, w.res.sites[0]);
-    w.roots.delete("76561197960265728");
+    w.session.fileOpened(w.res);
+    const site = w.res.sites[0];
+    await w.session.arm(w.res, site);
+    w.cutSite(0);
+    w.roots.delete("76561197960265728"); // the lookup after the cut fails
     await w.complete({});
     expect(w.posted).toHaveLength(0);
     expect(w.messages.join(" ")).toMatch(/could not be looked up/);
+    // Held, with its id: the row offers Record split.
+    expect(w.session.status(w.res, site).unrecorded).toBe(true);
+    // It can then not be recorded as merely "found" separated, without id,
+    // nor judged "Not a split".
+    expect(await w.session.recordFound(w.res, site)).toBe("not-recorded");
+    expect(await w.session.recordVerdict(w.res, site, "split_rejected")).toBe(
+      false,
+    );
+    // Still failing: still held, nothing written.
+    expect(await w.session.split(w.res, site)).toBe("not-recorded");
+    expect(w.session.status(w.res, site).unrecorded).toBe(true);
+    expect(w.posted).toHaveLength(0);
+    // The server answers again: both sides are on the roots that cut made.
+    w.roots.set("76561197960265728", NEW_A);
+    w.events.length = 0;
+    expect(await w.session.split(w.res, site)).toBe("recorded");
+    expect(w.posted).toHaveLength(1);
+    expect(w.posted[0].tag).toBe("split_executed");
+    expect(w.posted[0].tag2.endsWith(`cell=${ROOT};op=812345`)).toBe(true);
+    expect(w.posted[0].tag2).not.toMatch(/found=/);
+    expect(w.events).toEqual([]); // nothing armed, nothing placed
+    expect(w.session.status(w.res, site).unrecorded).toBe(false);
+  });
+
+  it("does not record a cut it could not check when it turns out not to have separated the sides", async () => {
+    // The cut was elsewhere on the cell: the sides are still together.
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    w.roots.delete("76561197960265728");
+    await w.complete({});
+    w.roots.set("76561197960265728", ROOT);
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("not-recorded");
+    expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(false);
+    expect(w.messages.join(" ")).toMatch(/did not separate/);
+    // The sides are apart, but not on that cut's roots: its id is not used.
+    const v = world();
+    v.session.fileOpened(v.res);
+    await v.session.arm(v.res, v.res.sites[0]);
+    v.cutSite(0);
+    v.roots.delete("76561197960265728");
+    await v.complete({});
+    v.roots.set("76561197960265728", 555n); // edited again since
+    expect(await v.session.split(v.res, v.res.sites[0])).toBe("not-recorded");
+    expect(v.session.status(v.res, v.res.sites[0]).unrecorded).toBe(false);
+    expect(v.messages.join(" ")).toMatch(/cannot be shown/);
+    expect(w.posted).toHaveLength(0);
+    expect(v.posted).toHaveLength(0);
   });
 
   it("follows the graph connection when it is replaced", async () => {
@@ -831,19 +896,122 @@ describe("recording a verdict", () => {
     w.store.postRow.mockRejectedValueOnce(new Error("CAVE is down"));
     await w.complete({});
     expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(true);
-    // Even if the two sides were joined again since (an undo).
-    for (const sv of w.roots.keys()) w.roots.set(sv, ROOT);
+    // A cut still to be recorded comes first, whatever the graph says.
     w.getRoot.mockClear();
     expect(
       await w.session.recordVerdict(w.res, w.res.sites[0], "split_rejected"),
     ).toBe(false);
+    expect(w.getRoot).not.toHaveBeenCalled();
+    expect(w.messages.join(" ")).toMatch(/still to be recorded/);
     expect(await w.session.split(w.res, w.res.sites[0])).toBe("recorded");
+    // Recorded, and the sides are apart: the graph says cut.
     expect(
       await w.session.recordVerdict(w.res, w.res.sites[0], "split_rejected"),
     ).toBe(false);
-    expect(w.getRoot).not.toHaveBeenCalled();
     expect(w.posted.map((r) => r.tag)).toEqual(["split_executed"]);
-    expect(w.messages.join(" ")).toMatch(/already cut/);
+    expect(w.messages.join(" ")).toMatch(/already separate cells/);
+  });
+
+  it("lets a site be judged again once its cut has been undone", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const site = w.res.sites[0];
+    await w.session.arm(w.res, site);
+    w.cutSite(0);
+    await w.complete({});
+    expect(w.session.verdict(w.res.src, site.id)?.tag).toBe("split_executed");
+    expect(w.session.status(w.res, site).joined).toBe(false);
+    // The cut is undone in the graph: both sides are one cell again. The
+    // latest verdict still says split_executed; the graph is what counts.
+    for (const sv of w.roots.keys()) w.roots.set(sv, 777n);
+    expect(await w.session.recordVerdict(w.res, site, "split_rejected")).toBe(
+      true,
+    );
+    expect(w.posted.map((r) => r.tag)).toEqual([
+      "split_executed",
+      "split_rejected",
+    ]);
+    expect(w.posted[1].tag2.endsWith("cell=777")).toBe(true);
+    expect(w.session.verdict(w.res.src, site.id)?.tag).toBe("split_rejected");
+    // The row is told the sides are joined, which is what enables it.
+    expect(w.session.status(w.res, site).joined).toBe(true);
+    expect(w.session.status(w.res, site).separated).toBeUndefined();
+  });
+
+  it("looks again when a cut lands while it was looking the sides up", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const site = w.res.sites[0];
+    await w.session.arm(w.res, site);
+    // The click first, with answers from before the cut still on their way
+    // when the cut comes back.
+    const stale = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return ROOT;
+    };
+    w.getRoot.mockImplementationOnce(stale).mockImplementationOnce(stale);
+    const verdict = w.session.recordVerdict(w.res, site, "split_rejected");
+    w.cutSite(0);
+    await w.submit().succeed();
+    expect(await verdict).toBe(false);
+    // One row, the split: no "Not a split" after it, and it was not
+    // dropped for a post in flight.
+    expect(w.posted.map((r) => r.tag)).toEqual(["split_executed"]);
+    expect(w.session.verdict(w.res.src, site.id)?.tag).toBe("split_executed");
+    expect(w.session.status(w.res, site).unrecorded).toBe(false);
+  });
+
+  it("writes nothing when the site's cut is submitted while it was looking the sides up", async () => {
+    const w = world();
+    const site = w.res.sites[0];
+    await w.session.arm(w.res, site);
+    const verdict = w.session.recordVerdict(w.res, site, "split_rejected");
+    const cut = w.submit(); // Enter in the tool, before the lookups return
+    expect(await verdict).toBe(false);
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.messages.join(" ")).toMatch(/being submitted/);
+    w.cutSite(0);
+    await cut.succeed();
+    expect(w.posted.map((r) => r.tag)).toEqual(["split_executed"]);
+  });
+
+  it("posts the split after a verdict still in flight, so the split is the latest", async () => {
+    const w = world();
+    const site = w.res.sites[0];
+    await w.session.arm(w.res, site);
+    // CAVE is slow to take the Not a split row.
+    let release = () => {};
+    w.store.postRow.mockImplementationOnce(async (row) => {
+      await new Promise<void>((resolve) => (release = resolve));
+      w.posted.push(row);
+      return 99;
+    });
+    const verdict = w.session.recordVerdict(w.res, site, "split_rejected");
+    for (let i = 0; i < 5; ++i) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(w.store.postRow).toHaveBeenCalledTimes(1);
+    // Meanwhile the reviewer submits the cut after all, and it succeeds.
+    w.cutSite(0);
+    await w.submit().succeed();
+    // The split's row waits its turn: it is neither sent alongside nor
+    // dropped.
+    expect(w.store.postRow).toHaveBeenCalledTimes(1);
+    expect(w.session.status(w.res, site).unrecorded).toBe(true);
+    release();
+    expect(await verdict).toBe(true);
+    for (let i = 0; i < 20; ++i) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(w.posted.map((r) => r.tag)).toEqual([
+      "split_rejected",
+      "split_executed",
+    ]);
+    expect(w.posted[1].tag2.endsWith(`cell=${ROOT};op=812345`)).toBe(true);
+    expect(w.session.verdict(w.res.src, site.id)?.tag).toBe("split_executed");
+    expect(w.session.status(w.res, site).unrecorded).toBe(false);
+    expect(w.session.status(w.res, site).posting).toBe(false);
+    expect(w.messages.join(" ")).not.toMatch(/NOT saved/);
   });
 
   it("writes nothing for a site whose cut is being submitted", async () => {
@@ -945,7 +1113,7 @@ describe("the writer's refusals", () => {
     expect(await w.session.arm(nameless, nameless.sites[0])).toBe("failed");
     expect(await w.session.split(nameless, nameless.sites[0])).toBe("failed");
     expect(await w.session.sweep(nameless, nameless.sites, () => true)).toBe(
-      false,
+      "stopped",
     );
     expect(w.events).toEqual([]);
     expect(w.getRoot).not.toHaveBeenCalled();
@@ -974,7 +1142,7 @@ describe("the Split button", () => {
     w.session.fileOpened(w.res);
     w.cutSite(0);
     // The sweep is what finds it separated.
-    expect(await w.session.sweep(w.res, w.res.sites, () => true)).toBe(true);
+    expect(await w.session.sweep(w.res, w.res.sites, () => true)).toBe("done");
     expect(w.session.status(w.res, w.res.sites[0]).separated).toBeDefined();
     // This path writes split_executed only for a multicut this session saw
     // succeed, with its operation id. This cut was made elsewhere: split()
@@ -1302,8 +1470,92 @@ describe("the sweep", () => {
       w.res.sites,
       () => asked++ < 2,
     );
-    expect(finished).toBe(false);
+    expect(finished).toBe("stopped");
     expect(w.getRoot.mock.calls.length).toBeLessThan(8);
+  });
+
+  it("stops at the first lookup that fails, and keeps what it had", async () => {
+    const w = world();
+    // 60 sites, 120 supervoxels; the server answers three and then fails.
+    const base = w.res.sites[3];
+    const sites = Array.from({ length: 60 }, (_x, i) => ({
+      ...base,
+      id: `s${i}`,
+      side_a: { ...base.side_a, point: { ...base.side_a.point } },
+      side_b: { ...base.side_b, point: { ...base.side_b.point } },
+    }));
+    sites.forEach((s, i) => {
+      s.side_a.point.supervoxel_id = String(1000 + 2 * i);
+      s.side_b.point.supervoxel_id = String(1001 + 2 * i);
+    });
+    for (const sv of [1000, 1001, 1002]) w.roots.set(String(sv), ROOT);
+    const res = { ...w.res, sites };
+    w.session.fileOpened(res);
+    expect(await w.session.sweep(res, sites, () => true)).toBe("failed");
+    // Those already on their way are let finish (eight at a time, and one
+    // more for each that was answered); the other hundred are not asked.
+    expect(w.getRoot.mock.calls.length).toBeLessThanOrEqual(11);
+    expect(w.session.status(res, sites[0]).joined).toBe(true);
+    expect(w.messages).toEqual([]);
+  });
+
+  it("uses the graph's quiet lookup where it has one", async () => {
+    const w = world();
+    const quiet = vi.fn(async (sv: bigint) => {
+      const root = w.roots.get(String(sv));
+      if (root === undefined) throw new Error("HTTP 500");
+      return root;
+    });
+    (
+      w.layer.displayState!.segmentationGroupState.value.graph
+        .value as unknown as { getRootQuiet: typeof quiet }
+    ).getRootQuiet = quiet;
+    w.session.fileOpened(w.res);
+    await w.session.sweep(w.res, w.res.sites, () => true);
+    await w.session.arm(w.res, w.res.sites[0]);
+    await w.session.recordVerdict(w.res, w.res.sites[1], "split_unsure");
+    w.cutSite(2);
+    await w.session.recordFound(w.res, w.res.sites[2]);
+    // getRoot puts up a status message per call: never from here.
+    expect(w.getRoot).not.toHaveBeenCalled();
+    expect(quiet.mock.calls.length).toBeGreaterThan(8);
+    expect(w.posted.map((r) => r.tag)).toEqual([
+      "split_unsure",
+      "split_executed",
+    ]);
+  });
+
+  it("drops the roots after a cut made by hand on a cell of the open file", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.sweep(w.res, w.res.sites, () => true);
+    let changes = 0;
+    w.session.changed.add(() => changes++);
+    // A cut of some other cell: the rows' roots are as good as before.
+    let epoch = w.session.rootsEpoch;
+    await w.complete({ oldRoot: 5n, newRoots: [6n, 7n] });
+    expect(w.session.rootsEpoch).toBe(epoch);
+    expect(changes).toBe(0);
+    // No site is armed, and the reviewer cuts the file's neuron by hand in
+    // the multicut tool: every row's root is out of date.
+    w.cutSite(1);
+    await w.complete({});
+    expect(w.session.rootsEpoch).toBeGreaterThan(epoch);
+    expect(changes).toBeGreaterThan(0);
+    expect(w.posted).toHaveLength(0);
+    // Swept again, the rows show it.
+    await w.session.sweep(w.res, w.res.sites, () => true);
+    expect(w.session.status(w.res, w.res.sites[1]).separated).toBeDefined();
+    // While a site IS armed, a cut that lands on one of the new roots.
+    await w.session.arm(w.res, w.res.sites[0]);
+    epoch = w.session.rootsEpoch;
+    for (const handler of w.handlers) {
+      handler({ oldRoot: NEW_A, newRoots: [8n, 9n], operationId: "1" });
+    }
+    expect(w.session.rootsEpoch).toBeGreaterThan(epoch);
+    // Not the armed site's cut: it stays armed, and nothing is recorded.
+    expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(true);
+    expect(w.posted).toHaveLength(0);
   });
 
   it("drops the roots after a cut, since every site may have moved", async () => {
@@ -1320,6 +1572,34 @@ describe("the sweep", () => {
     w.getRoot.mockClear();
     await w.session.sweep(w.res, w.res.sites, () => true);
     expect(w.getRoot).toHaveBeenCalledTimes(6);
+  });
+});
+
+describe("the proofread label", () => {
+  it("asks again after a failed query once the reviewer reloads", async () => {
+    const w = world();
+    const wait = async () => {
+      for (let i = 0; i < 10; ++i) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    };
+    w.store.liveQuery.mockRejectedValue(new Error("HTTP 401"));
+    expect(w.session.proofreadMark(String(ROOT))).toBeUndefined();
+    await wait();
+    const asked = w.store.liveQuery.mock.calls.length;
+    expect(asked).toBeGreaterThan(0);
+    // Not on every render after a failure...
+    w.session.proofreadMark(String(ROOT));
+    w.session.proofreadMark(String(NEW_A));
+    await wait();
+    expect(w.store.liveQuery.mock.calls.length).toBe(asked);
+    // ...but the failure is not for the life of the layer.
+    w.store.liveQuery.mockResolvedValue([]);
+    w.session.retryProofread();
+    w.session.proofreadMark(String(ROOT));
+    await wait();
+    expect(w.store.liveQuery.mock.calls.length).toBeGreaterThan(asked);
+    expect(w.messages).toEqual([]);
   });
 });
 
