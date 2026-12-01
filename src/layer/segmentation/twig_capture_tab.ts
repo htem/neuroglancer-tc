@@ -426,6 +426,30 @@ interface MergeEndpoint {
  * returns 0n and performs no edit. The working path is graphServer, and a
  * non-graphene graph simply will not have it.
  */
+/**
+ * Whether this browser has already been told, once, that a merge edits the
+ * shared segmentation under the user's name. Storage can be unavailable
+ * (private window, blocked site data); then the notice shows once per page.
+ */
+const MERGE_NOTICE_KEY = "neuroglancer-twig-capture-merge-notice-seen";
+let mergeNoticeSeenThisPage = false;
+function mergeNoticeSeen(): boolean {
+  if (mergeNoticeSeenThisPage) return true;
+  try {
+    return localStorage.getItem(MERGE_NOTICE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+function markMergeNoticeSeen() {
+  mergeNoticeSeenThisPage = true;
+  try {
+    localStorage.setItem(MERGE_NOTICE_KEY, "1");
+  } catch {
+    // remembered for this page only
+  }
+}
+
 /** Say that a graph edit is slow after this long ... */
 const SLOW_EDIT_MS = 8000;
 /** ... and give up on it after this long, so later edits are not stuck
@@ -3026,22 +3050,40 @@ export class TwigCaptureTab extends Tab {
           return "cancelled";
         }
       }
-      // SAFEGUARD: from the all-neurons list every row is a different
-      // neuron, so say which one before editing.
+      // From the all-neurons list every row is a different neuron, so say
+      // which one. The first such merge in this browser asks, and explains
+      // that merges edit the shared segmentation under the user's name;
+      // after that the same facts go in a status line and the merge
+      // proceeds. Reviewers merging down a list were dismissing the dialog
+      // on every row, which made it noise and trained them to click through
+      // the dialogs that do matter (a candidate that changed hands, a
+      // contact off the neuron: those still always ask).
       if (fromAll && !batch) {
         const syn = candidate.cand_synapses_total;
-        const ok = window.confirm(
-          `Merge candidate ${candidate.target_segment_id}\n` +
-            `  (${candidate.num_l2_nodes} L2 node(s), p ${fmt(candidate.prob_merge)}` +
-            `${syn != null ? `, ${syn} synapses` : ""})\n` +
-            `into neuron ${result.root_id}` +
-            `${String(sinkRoot) !== result.root_id ? ` (today ${sinkRoot})` : ""}?\n\n` +
-            "This edits the shared segmentation and is attributed to you.",
-        );
-        if (!ok) {
-          this.mergeStatus.delete(key);
-          this.render();
-          return "cancelled";
+        const what =
+          `candidate ${candidate.target_segment_id} ` +
+          `(${candidate.num_l2_nodes} L2 node(s), p ${fmt(candidate.prob_merge)}` +
+          `${syn != null ? `, ${syn} synapses` : ""}) into neuron ` +
+          `${result.root_id}` +
+          `${String(sinkRoot) !== result.root_id ? ` (today ${sinkRoot})` : ""}`;
+        if (mergeNoticeSeen()) {
+          StatusMessage.showTemporaryMessage(
+            `Twig Capture: merging ${what}.`,
+            5000,
+          );
+        } else {
+          const ok = window.confirm(
+            `Merge ${what}?\n\n` +
+              "This edits the shared segmentation and is attributed to you.\n\n" +
+              "You will not be asked again in this browser: later merges from " +
+              "this list go ahead and name the neuron in the status line.",
+          );
+          if (!ok) {
+            this.mergeStatus.delete(key);
+            this.render();
+            return "cancelled";
+          }
+          markMergeNoticeSeen();
         }
       }
       // positions are already in nanometres in the file, which is the unit
