@@ -31,6 +31,7 @@
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 import { DecisionStore } from "#src/layer/segmentation/twig_capture_decisions.js";
 import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
+import "#src/layer/segmentation/twig_inference/compare_results.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   DEFAULT_MODEL_URL,
@@ -55,6 +56,7 @@ import {
 import type {
   GraphAccess,
   Progress,
+  RunOptions,
 } from "#src/layer/segmentation/twig_inference/pipeline.js";
 import {
   DatasetContext,
@@ -63,6 +65,7 @@ import {
   runTwigCapture,
 } from "#src/layer/segmentation/twig_inference/pipeline.js";
 import { addSynapseCounts } from "#src/layer/segmentation/twig_inference/synapses.js";
+import type { LocalResultJson } from "#src/layer/segmentation/twig_local_results.js";
 import { StatusMessage } from "#src/status.js";
 import { removeChildren } from "#src/util/dom.js";
 import { NullarySignal } from "#src/util/signal.js";
@@ -643,6 +646,69 @@ export class TwigSelectorState {
       this.running = false;
       this.abort = undefined;
       this.changed.dispatch();
+    }
+  }
+
+  /**
+   * For measuring and for checking a change (README, "Checking a change"):
+   * run one root with the current settings and return its result with every
+   * site's unrounded p (`site_scores`). Nothing is saved or shown, no
+   * decision is written, and the root is used as given. From the console:
+   * `await viewer.layerManager.getLayerByName("seg").layer.twigSelector.checkRun("<root>")`,
+   * then `twigCaptureCheck.compare(before, after)`.
+   */
+  async checkRun(
+    root: string,
+    over: Partial<
+      Pick<RunOptions, "maxRegions" | "maxSites" | "level" | "contactGap">
+    > & { signal?: AbortSignal } = {},
+  ): Promise<LocalResultJson> {
+    const dataset = this.dataset();
+    const graph = this.graph();
+    if (!dataset || !graph) throw new Error("not a Twig Capture dataset");
+    if (this.running) throw new Error("a run is going on");
+    this.running = true;
+    try {
+      const st = this.settings;
+      const key = `${st.modelUrl}|${st.backend}|${st.gpuPrecision}`;
+      if (this.model?.key !== key) {
+        await this.model?.model.release();
+        this.model = undefined;
+        const model = await MergeModel.create(
+          st.modelUrl,
+          st.backend,
+          undefined,
+          undefined,
+          st.gpuPrecision === "f16" ? { precision: F16_STORAGE } : {},
+        );
+        this.model = { key, model };
+      }
+      let ctx = contexts.get(dataset.key);
+      if (!ctx) {
+        ctx = new DatasetContext(dataset);
+        contexts.set(dataset.key, ctx);
+      }
+      return await runTwigCapture(
+        root,
+        graph,
+        ctx,
+        this.model.model,
+        {
+          level: over.level ?? st.level,
+          chainThreshold: st.chainThreshold,
+          maxRegions: over.maxRegions ?? AUTO_REGIONS_GPU,
+          maxSites: over.maxSites ?? 8,
+          maxCandidateL2: NO_L2_LIMIT,
+          contactGap: over.contactGap ?? st.contactGap,
+          earlyStopP: st.earlyStop ? EARLY_STOP_P : undefined,
+          modelUrl: st.modelUrl,
+          recordScores: true,
+        },
+        () => {},
+        over.signal ?? new AbortController().signal,
+      );
+    } finally {
+      this.running = false;
     }
   }
 

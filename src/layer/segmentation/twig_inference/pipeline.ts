@@ -28,13 +28,21 @@
  */
 
 import { requestAsyncComputation } from "#src/async_computation/request.js";
-import { twigContactSites } from "#src/layer/segmentation/twig_inference/contact_sites_request.js";
+import {
+  twigContactSites,
+  twigPatchChecks,
+  twigTouching,
+} from "#src/layer/segmentation/twig_inference/contact_sites_request.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   TWIG_PARAMS,
   gridOf,
 } from "#src/layer/segmentation/twig_inference/datasets.js";
-import { logEvent } from "#src/layer/segmentation/twig_inference/diagnostics.js";
+import {
+  addMainThread,
+  logEvent,
+  mainThreadMs,
+} from "#src/layer/segmentation/twig_inference/diagnostics.js";
 import type { MergeModel } from "#src/layer/segmentation/twig_inference/model.js";
 import type { HostStats } from "#src/layer/segmentation/twig_inference/precomputed_reader.js";
 import {
@@ -49,9 +57,9 @@ import type {
 } from "#src/layer/segmentation/twig_inference/volume_ops.js";
 import {
   PATCH_VOXELS,
+  emZeroFrac,
   labelBoxes,
-  organelleFeatures,
-  touchingLabelsCenter,
+  presentLabels,
   voxelNear,
   writeMasks,
 } from "#src/layer/segmentation/twig_inference/volume_ops.js";
@@ -95,6 +103,12 @@ export interface RunOptions {
    */
   earlyStopP?: number;
   modelUrl: string;
+  /**
+   * For checking a change (README, "Checking a change"): also return every
+   * scored site's unrounded p, in the order the scores were applied, as
+   * `site_scores`.
+   */
+  recordScores?: boolean;
 }
 
 export interface Progress {
@@ -332,9 +346,13 @@ async function getRoots(
   svs: bigint[],
   stopLayer?: number,
 ): Promise<bigint[]> {
-  const out: bigint[] = [];
   const path = "/roots_binary" + (stopLayer ? `?stop_layer=${stopLayer}` : "");
-  for (let i = 0; i < svs.length; i += 20000) {
+  const starts: number[] = [];
+  for (let i = 0; i < svs.length; i += 20000) starts.push(i);
+  const parts: BigUint64Array[] = new Array(starts.length);
+  // A cutout holds up to ~80,000 supervoxels (BANC): its batches go
+  // together, not one after another. The answers are put back in order.
+  await pool(starts, TUNING.rootBatchesAtOnce, async (i) => {
     const part = BigUint64Array.from(svs.slice(i, i + 20000));
     let got: BigUint64Array | undefined;
     for (let attempt = 0; attempt < 2 && !got; ++attempt) {
@@ -352,14 +370,35 @@ async function getRoots(
     }
     if (got!.length !== part.length)
       throw new Error("roots_binary: length mismatch");
-    out.push(...got!);
-  }
+    parts[i / 20000] = got!;
+  });
+  const out: bigint[] = [];
+  for (const p of parts) for (const v of p) out.push(v);
   return out;
 }
 
+/**
+ * Scheduling knobs, result-neutral by construction: they change what
+ * overlaps, never what is computed or the order results are applied in.
+ * Also `twigCaptureTuning` in the console, for measuring.
+ */
+export const TUNING = {
+  /** roots_binary batches (20,000 supervoxels each) sent at once. */
+  rootBatchesAtOnce: 4,
+  /**
+   * Regions prepared (labels, neighbour search, partner sizes, contact
+   * sites) ahead of the one being finished.
+   */
+  prepareAhead: 2,
+};
+(globalThis as any).twigCaptureTuning = TUNING;
+
 /** EM cutouts fetched at once per region (was 6). */
 const EM_CONCURRENCY = 12;
-/** Regions whose supervoxel cutouts are fetched ahead of the one processed. */
+/**
+ * Regions whose supervoxel cutouts are fetched ahead of the ones being
+ * processed and prepared (TUNING.prepareAhead).
+ */
 const PREFETCH_REGIONS = 2;
 /**
  * Patches that may wait for the model behind the region being processed,
@@ -369,24 +408,6 @@ const PREFETCH_REGIONS = 2;
  * while its EM arrived.
  */
 const MAX_QUEUED_PATCHES = 512;
-
-/** A patch as bytes: EM (0-255) then the two masks (0 or 1). */
-function packPatch(em: Uint8Array, x: Float32Array): Uint8Array {
-  const v = PATCH_VOXELS;
-  const out = new Uint8Array(3 * v);
-  out.set(em, 0);
-  for (let k = v; k < 3 * v; ++k) out[k] = x[k];
-  return out;
-}
-
-/** The model's floats for a packed patch, as the pipeline always wrote them. */
-function unpackPatch(b: Uint8Array): Float32Array {
-  const v = PATCH_VOXELS;
-  const x = new Float32Array(3 * v);
-  for (let k = 0; k < v; ++k) x[k] = (b[k] / 255) * 2 - 1;
-  for (let k = v; k < 3 * v; ++k) x[k] = b[k];
-  return x;
-}
 
 /** How often a run hands Twig Capture its suggestions so far (ms). */
 const PARTIAL_EVERY_MS = 5000;
@@ -447,6 +468,20 @@ export async function runTwigCapture(
   ctx.sv.resetIds();
   const timer = new PhaseTimer();
   const tl = new Timeline();
+  const gpuBefore = { ...model.gpu?.stats };
+  const mainBefore = { ...mainThreadMs };
+  // The page's main thread: tasks over 50 ms (browsers that report them).
+  let longTaskMs = 0;
+  let longTasks: PerformanceObserver | undefined;
+  try {
+    longTasks = new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) longTaskMs += e.duration;
+    });
+    longTasks.observe({ entryTypes: ["longtask"] });
+  } catch {
+    longTasks = undefined;
+  }
+  let firstPatchAt: number | undefined;
   const hostsBefore = new Map(
     [...hostStats].map(([k, v]) => [k, { ...v }] as [string, HostStats]),
   );
@@ -555,7 +590,11 @@ export async function runTwigCapture(
       candidates,
     });
   };
+  const siteScores: { pair: string; rank: number; hop: number; p: number }[] =
+    [];
   const applySite = (b: SiteBuilt, p: number, hop: number, found: number) => {
+    if (opts.recordScores)
+      siteScores.push({ pair: b.pair, rank: b.rank, hop, p });
     let list = pairSites.get(b.pair);
     if (!list) pairSites.set(b.pair, (list = []));
     list.push({ b, p, hop, gap: !!b.row.gap_contact });
@@ -655,6 +694,7 @@ export async function runTwigCapture(
     const [X, Y, Z] = s;
     const out: number[] = [];
     const labs = new Set<number>();
+    const tScan = performance.now();
     for (let z = 0, i = 0; z < Z; ++z) {
       const zIn = z >= b && z < Z - b;
       for (let y = 0; y < Y; ++y) {
@@ -667,6 +707,7 @@ export async function runTwigCapture(
         }
       }
     }
+    addMainThread("out_of_band", performance.now() - tScan);
     if (!out.length) return;
     const svIds = ctx.sv.idTable.ids;
     const need = [...labs].map((l) => svIds[l]).filter((sv) => !svL2.has(sv));
@@ -710,13 +751,15 @@ export async function runTwigCapture(
     const svIds = ctx.sv.idTable.ids;
     // Supervoxels -> roots (cached; sv roots do not change mid-run).
     const tCpu = performance.now();
-    const present = new Set<number>();
-    for (let i = 0; i < svLab.length; ++i) present.add(svLab[i]);
-    present.delete(0);
-    const need = [...present]
+    // The labels present, in order of first appearance (root labels are
+    // numbered in this order, see prepareRegion): a bitmap over the label
+    // indices, not a Set of 4.8 million adds.
+    const present = presentLabels(svLab, svIds.length);
+    const need = present
       .map((l) => svIds[l])
       .filter((sv) => !ctx.svRoot.has(sv));
     timer.add("sites", performance.now() - tCpu);
+    addMainThread("present", performance.now() - tCpu);
     if (need.length) {
       const roots = await timer.time("sv_roots", () => getRoots(graph, need));
       need.forEach((sv, i) => ctx.svRoot.set(sv, roots[i]));
@@ -728,12 +771,17 @@ export async function runTwigCapture(
     return [g[0] - s[0] / 2, g[1] - s[1] / 2, g[2] - s[2] / 2];
   };
   const fetched = new Map<string, ReturnType<typeof fetchRegion>>();
+  // Regions of this level whose cutout has been taken (fetchedRegion). The
+  // prefetch must skip them: it used to fetch a region again once its
+  // cutout had been taken by the region prepared ahead, and those two
+  // copies, never taken, then filled the prefetch for the rest of the run.
+  const taken = new Set<string>();
   /** Start fetching these regions (at most PREFETCH_REGIONS outstanding). */
   const prefetch = (coords: [number, number, number][]) => {
     for (const c of coords) {
       if (fetched.size >= PREFETCH_REGIONS) break;
       const key = c.join(",");
-      if (fetched.has(key)) continue;
+      if (fetched.has(key) || taken.has(key)) continue;
       const f = fetchRegion(originOf(c));
       f.catch(() => {}); // surfaced when the region is processed
       fetched.set(key, f);
@@ -743,12 +791,15 @@ export async function runTwigCapture(
     const key = coord.join(",");
     const f = fetched.get(key) ?? fetchRegion(originOf(coord));
     fetched.delete(key);
+    taken.add(key);
     return f;
   };
 
-  // Scoring runs behind the regions: a region queues its patches and the
-  // next region is cut out while the model scores them. Results are applied
-  // in region order, exactly as if each region had waited for its scores.
+  // Scoring runs behind the regions: a region hands its patches to the
+  // model (which scores them behind the earlier regions', see
+  // MergeModel.scorePacked) and the next region is cut out meanwhile.
+  // Results are applied in region order (`scoring`), exactly as if each
+  // region had waited for its scores.
   // `queuedPairs` stands in for `best` for pairs queued but not yet applied,
   // which is all a later region reads of `best` within a level.
   let scoring: Promise<void> = Promise.resolve();
@@ -757,6 +808,20 @@ export async function runTwigCapture(
   /** Patches queued and not yet scored: the model's ready queue. */
   let waitingPatches = 0;
   const queuedPairs = new Map<string, number>();
+  // The model is busy while any region's patches are with it: "model" in
+  // phase_seconds and "gpu" on the timeline are that time.
+  let modelJobs = 0;
+  let modelSince = 0;
+  const modelEnter = () => {
+    if (modelJobs++ === 0) modelSince = performance.now();
+    tl.enter("gpu");
+  };
+  const modelLeave = () => {
+    tl.leave("gpu");
+    if (--modelJobs === 0) timer.add("model", performance.now() - modelSince);
+  };
+  const modelMs = () =>
+    (timer.ms.model ?? 0) + (modelJobs ? performance.now() - modelSince : 0);
   const drainScoring = async () => {
     await scoring;
     scoringJobs.length = 0;
@@ -784,40 +849,54 @@ export async function runTwigCapture(
     let tCpu = performance.now();
     const rootTable = new IdTable();
     const target = rootTable.get(rootBig);
-    const svToRoot = new Map<number, number>();
+    // Supervoxel label -> root label, as a table over the label indices
+    // (0 stays 0), numbered in `present`'s order as before.
+    let maxLabel = 0;
+    for (const l of present) if (l > maxLabel) maxLabel = l;
+    const svToRoot = new Uint32Array(maxLabel + 1);
     for (const l of present) {
       const r = ctx.svRoot.get(svIds[l])!;
-      svToRoot.set(l, object.has(r) ? target : rootTable.get(r));
+      svToRoot[l] = object.has(r) ? target : rootTable.get(r);
     }
     const rootLab = new Uint32Array(svLab.length);
-    for (let i = 0; i < svLab.length; ++i) {
-      const l = svLab[i];
-      if (l) rootLab[i] = svToRoot.get(l)!;
-    }
+    for (let i = 0; i < svLab.length; ++i) rootLab[i] = svToRoot[svLab[i]];
     timer.add("labels", performance.now() - tCpu);
+    addMainThread("labels", performance.now() - tCpu);
     // Coverage: record this level's neuron voxels outside the search band.
-    try {
-      await timer.time("coverage", () =>
-        recordOutOfBand(svLab, rootLab, target, origin),
-      );
-    } catch (e) {
-      if ((e as any)?.name === "AbortError") throw e;
-      coverageErrors++;
-    }
-    // Neighbours touching the (simulated) neuron in the centre box.
-    tCpu = performance.now();
-    const { keep, rejects } = touchingLabelsCenter(rootLab, s, target, {
-      border: P.border,
-      minContact: P.minContactVoxels,
-      maxContact: P.maxContactVoxels,
-      minSegment: P.minSegmentVoxels,
-      gap,
-      gapMode,
-    });
-    timer.add("touching", performance.now() - tCpu);
-    // Partner sizes (cached per root), in parallel.
+    // It writes only the coverage cells, so it runs beside the rest.
+    const coverage = timer
+      .time("coverage", () => recordOutOfBand(svLab, rootLab, target, origin))
+      .catch((e) => {
+        if ((e as any)?.name === "AbortError") throw e;
+        coverageErrors++;
+      });
+    coverage.catch(() => {}); // surfaced below
+    // Neighbours touching the (simulated) neuron in the centre box, on a
+    // worker (given a copy of the labels: the page keeps its own).
+    const copy = rootLab.slice();
+    const { keep, rejects } = await timer.time("touching", () =>
+      requestAsyncComputation(
+        twigTouching,
+        signal,
+        [copy.buffer],
+        copy,
+        [s[0], s[1], s[2]],
+        target,
+        {
+          border: P.border,
+          minContact: P.minContactVoxels,
+          maxContact: P.maxContactVoxels,
+          minSegment: P.minSegmentVoxels,
+          gap,
+          gapMode,
+        },
+      ),
+    );
+    check();
+    // Partner sizes (cached per root), in parallel, while the contact
+    // sites are found: the sizes are first read in finishRegion.
     const keepIds = [...keep.keys()];
-    await timer.time("cand_l2", () =>
+    const sizes = timer.time("cand_l2", () =>
       pool(keepIds, 8, async (l) => {
         const id = String(rootTable.ids[l]);
         if (!ctx.l2Count.has(id)) {
@@ -830,7 +909,7 @@ export async function runTwigCapture(
         }
       }),
     );
-    check();
+    sizes.catch(() => {}); // surfaced below
     // Each candidate's contact sites. The runner's create_contact_mask: in
     // "nontouching" mode a pair keeps its one-voxel interface (judged on the
     // candidate's whole bbox, not the centre band) and only a pair with none
@@ -844,7 +923,9 @@ export async function runTwigCapture(
       number,
       { sites: ReturnType<typeof findContactSites>; touches: boolean }
     >();
+    const tBoxes = performance.now();
     const boxes = labelBoxes(rootLab, s, keepIds);
+    addMainThread("boxes", performance.now() - tBoxes);
     const first = gapMode === "all" ? gap : 0;
     const fallback = gap > 0 && gapMode !== "all" ? gap : undefined;
     const margin = 2 + Math.max(first, fallback ?? 0);
@@ -862,6 +943,7 @@ export async function runTwigCapture(
           hi[1] - lo[1],
           hi[2] - lo[2],
         ];
+        const tCrop = performance.now();
         const crop = new Uint32Array(cs[0] * cs[1] * cs[2]);
         for (let z = 0; z < cs[2]; ++z)
           for (let y = 0; y < cs[1]; ++y) {
@@ -871,6 +953,7 @@ export async function runTwigCapture(
               cs[0] * (y + cs[1] * z),
             );
           }
+        addMainThread("crops", performance.now() - tCrop);
         const found = await requestAsyncComputation(
           twigContactSites,
           signal,
@@ -889,6 +972,8 @@ export async function runTwigCapture(
       }),
     );
     timer.add("contacts", performance.now() - tCpu);
+    await Promise.all([sizes, coverage]);
+    check();
     // Prefetch the EM under every site found here into the chunk cache, so
     // it arrives while the previous region is still finishing. Which sites
     // are scored is decided later, in region order (claims); this only
@@ -943,8 +1028,9 @@ export async function runTwigCapture(
     });
     // Contact sites -> patches.
     const built: SiteBuilt[] = [];
-    const pending: Float32Array[] = [];
-    const compact: Uint8Array[] = [];
+    // A site's patch as bytes (EM, then the two 0/1 masks): the masks are
+    // written here, the EM when it has arrived (`twigPatchChecks`).
+    const compact: Uint8Array<ArrayBuffer>[] = [];
     const foundPerPair = new Map<string, number>();
     for (const l of cands) {
       const candId = String(rootTable.ids[l]);
@@ -985,7 +1071,7 @@ export async function runTwigCapture(
           )
         )
           return;
-        const x = new Float32Array(3 * PATCH_VOXELS);
+        const x = new Uint8Array(3 * PATCH_VOXELS);
         if (!writeMasks(rootLab, s, c, target, l, x, PATCH_VOXELS)) {
           reason ??= "local_overflow";
           return;
@@ -1053,12 +1139,13 @@ export async function runTwigCapture(
             _emCentre: [gc[0] * emPerSv, gc[1] * emPerSv, gc[2]],
           },
         });
-        pending.push(x);
+        compact.push(x);
       });
       if (reason && !built.some((b) => b.pair === candId))
         reject(candId, reason, stats);
     }
     timer.add("sites", performance.now() - tCpu);
+    addMainThread("sites", performance.now() - tCpu);
     // EM and scores for these of the region's sites (all of them, unless
     // early stop splits them into stages).
     const emAndScore = async (subset: number[]) => {
@@ -1078,28 +1165,27 @@ export async function runTwigCapture(
         }
         const em = (await tl.around("em", () =>
           ctx.em.cutout(lo, [128, 128, 18], signal),
-        )) as Uint8Array;
-        let zeros = 0;
-        for (let k = 0; k < em.length; ++k) if (em[k] === 0) zeros++;
-        const zf = +(zeros / em.length).toFixed(4);
+        )) as Uint8Array<ArrayBuffer>;
+        // The zero count, the organelle features and the EM written into
+        // the patch, on a worker: ~4 ms a patch the main thread keeps for
+        // feeding the GPU. The same functions, so the same values.
+        const x = compact[i];
+        const checked = await requestAsyncComputation(
+          twigPatchChecks,
+          signal,
+          [em.buffer, x.buffer],
+          em,
+          x,
+          P.maxEmZeroFrac,
+        );
+        compact[i] = checked.patch;
+        const zf = emZeroFrac(checked.zeros, PATCH_VOXELS);
         b.row.em_zero_frac = zf;
-        if (zf > P.maxEmZeroFrac) {
+        if (zf > P.maxEmZeroFrac || !checked.features) {
           b.row._reject = "em_zero_frac";
           return;
         }
-        const x = pending[i];
-        Object.assign(
-          b.row,
-          organelleFeatures(
-            em,
-            x.subarray(PATCH_VOXELS, 2 * PATCH_VOXELS),
-            x.subarray(2 * PATCH_VOXELS),
-          ),
-        );
-        // Kept as bytes until scored (see `compact`): the EM byte and the two
-        // 0/1 masks, a quarter of the floats' memory.
-        compact[i] = packPatch(em, x);
-        pending[i] = undefined as any;
+        Object.assign(b.row, checked.features);
         scoreIdx.push(i);
       });
       timer.add("em_cutout", performance.now() - tEm);
@@ -1145,28 +1231,25 @@ export async function runTwigCapture(
         queuedPatches += patches.length;
         waitingPatches += patches.length;
         tl.setQueue(waitingPatches);
+        // Handed to the model now, not when the earlier regions' scores have
+        // been applied: it scores in the order asked, so the scores are the
+        // same, and it goes from one region's patches to the next without
+        // waiting for the page.
+        firstPatchAt ??= performance.now();
+        modelEnter();
+        const scored = model.scorePacked(patches, signal).finally(modelLeave);
+        scored.catch(() => {}); // surfaced in turn, below
         scoring = scoring.then(async () => {
           try {
             check();
             prog.phase = `level ${hop}: scoring on ${model.backend === "webgpu" ? "GPU" : "CPU"}`;
             report();
-            // Expanded to the model's floats 16 at a time, just before
-            // scoring: the same values the floats held (unpackPatch).
-            const p = await timer.time("model", () =>
-              tl.around("gpu", async () => {
-                const out = new Float32Array(patches.length);
-                for (let k = 0; k < patches.length; k += 16) {
-                  const part = patches.slice(k, k + 16).map(unpackPatch);
-                  out.set(await model.scorePatches(part), k);
-                }
-                return out;
-              }),
-            );
+            const p = await scored;
             waitingPatches -= scoreIdx.length;
             tl.setQueue(waitingPatches);
             patches.length = 0;
             prog.patches += scoreIdx.length;
-            prog.msPerPatch = +(timer.ms.model / prog.patches).toFixed(1);
+            prog.msPerPatch = +(modelMs() / prog.patches).toFixed(1);
             scoreIdx.forEach((i, k) =>
               applySite(
                 built[i],
@@ -1255,8 +1338,9 @@ export async function runTwigCapture(
     prog.total = regions.length;
     report();
     coverageCells = new Set();
-    // A region is prepared (prepareRegion) while the previous one fetches
-    // its EM and finishes; `next` is the region after this one, if any.
+    taken.clear();
+    // Regions are prepared (prepareRegion) while the ones before them fetch
+    // their EM and finish: up to TUNING.prepareAhead at once.
     const prepared = new Map<string, Promise<Prepared>>();
     const prepare = (c: [number, number, number]) => {
       const key = c.join(",");
@@ -1270,13 +1354,13 @@ export async function runTwigCapture(
     };
     const search = async (
       coord: [number, number, number],
-      next?: [number, number, number],
+      ahead: [number, number, number][],
     ) => {
       check();
       try {
         const prep = await prepare(coord);
         prepared.delete(coord.join(","));
-        if (next) prepare(next);
+        for (const c of ahead) prepare(c);
         await finishRegion(prep, coord, hop);
       } catch (e) {
         prepared.delete(coord.join(","));
@@ -1291,8 +1375,13 @@ export async function runTwigCapture(
 
     for (let r = 0; r < regions.length; ++r) {
       prog.phase = `level ${hop}: regions`;
-      prefetch(regions.slice(r, r + 1 + PREFETCH_REGIONS));
-      await search(regions[r], regions[r + 1]);
+      prefetch(
+        regions.slice(r, r + 1 + TUNING.prepareAhead + PREFETCH_REGIONS),
+      );
+      await search(
+        regions[r],
+        regions.slice(r + 1, r + 1 + TUNING.prepareAhead),
+      );
     }
     // Coverage reads only what the regions themselves recorded, so the
     // scoring queue need not drain first; it drains before the next level.
@@ -1322,8 +1411,13 @@ export async function runTwigCapture(
         coverageRegions++;
         regionsTotal++;
         prog.phase = `level ${hop}: coverage`;
-        prefetch(coords.slice(r, r + 1 + PREFETCH_REGIONS));
-        await search(coords[r], coords[r + 1]);
+        prefetch(
+          coords.slice(r, r + 1 + TUNING.prepareAhead + PREFETCH_REGIONS),
+        );
+        await search(
+          coords[r],
+          coords.slice(r + 1, r + 1 + TUNING.prepareAhead),
+        );
       }
     }
     await drainScoring();
@@ -1360,6 +1454,12 @@ export async function runTwigCapture(
 
   // 10. Result JSON, schema of run_twigcapture_v2.py.
   const candidates = buildCandidates();
+  longTasks?.disconnect();
+  const totalMs = performance.now() - t0;
+  const gpuPassMs =
+    model.gpu?.timestamps === true
+      ? model.gpu.stats.gpuMs - (gpuBefore.gpuMs ?? 0)
+      : undefined;
   const now = new Date();
   return {
     name: runName,
@@ -1407,8 +1507,9 @@ export async function runTwigCapture(
     rejected_candidates: rejectLog,
     candidate_count: candidates.length,
     candidates,
+    ...(opts.recordScores ? { site_scores: siteScores } : {}),
     benchmark: {
-      total_seconds: +((performance.now() - t0) / 1000).toFixed(1),
+      total_seconds: +(totalMs / 1000).toFixed(1),
       patches_scored: prog.patches,
       // Busy seconds per phase (see PhaseTimer); "sites" is the CPU work of
       // a region between its cutouts: roots -> labels, contacts, masks.
@@ -1421,6 +1522,38 @@ export async function runTwigCapture(
       coverage_regions: coverageRegions,
       early_stop_skipped_sites: skippedSites,
       timeline: tl.summary(hostStats, hostsBefore),
+      // The GPU's own time in the model's passes (timestamp queries; null
+      // where the browser has none), and the page's time uploading patches.
+      gpu_pass_seconds:
+        gpuPassMs === undefined ? null : +(gpuPassMs / 1000).toFixed(2),
+      // The share of the run the GPU was computing (`timeline.gpu_busy_s`
+      // is the time patches were with the model, which is longer).
+      gpu_busy_pct:
+        gpuPassMs === undefined
+          ? null
+          : +((100 * gpuPassMs) / totalMs).toFixed(1),
+      // From the start to the first patch handed to the model.
+      first_patch_seconds:
+        firstPatchAt === undefined
+          ? null
+          : +((firstPatchAt - t0) / 1000).toFixed(1),
+      // The main thread's time in the pipeline's own synchronous sections
+      // (diagnostics.ts `onMainThread`), and uploading patches.
+      main_thread_seconds: Object.fromEntries(
+        Object.entries(mainThreadMs)
+          .map(([k, v]) => [k, +((v - (mainBefore[k] ?? 0)) / 1000).toFixed(2)])
+          .filter(([, v]) => v !== 0),
+      ),
+      // Main-thread tasks over 50 ms, summed (null if not reported).
+      main_thread_long_task_seconds: longTasks
+        ? +(longTaskMs / 1000).toFixed(1)
+        : null,
+      gpu_submit_seconds: model.gpu
+        ? +(
+            (model.gpu.stats.submitMs - (gpuBefore.submitMs ?? 0)) /
+            1000
+          ).toFixed(2)
+        : null,
       coverage_errors: coverageErrors,
       device: model.backend,
     },

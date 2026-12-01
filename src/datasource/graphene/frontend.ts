@@ -2094,9 +2094,14 @@ class GrapheneGraphServerInterface {
   async mergeSegmentsWithOperation(
     first: SegmentSelection,
     second: SegmentSelection,
+    signal?: AbortSignal,
   ): Promise<{ newRoot: bigint; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
+    // `signal` bounds the whole request INCLUDING fetchOk's silent retries:
+    // on 429 / 503 / 504 it retries up to 32 times with backoff, which with a
+    // busy server is many minutes of a caller seeing nothing at all.
     const promise = fetchOkImpl(`${baseUrl}/merge?int64_as_str=1`, {
+      signal,
       method: "POST",
       body: JSON.stringify([
         [String(first.segmentId), ...first.position],
