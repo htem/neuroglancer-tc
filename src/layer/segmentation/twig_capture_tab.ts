@@ -110,6 +110,8 @@ import {
   isLargeMerge,
   mergeOrder,
 } from "#src/layer/segmentation/twig_merge_order.js";
+import type { PairRole } from "#src/layer/segmentation/twig_pair_colors.js";
+import { pairColors } from "#src/layer/segmentation/twig_pair_colors.js";
 import { StatusMessage } from "#src/status.js";
 import { Uint64Set } from "#src/uint64_set.js";
 import { removeChildren } from "#src/util/dom.js";
@@ -2064,7 +2066,12 @@ export class TwigCaptureTab extends Tab {
       );
       return;
     }
-    void this.showSegments(ids);
+    // One-to-one view: the neuron / seed side lime, the suggestion magenta.
+    // ids is seed-side first, candidate last, in both branches above.
+    void this.showSegments(
+      ids,
+      ids.map((_, i) => (i === ids.length - 1 ? "candidate" : "seed")),
+    );
   }
 
   /**
@@ -2090,10 +2097,12 @@ export class TwigCaptureTab extends Tab {
    * earlier ones there, so leaving it would re-accumulate the same pile one
    * layer down.
    */
-  private async showSegments(ids: bigint[]) {
+  private async showSegments(ids: bigint[], roles?: PairRole[]) {
     const group = this.layer.displayState.segmentationGroupState.value;
     group.visibleSegments.clear();
     group.selectedSegments.clear();
+    this.clearPairColors();
+    const shown: { root: bigint; role: PairRole }[] = [];
     // getRoot is on GrapheneGraphSource, not on the abstract base, so probe
     // for it structurally rather than widening the base class.
     const graph = group.graph.value as
@@ -2114,7 +2123,11 @@ export class TwigCaptureTab extends Tab {
       // a segment that is not selected is not kept in the visible set.
       group.selectedSegments.add(show);
       group.visibleSegments.set(show, true);
+      if (roles !== undefined) {
+        shown.push({ root: show, role: roles[shown.length] ?? "seed" });
+      }
     }
+    if (shown.length > 0) this.setPairColors(pairColors(shown));
     if (remapped > 0) {
       StatusMessage.showTemporaryMessage(
         `Twig Capture: ${remapped} segment(s) had been edited since inference; ` +
@@ -2122,6 +2135,31 @@ export class TwigCaptureTab extends Tab {
         4000,
       );
     }
+  }
+
+  /**
+   * The fixed pair colours this tab has set, so they can be taken off again
+   * without touching a colour the user chose themselves.
+   */
+  private pairColored = new Map<bigint, bigint>();
+
+  private setPairColors(colors: Map<bigint, bigint>) {
+    const stated = this.layer.displayState.segmentStatedColors.value;
+    for (const [root, color] of colors) {
+      // A colour the user stated for this segment is theirs; leave it.
+      if (stated.has(root)) continue;
+      stated.set(root, color);
+      this.pairColored.set(root, color);
+    }
+  }
+
+  private clearPairColors() {
+    const stated = this.layer.displayState.segmentStatedColors.value;
+    for (const [root, color] of this.pairColored) {
+      // Only if it is still ours: the user may have recoloured it since.
+      if (stated.get(root) === color) stated.delete(root);
+    }
+    this.pairColored.clear();
   }
 
   /**
@@ -3278,7 +3316,10 @@ export class TwigCaptureTab extends Tab {
     try {
       const p = await this.cellPoint(result);
       if (this.active !== result) return;
-      await this.showSegments([BigInt(p?.root ?? this.cellOf(result).root)]);
+      await this.showSegments(
+        [BigInt(p?.root ?? this.cellOf(result).root)],
+        ["seed"],
+      );
       const position = p && this.nmToPosition(p.coordinate_nm);
       if (position !== undefined) {
         const { globalPosition } = this.layer.manager.root;
@@ -3560,6 +3601,8 @@ export class TwigCaptureTab extends Tab {
     if (result === undefined || this.stage !== undefined) return;
     const rows = this.stageable();
     if (rows.length === 0) return;
+    // A staged list shows many candidates: back to the layer's own colours.
+    this.clearPairColors();
     const stage = {
       file: result.name,
       rows,

@@ -89,6 +89,14 @@ folder and re-run both scripts.
   seen FANC yet, so treat FANC probabilities as uncalibrated until a model
   trained with FANC data (see twigcapture `docs/fanc/PLAN.md`) is published.
 
+## Colours
+
+Clicking a suggestion shows the pair in fixed colours: the neuron (or, in an
+orphan-first result, the seed with every piece already joined to it) in
+**lime**, the suggested merge in **magenta**. A staged list shows many
+candidates at once and keeps the layer's own varied colours. A colour you
+set yourself on a segment is left alone.
+
 ## Keyboard shortcuts
 
 | Key | Does |
