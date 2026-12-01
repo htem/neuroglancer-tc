@@ -184,7 +184,7 @@ function siteTooltip(site: SplitSite, status: SiteStatus): string {
   if (v !== undefined) {
     lines.push(
       `recorded: ${SPLIT_VERDICT_LABELS[v.tag]}` +
-        (v.found ? ", found already separated (not cut from this pane)" : "") +
+        (v.found ? ", found already separated" : "") +
         (v.cell ? `, cell ${v.cell}` : "") +
         (v.op ? `, operation ${v.op}` : ""),
     );
@@ -282,9 +282,7 @@ export class TwigSplitterTab extends Tab {
     const footer = document.createElement("div");
     footer.classList.add("neuroglancer-twig-capture-version");
     footer.textContent = `Twig Splitter ${TWIG_SPLITTER_VERSION} · ${TWIG_SPLITTER_DATE}`;
-    footer.title =
-      "Quote this when reporting anything odd. A cut is made in the " +
-      "multicut tool, goes to the chunkedgraph and is attributed to you.";
+    footer.title = "Quote this version when reporting a problem.";
     element.appendChild(footer);
 
     this.registerDisposer(
@@ -385,9 +383,8 @@ export class TwigSplitterTab extends Tab {
     urlInput.classList.add("neuroglancer-twig-capture-url");
     urlInput.placeholder = "split results directory URL";
     urlInput.title =
-      "A directory of split_<root>_<date>_<time>.json files served over " +
-      "HTTP, with an index.json. Not the merge results directory. " +
-      "Remembered in this browser.";
+      "URL of a served directory of split_<root>_<date>_<time>.json files, " +
+      "with an index.json.";
     // A link's catalog wins over this browser's remembered one.
     urlInput.value = this.catalogUrl =
       this.state.catalogUrl ||
@@ -422,8 +419,8 @@ export class TwigSplitterTab extends Tab {
     row.appendChild(
       this.button(
         "↻",
-        "Re-read index.json, the recorded verdicts and today's roots. New " +
-          "results and other reviewers' verdicts do not appear on their own.",
+        "Re-read index.json, the recorded verdicts and today's roots, to " +
+          "pick up new results and other reviewers' verdicts.",
         () => this.reload(),
       ),
     );
@@ -698,9 +695,8 @@ export class TwigSplitterTab extends Tab {
     const scoreWrap = document.createElement("label");
     scoreWrap.textContent = "score ≥";
     scoreWrap.title =
-      "Keep sites whose score is at least this. The score is the " +
-      "probability that the two sides should be separate. Sites with no " +
-      "score are shown only at 0.";
+      "Show sites with at least this probability that the two sides should " +
+      "be separate. Unscored sites show only at 0.";
     this.scoreInput.type = "number";
     this.scoreInput.step = "0.05";
     this.scoreInput.min = "0";
@@ -744,7 +740,7 @@ export class TwigSplitterTab extends Tab {
     };
     facet(
       "review",
-      "Filter on the latest verdict recorded in CAVE for each site.",
+      "Filter by each site's latest verdict in CAVE.",
       this.reviewSelect,
       [
         ["none", "not reviewed"],
@@ -935,7 +931,7 @@ export class TwigSplitterTab extends Tab {
           ? "The root this file was written for. It may have been edited since."
           : today !== result.root_id
             ? `The neuron's root today. The file was written for ${result.root_id}; ` +
-              "its sites are anchored on supervoxels and are still valid."
+              "its sites, anchored on supervoxels, still apply."
             : "The neuron's root today.",
       );
     }
@@ -944,7 +940,7 @@ export class TwigSplitterTab extends Tab {
       if (mark !== undefined) {
         chip(
           proofreadText(mark, this.session.layerDatastack()),
-          "From the dataset's proofreading tables in CAVE, read now.",
+          "Proofreading status, read now from the dataset's tables in CAVE.",
           "neuroglancer-twig-capture-tag-proofread",
           ...(isKnownCell(mark)
             ? ["neuroglancer-twig-capture-tag-proofread-yes"]
@@ -977,9 +973,8 @@ export class TwigSplitterTab extends Tab {
     if (foreign !== undefined) {
       chip(
         result.dataset === undefined ? "no dataset" : "another dataset",
-        `${foreign[0].toUpperCase()}${foreign.slice(1)}. Rows only ` +
-          "navigate: nothing is looked up, placed in the multicut tool or " +
-          "recorded.",
+        `${foreign[0].toUpperCase()}${foreign.slice(1)}. Rows here only ` +
+          "move the view.",
         "neuroglancer-twig-capture-tag-warn",
       );
     }
@@ -1049,7 +1044,7 @@ export class TwigSplitterTab extends Tab {
       if (value === null) continue;
       add(
         stage.toUpperCase(),
-        `Stage ${stage.toUpperCase()} score ${fmt(value, 3)} (high = more likely a false merge).`,
+        `Stage ${stage.toUpperCase()} score ${fmt(value, 3)}; higher means more likely a false merge.`,
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-stage",
       );
@@ -1081,12 +1076,10 @@ export class TwigSplitterTab extends Tab {
       add(
         SPLIT_VERDICT_LABELS[status.verdict.tag],
         rejoined
-          ? "The latest verdict recorded in CAVE. The two sides are one " +
-              "cell again today (the cut was undone, or merged back), so " +
-              "the site can be judged or cut again."
+          ? "The latest verdict in CAVE. The two sides are one cell again " +
+              "today, so the site can be judged or cut again."
           : status.verdict.found
-            ? "The latest verdict recorded in CAVE: the site was found " +
-              "already separated, not cut from this pane."
+            ? "The latest verdict in CAVE, for a site found already separated."
             : "The latest verdict recorded in CAVE.",
         "neuroglancer-twig-capture-tag",
         `neuroglancer-twig-splitter-verdict-${status.verdict.tag}`,
@@ -1094,9 +1087,8 @@ export class TwigSplitterTab extends Tab {
     } else if (status.separated !== undefined) {
       add(
         "already separated",
-        "The two sides are different cells today, by an edit not made " +
-          "from this pane. Nothing is recorded for it unless you press " +
-          "Record split.",
+        "The two sides are separate cells today, from an edit made outside " +
+          "this pane. Press Record split to record it.",
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-verdict-split_executed",
       );
@@ -1104,8 +1096,8 @@ export class TwigSplitterTab extends Tab {
     if (rejoined && !status.posting && !status.unrecorded) {
       add(
         "one cell again",
-        "A split is recorded for this site, but its two sides are one " +
-          "cell today: the cut was undone, or merged back.",
+        "A split is recorded here, but the two sides are one cell today: " +
+          "the cut was undone or merged back.",
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-capture-tag-warn",
       );
@@ -1155,22 +1147,17 @@ export class TwigSplitterTab extends Tab {
       const split = this.button(
         status.posting ? "…" : record || found ? "Record split" : "Split",
         record
-          ? "Record in CAVE the cut you made here, with its operation id. " +
-              "Nothing in the segmentation changes."
+          ? "Record in CAVE the cut you made here, with its operation id."
           : found
-            ? "The two sides are already separate cells, by an edit not " +
-              "made from this pane. Record that in CAVE as a split found " +
-              "already separated (no operation id), attributed to you. " +
-              "Nothing in the segmentation changes."
+            ? "Record in CAVE a split found already separated, without an " +
+              "operation id."
             : executed && !rejoined
               ? "This split is already recorded."
               : status.separated !== undefined
-                ? "The two sides are already separate cells and a split " +
-                  "was recorded for this site before, so there is nothing " +
-                  "to cut or record. Click the row to see them."
-                : "Go there and put the two sides into the multicut tool. " +
-                  "Nothing is cut until you submit it there; a cut that " +
-                  "separates the two sides is then recorded as a split.",
+                ? "The two sides are already separate and a split is " +
+                  "recorded. Click the row to see them."
+                : "Put the two sides in the multicut tool, where you submit " +
+                  "the cut. A cut that separates them is recorded as a split.",
         found
           ? () => void this.session.recordFound(result, site)
           : () => void this.goTo(result, site, true),
@@ -1178,16 +1165,14 @@ export class TwigSplitterTab extends Tab {
       split.disabled = status.posting || (cut && !record && !found);
       actions.appendChild(split);
       for (const [verdict, label, help] of [
-        ["split_rejected", "Not a split", "Record that this is one cell here."],
-        ["split_unsure", "Unsure", "Record that this needs a second opinion."],
+        ["split_rejected", "Not a split", "this is one cell here."],
+        ["split_unsure", "Unsure", "this needs a second opinion."],
       ] as const) {
         const b = this.button(
           status.posting ? "…" : label,
           cut
-            ? "This site is already cut, so there is no split decision " +
-                "left to record."
-            : `${help} Writes a row to twig_capture_decisions in CAVE, ` +
-                "attributed to you. It does not change the segmentation.",
+            ? "Already cut, so there is no decision left to record."
+            : `Record in twig_capture_decisions that ${help}`,
           () => void this.session.recordVerdict(result, site, verdict),
         );
         b.disabled = status.posting || cut;
