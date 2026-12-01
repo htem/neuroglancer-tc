@@ -34,6 +34,24 @@ export interface EditResponse {
   operationId: string | undefined;
 }
 
+/**
+ * The roots to deselect after a multicut: those of the points that were
+ * submitted. `live` is the multicut state's points just before it is reset
+ * (their rootId is the newest, since an edit elsewhere on the cell
+ * retargets them in place); `submitted` is the copy taken at submit, which
+ * is all there is when the state was cleared or refilled while the server
+ * was answering. Each root once.
+ */
+export function submittedPointRoots(
+  live: Iterable<{ rootId: bigint }>,
+  submitted: Iterable<{ rootId: bigint }>,
+): bigint[] {
+  const roots = new Set<bigint>();
+  for (const point of live) roots.add(point.rootId);
+  for (const point of submitted) roots.add(point.rootId);
+  return [...roots];
+}
+
 export function parseEditResponse(json: unknown): EditResponse {
   const obj = (json ?? {}) as {
     new_root_ids?: unknown;

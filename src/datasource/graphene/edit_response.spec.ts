@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { parseEditResponse } from "#src/datasource/graphene/edit_response.js";
+import {
+  parseEditResponse,
+  submittedPointRoots,
+} from "#src/datasource/graphene/edit_response.js";
 
 describe("parseEditResponse", () => {
   it("reads the new roots and the operation id of a split", () => {
@@ -36,6 +39,24 @@ describe("parseEditResponse", () => {
       parseEditResponse({ operation_id: null, new_root_ids: ["1"] })
         .operationId,
     ).toBe(undefined);
+  });
+
+  it("names the roots of the submitted points, each once", () => {
+    // The state still holds the points, retargeted to a newer root.
+    expect(
+      submittedPointRoots(
+        [{ rootId: 9n }, { rootId: 9n }],
+        [{ rootId: 5n }, { rootId: 5n }],
+      ),
+    ).toEqual([9n, 5n]);
+    // The state was cleared while the server was answering: the copies
+    // taken at submit are all there is. (Read after the reset, as the code
+    // once did, the live sets are always empty and nothing was deselected.)
+    expect(submittedPointRoots([], [{ rootId: 5n }, { rootId: 6n }])).toEqual([
+      5n,
+      6n,
+    ]);
+    expect(submittedPointRoots([], [])).toEqual([]);
   });
 
   it("returns every root when a split leaves more than two pieces", () => {

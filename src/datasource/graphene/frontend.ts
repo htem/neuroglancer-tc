@@ -57,7 +57,10 @@ import {
   PYCG_APP_VERSION,
   getHttpSource,
 } from "#src/datasource/graphene/base.js";
-import { parseEditResponse } from "#src/datasource/graphene/edit_response.js";
+import {
+  parseEditResponse,
+  submittedPointRoots,
+} from "#src/datasource/graphene/edit_response.js";
 import type {
   DataSource,
   DataSourceLookupResult,
@@ -1791,11 +1794,17 @@ class GraphConnection extends SegmentationGraphSourceConnection {
           const focusSegment = ((stillSubmitted
             ? multicutState.focusSegment.value
             : undefined) ?? focusAtSubmit)!;
+          // Read before the reset, which empties both sets: after it there
+          // would be nothing left to deselect.
+          const pointRoots = submittedPointRoots(
+            [...sinks, ...sources],
+            [...submittedSinks, ...submittedSources],
+          );
           multicutState.reset(); // need to clear the focus segment before deleting the multicut segment
           const { segmentsState } = this;
           segmentsState.selectedSegments.delete(focusSegment);
-          for (const segment of [...sinks, ...sources]) {
-            segmentsState.selectedSegments.delete(segment.rootId);
+          for (const root of pointRoots) {
+            segmentsState.selectedSegments.delete(root);
           }
           this.meshAddNewSegments(splitRoots);
           segmentsState.selectedSegments.add(splitRoots);
@@ -2038,22 +2047,27 @@ class GrapheneGraphServerInterface {
     return new Date(isoString).valueOf();
   }
 
-  async getRoot(segment: bigint, timestamp = 0) {
+  /**
+   * @param quiet no status message while the lookup runs and none left
+   *   behind when it fails; the failure is only thrown. For lookups made in
+   *   bulk or unasked, where a message per call would bury the screen.
+   */
+  async getRoot(segment: bigint, timestamp = 0, quiet = false) {
     const timestampEpoch = timestamp / 1000;
     const { fetchOkImpl, baseUrl } = this.httpSource;
 
-    const jsonResp = await withErrorMessageHTTP(
-      fetchOkImpl(
-        `${baseUrl}/node/${String(segment)}/root?int64_as_str=1${
-          timestamp > 0 ? `&timestamp=${timestampEpoch}` : ""
-        }`,
-        {},
-      ).then((response) => response.json()),
-      {
-        initialMessage: `Retrieving root for segment ${segment}`,
-        errorPrefix: "Could not fetch root: ",
-      },
-    );
+    const request = fetchOkImpl(
+      `${baseUrl}/node/${String(segment)}/root?int64_as_str=1${
+        timestamp > 0 ? `&timestamp=${timestampEpoch}` : ""
+      }`,
+      {},
+    ).then((response) => response.json());
+    const jsonResp = quiet
+      ? await request
+      : await withErrorMessageHTTP(request, {
+          initialMessage: `Retrieving root for segment ${segment}`,
+          errorPrefix: "Could not fetch root: ",
+        });
     return parseUint64(jsonResp.root_id);
   }
 
@@ -2309,6 +2323,15 @@ class GrapheneGraphSource extends SegmentationGraphSource {
 
   getRoot(segment: bigint, timestamp?: number) {
     return this.graphServer.getRoot(segment, timestamp);
+  }
+
+  /**
+   * Today's root of a segment, with no status message, in flight or on
+   * failure: a failed lookup only rejects. For the Twig Splitter, which
+   * looks up a page of supervoxels unasked.
+   */
+  getRootQuiet(segment: bigint) {
+    return this.graphServer.getRoot(segment, 0, true);
   }
 
   /**
