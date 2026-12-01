@@ -254,7 +254,7 @@ against single passes on a real GPU.
   tried: reading weights and input straight from the storage buffers
   (no workgroup copy), which needs a GPU session to measure.
 - **Masks, cutouts and resampling in compute shaders; chunks kept in GPU
-  textures.** Once patches cross as bytes the page spends ~0.3 ms a patch
+  textures.** Once patches cross as bytes the page spends ~2 ms a patch
   uploading. The label volume a mask shader would need is 19 MB a region,
   and the EM a patch reads is 0.3 MB, so there is nothing left to win on
   the upload, and the CPU side of it moved to workers instead.
