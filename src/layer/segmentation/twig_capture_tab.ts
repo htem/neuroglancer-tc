@@ -431,6 +431,14 @@ interface MergeEndpoint {
  * shared segmentation under the user's name. Storage can be unavailable
  * (private window, blocked site data); then the notice shows once per page.
  */
+const NEXT_AFTER_MERGE_KEY = "neuroglancer-twig-capture-next-after-merge";
+function readNextAfterMerge(): boolean {
+  try {
+    return localStorage.getItem(NEXT_AFTER_MERGE_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 const MERGE_NOTICE_KEY = "neuroglancer-twig-capture-merge-notice-seen";
 let mergeNoticeSeenThisPage = false;
 function mergeNoticeSeen(): boolean {
@@ -907,6 +915,8 @@ export class TwigCaptureTab extends Tab {
   private checking: { done: number; total: number } | undefined;
   /** Whether the shared link's row has already been scrolled to. */
   private scrolledToShared = false;
+  /** Go to the next suggestion as soon as Merge is pressed (per browser). */
+  private nextAfterMerge = readNextAfterMerge();
   /**
    * Operation id per candidate, and which way round it currently stands.
    *
@@ -1059,6 +1069,27 @@ export class TwigCaptureTab extends Tab {
     this.clearStageButton.style.display = "none";
     this.clearStageButton.addEventListener("click", () => this.clearStage());
     countRow.appendChild(this.clearStageButton);
+    const nextLabel = document.createElement("label");
+    nextLabel.classList.add("neuroglancer-twig-capture-next-option");
+    nextLabel.title =
+      "After you press Merge, go straight to the next suggestion while the " +
+      "merge runs in the background. The merged row shows its state and " +
+      "leaves the list when the server confirms; if the merge fails it " +
+      "stays, marked Retry, with a message. Untick to stay on the row " +
+      "until the merge is confirmed.";
+    const nextBox = document.createElement("input");
+    nextBox.type = "checkbox";
+    nextBox.checked = this.nextAfterMerge;
+    nextBox.addEventListener("change", () => {
+      this.nextAfterMerge = nextBox.checked;
+      try {
+        localStorage.setItem(NEXT_AFTER_MERGE_KEY, nextBox.checked ? "1" : "0");
+      } catch {
+        // kept for this page only
+      }
+    });
+    nextLabel.append(nextBox, " next after merge");
+    countRow.appendChild(nextLabel);
     element.appendChild(countRow);
     this.listEl.classList.add("neuroglancer-twig-capture-list");
     element.appendChild(this.listEl);
@@ -2820,6 +2851,35 @@ export class TwigCaptureTab extends Tab {
     }
   }
 
+  /**
+   * Move on to the suggestion listed after `candidate` while its merge runs
+   * in the background: select it, fly to it and show the pair. Rows already
+   * joined, merging or queued are passed over. The merged row stays in the
+   * list, showing its state, until the server confirms -- "Merged" (and,
+   * with the review filter on "not reviewed", gone) or "Retry" with a
+   * message if it failed -- so a failure is never silent. Not in a staged
+   * list, where the view shows the whole proposal.
+   */
+  private advanceFrom(candidate: TwigCandidate) {
+    if (this.activeStage() !== undefined || this.batch !== undefined) return;
+    const rows = this.filtered().slice(0, this.allShown);
+    const at = rows.findIndex((r) => rowKey(r) === rowKey(candidate));
+    if (at < 0) return;
+    const busy = (r: TwigCandidate) => {
+      const st = this.mergeStatus.get(rowKey(r));
+      return st === "queued" || st === "merging" || this.isJoined(r);
+    };
+    const next =
+      rows.slice(at + 1).find((r) => !busy(r)) ??
+      rows.slice(0, at).find((r) => !busy(r));
+    if (next === undefined) return;
+    this.goTo(next);
+    // goTo assumes its row was clicked and so is on screen; this one may
+    // not be, so let render scroll to it once.
+    this.scrolledToShared = false;
+    this.render();
+  }
+
   private graphene(): GrapheneLike | undefined {
     return this.layer.displayState.segmentationGroupState.value.graph.value as
       | GrapheneLike
@@ -3164,12 +3224,30 @@ export class TwigCaptureTab extends Tab {
       const newValues = new Uint64Set();
       newValues.add(newRoot);
       this.ownEdit(() => {
-        graph!.state?.replaceSegments(oldValues, newValues);
         const group = this.layer.displayState.segmentationGroupState.value;
+        // The reviewer may have moved on while this merge ran. Bring the
+        // new root into view only where one of the old ones was shown, so a
+        // merge finishing in the background does not add its neuron to
+        // whatever is being looked at now.
+        const inView =
+          group.visibleSegments.has(sinkRoot) ||
+          group.visibleSegments.has(sourceRoot);
+        graph!.state?.replaceSegments(oldValues, newValues);
         group.selectedSegments.delete(sinkRoot);
         group.selectedSegments.delete(sourceRoot);
-        group.selectedSegments.add(newRoot);
-        group.visibleSegments.set(newRoot, true);
+        if (inView) {
+          group.selectedSegments.add(newRoot);
+          group.visibleSegments.set(newRoot, true);
+        }
+        // The neuron keeps its colour across the change of root.
+        const seedColor = this.pairColored.get(sinkRoot);
+        if (inView && seedColor !== undefined) {
+          const stated = this.layer.displayState.segmentStatedColors.value;
+          if (!stated.has(newRoot)) {
+            stated.set(newRoot, seedColor);
+            this.pairColored.set(newRoot, seedColor);
+          }
+        }
       });
 
       // The neuron under review now has a new root; later merges in this
@@ -4886,6 +4964,10 @@ export class TwigCaptureTab extends Tab {
     merge.addEventListener("click", (event: MouseEvent) => {
       event.stopPropagation();
       void this.doMerge(candidate);
+      // The merge is on its way; do not make the reviewer wait for the
+      // server (a second or more, longer when it is busy) before looking
+      // at the next suggestion.
+      if (this.nextAfterMerge) this.advanceFrom(candidate);
     });
     actions.appendChild(merge);
 

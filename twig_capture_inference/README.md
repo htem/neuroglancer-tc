@@ -89,6 +89,17 @@ folder and re-run both scripts.
   seen FANC yet, so treat FANC probabilities as uncalibrated until a model
   trained with FANC data (see twigcapture `docs/fanc/PLAN.md`) is published.
 
+## Merging down a list
+
+Press **Merge** and the pane goes straight to the next suggestion while the
+merge runs in the background (**next after merge**, on by default; untick it
+beside the list count to stay on the row until the merge is confirmed, a
+choice remembered per browser). The merged row shows **Queued** or **...**
+and then **Merged**; with the review filter on "not reviewed" it leaves the
+list once the server confirms. If the merge fails the row stays, marked
+**Retry**, with a message saying why. Merges run one at a time, in the
+order you pressed them.
+
 ## Colours
 
 Clicking a suggestion shows the pair in fixed colours: the neuron (or, in an
