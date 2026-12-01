@@ -3349,6 +3349,7 @@ export class TwigCaptureTab extends Tab {
     group.classList.add("neuroglancer-twig-capture-side");
     const who = document.createElement("span");
     who.classList.add("neuroglancer-twig-capture-side-label");
+    who.classList.add("neuroglancer-twig-capture-role-seed");
     who.textContent = `${role} \u2026${root.slice(-6)}`;
     who.title = `The ${role} this result is about: ${root}. Click to show it.`;
     who.style.cursor = "pointer";
@@ -4222,7 +4223,16 @@ export class TwigCaptureTab extends Tab {
     if (result.merge_threshold !== undefined)
       bits.push(`thr ${result.merge_threshold}`);
     if (result.timestamp) bits.push(result.timestamp.slice(0, 16));
-    this.summary.textContent = bits.join("  ·  ");
+    // The seed / neuron id in its view colour (lime), so the id in the pane
+    // and the object in the view are visibly the same thing.
+    const [who, ...rest] = bits;
+    const whoEl = document.createElement("span");
+    whoEl.classList.add("neuroglancer-twig-capture-role-seed");
+    whoEl.textContent = who;
+    this.summary.replaceChildren(
+      whoEl,
+      rest.length ? `  ·  ${rest.join("  ·  ")}` : "",
+    );
 
     this.showChainButton.style.display =
       result.mode === "orphan_first" ? "" : "none";
@@ -4566,6 +4576,8 @@ export class TwigCaptureTab extends Tab {
 
     const id = document.createElement("span");
     id.classList.add("neuroglancer-twig-capture-id");
+    // Magenta, as the candidate is drawn in the view when its row is clicked.
+    id.classList.add("neuroglancer-twig-capture-role-candidate");
     id.textContent = candidate.target_segment_id;
     main.appendChild(id);
 
@@ -4574,6 +4586,7 @@ export class TwigCaptureTab extends Tab {
       const neuron = document.createElement("span");
       neuron.classList.add("neuroglancer-twig-capture-tag");
       neuron.classList.add("neuroglancer-twig-capture-tag-neuron");
+      neuron.classList.add("neuroglancer-twig-capture-role-seed");
       const annot = this.neuronMeta?.neurons.get(candidate._root);
       const label = neuronLabel(annot);
       neuron.textContent = `→ ${candidate._root}${label ? ` ${label}` : ""}`;
@@ -4860,6 +4873,11 @@ export class TwigCaptureTab extends Tab {
         group.classList.add("neuroglancer-twig-capture-side");
         const who = document.createElement("span");
         who.classList.add("neuroglancer-twig-capture-side-label");
+        who.classList.add(
+          role === "candidate"
+            ? "neuroglancer-twig-capture-role-candidate"
+            : "neuroglancer-twig-capture-role-seed",
+        );
         who.textContent = `${role} \u2026${root.slice(-6)}`;
         who.title =
           `${role === "candidate" ? "The candidate" : role === "seed" ? "The seed being grown" : "The neuron under review"}: ` +

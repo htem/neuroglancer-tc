@@ -417,3 +417,15 @@
 .neuroglancer-twig-capture-tag-hop {
   background: #2a3a4a;
 }
+
+/* Ids in the colours their objects take in the view when a row is clicked
+   (twig_pair_colors.ts): the neuron / seed lime, the suggested merge
+   magenta. Full opacity, so the hue reads on the dark panel. */
+.neuroglancer-twig-capture-role-seed {
+  color: #7dff00;
+  opacity: 1;
+}
+.neuroglancer-twig-capture-role-candidate {
+  color: #ff5cff;
+  opacity: 1;
+}
