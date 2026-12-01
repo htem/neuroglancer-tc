@@ -94,6 +94,13 @@ import {
   fetchCandidateTable,
   passesProb,
 } from "#src/layer/segmentation/twig_capture_table.js";
+import {
+  MERGE_RESULT_FILE_PATTERN,
+  fetchCatalogIndex,
+  readStoredCatalogUrl as readStoredUrl,
+  scrubNonFinite,
+  storeCatalogUrl as storeUrl,
+} from "#src/layer/segmentation/twig_catalog.js";
 import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
@@ -102,6 +109,11 @@ import {
 } from "#src/layer/segmentation/twig_inference/datasets.js";
 import type { GraphAccess } from "#src/layer/segmentation/twig_inference/pipeline.js";
 import { pointInRoot } from "#src/layer/segmentation/twig_inference/pipeline.js";
+import {
+  caveServer,
+  nmToPosition,
+  sourceUrls,
+} from "#src/layer/segmentation/twig_layer.js";
 import {
   LOCAL_RESULT_PREFIX,
   type LocalResultJson,
@@ -517,9 +529,8 @@ function combineResults(results: TwigResult[]): TwigResult {
 
 function parseResult(name: string, text: string): TwigResult {
   // run_twigcapture writes NaN for the unused branch, which JSON.parse rejects.
-  // Only replace bare NaN tokens in value position, never inside a string.
-  const cleaned = text.replace(/:\s*NaN\s*([,}])/g, ": null$1");
-  return parseResultObject(name, JSON.parse(cleaned));
+  // Only bare tokens are replaced, never anything inside a string.
+  return parseResultObject(name, JSON.parse(scrubNonFinite(text)));
 }
 
 /**
@@ -615,83 +626,15 @@ const DEFAULT_CATALOG_URL =
  * the dataset's own catalog, then to the old shared key and default.
  */
 function readStoredCatalogUrl(dataset?: TwigDataset): string {
-  const fallback = dataset?.catalogUrl ?? DEFAULT_CATALOG_URL;
-  try {
-    if (dataset !== undefined) {
-      return (
-        localStorage.getItem(`${CATALOG_URL_KEY}:${dataset.key}`) ?? fallback
-      );
-    }
-    return localStorage.getItem(CATALOG_URL_KEY) ?? fallback;
-  } catch {
-    return fallback;
-  }
+  return readStoredUrl(
+    CATALOG_URL_KEY,
+    dataset?.key,
+    dataset?.catalogUrl ?? DEFAULT_CATALOG_URL,
+  );
 }
 
 function storeCatalogUrl(url: string, dataset?: TwigDataset) {
-  const key =
-    dataset !== undefined
-      ? `${CATALOG_URL_KEY}:${dataset.key}`
-      : CATALOG_URL_KEY;
-  try {
-    if (url) localStorage.setItem(key, url);
-    else localStorage.removeItem(key);
-  } catch {
-    // no persistence available; the tab still works for this session
-  }
-}
-
-/**
- * Catalog entries recovered from a plain directory listing.
- *
- * Parses the HTML an autoindex serves, taking each link's HREF and never its
- * text: nginx truncates the displayed filename to ~50 characters and appends
- * "..&gt;", so the text of a link to
- * a long result filename reads "648518347555941346_2026093...>" with the
- * extension cut off. The href is always complete.
- *
- * Root id and timestamp come from the filename, which run_twigcapture.py
- * builds as <root>_<YYYYmmdd>_<HHMMSS>.json. Anything not matching that
- * shape is ignored rather than guessed at, which is also what keeps
- * index.json out of the list.
- *
- * candidate_count is left undefined: a listing cannot know it without
- * downloading every file, and the row renders "? cands" rather than a lie.
- * Sorted newest-first within a root, matching what make_results_index.py
- * guarantees, because openFromCatalog() takes the first hit for a root.
- */
-async function fetchDirectoryListing(base: string): Promise<CatalogEntry[]> {
-  const response = await fetch(base);
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const html = await response.text();
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const entries: CatalogEntry[] = [];
-  const seen = new Set<string>();
-  for (const a of Array.from(doc.querySelectorAll("a[href]"))) {
-    const href = a.getAttribute("href") ?? "";
-    // Take the last path component: Apache emits absolute hrefs, nginx
-    // relative ones, and a query string is used for column sorting.
-    const file = decodeURIComponent(href.split("?")[0].split("/").pop() ?? "");
-    // <root>_<YYYYmmdd>_<HHMMSS>.json as run_twigcapture.py writes it, plus
-    // the amp_results_ prefix it used before 2026-09-30, because directories
-    // written under the old name are still served.
-    const m = /^(?:amp_results_)?(\d+)_(\d{8})_(\d{6})\.json$/.exec(file);
-    if (m === null || seen.has(file)) continue;
-    seen.add(file);
-    entries.push({
-      file,
-      root_id: m[1],
-      timestamp:
-        `${m[2].slice(0, 4)}-${m[2].slice(4, 6)}-${m[2].slice(6, 8)}` +
-        `T${m[3].slice(0, 2)}:${m[3].slice(2, 4)}:${m[3].slice(4, 6)}`,
-    });
-  }
-  entries.sort((a, b) =>
-    a.root_id === b.root_id
-      ? (b.timestamp ?? "").localeCompare(a.timestamp ?? "")
-      : a.root_id.localeCompare(b.root_id),
-  );
-  return entries;
+  storeUrl(CATALOG_URL_KEY, dataset?.key, url);
 }
 
 /**
@@ -1207,25 +1150,15 @@ export class TwigCaptureTab extends Tab {
     const base = url.endsWith("/") ? url : url + "/";
     this.catalogStatus.textContent = "loading\u2026";
     try {
-      let index: any;
-      try {
-        const response = await fetch(
-          base + "index.json",
-          force ? { cache: "reload" } : {},
-        );
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        index = await response.json();
-      } catch {
-        // No manifest. A plain nginx/Apache autoindex of the directory is
-        // enough to work from, so fall back to that rather than refusing:
-        // it means a directory is usable the moment it is served, before
-        // make_results_index.py has ever run over it. The manifest is still
-        // preferred where it exists, because it carries candidate counts and
-        // review sizes that a file listing cannot.
-        index = { results: await fetchDirectoryListing(base) };
-      }
-      const results = Array.isArray(index?.results) ? index.results : [];
-      this.catalog = results as CatalogEntry[];
+      // index.json, or with no manifest the directory's own listing: a
+      // directory is usable the moment it is served, before
+      // make_results_index.py has ever run over it (twig_catalog.ts).
+      const index = await fetchCatalogIndex(
+        base,
+        force,
+        MERGE_RESULT_FILE_PATTERN,
+      );
+      this.catalog = index.results as CatalogEntry[];
       this.rootInput.disabled = this.catalog.length === 0;
       this.allButton.disabled = this.catalog.length === 0;
       // A different catalog, or a forced reload: the table is stale.
@@ -1236,7 +1169,7 @@ export class TwigCaptureTab extends Tab {
       }
       void this.loadNeuronMeta(base, force);
       this.catalogStatus.textContent = `${this.catalog.length} file(s)`;
-      this.catalogStatus.title = index?.generated
+      this.catalogStatus.title = index.generated
         ? `index generated ${index.generated}`
         : "";
       // A shared link names a FILE. Open it once, here, rather than when the
@@ -1991,18 +1924,7 @@ export class TwigCaptureTab extends Tab {
 
   /** nm -> voxels of the viewer's global coordinate space. */
   private nmToPosition(nm: readonly number[]): Float32Array | undefined {
-    const space = this.layer.manager.root.coordinateSpace.value;
-    const { rank, scales, units } = space;
-    if (!space.valid || rank < 3) return undefined;
-    const position = Float32Array.from(
-      this.layer.manager.root.globalPosition.value,
-    );
-    for (let i = 0; i < 3 && i < rank; ++i) {
-      // scales are in canonical units (metres for space); the JSON is in nm.
-      if (units[i] !== "m") return undefined;
-      position[i] = (nm[i] * 1e-9) / scales[i];
-    }
-    return position;
+    return nmToPosition(this.layer, nm);
   }
 
   private goTo(candidate: TwigCandidate) {
@@ -2413,17 +2335,12 @@ export class TwigCaptureTab extends Tab {
    * and a wrong server would write decisions into someone else's project.
    */
   private caveServer(): string | undefined {
-    for (const ds of this.layer.dataSources) {
-      const url = ds.spec?.url ?? "";
-      const m = /https?:\/\/[^/\s]+/.exec(url);
-      if (m !== null) return m[0];
-    }
-    return undefined;
+    return caveServer(this.layer);
   }
 
   /** Every data source URL on this layer. */
   private sourceUrls(): string[] {
-    return this.layer.dataSources.map((ds) => ds.spec?.url ?? "");
+    return sourceUrls(this.layer);
   }
 
   /**
