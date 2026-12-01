@@ -426,12 +426,19 @@ interface MergeEndpoint {
  * returns 0n and performs no edit. The working path is graphServer, and a
  * non-graphene graph simply will not have it.
  */
+/** Say that a graph edit is slow after this long ... */
+const SLOW_EDIT_MS = 8000;
+/** ... and give up on it after this long, so later edits are not stuck
+ * queued behind a request the server never answers. */
+const EDIT_TIMEOUT_MS = 90000;
+
 interface GrapheneLike {
   getRoot?(id: bigint, timestamp?: number): Promise<bigint>;
   graphServer?: {
     mergeSegmentsWithOperation(
       first: { segmentId: bigint; rootId: bigint; position: Float32Array },
       second: { segmentId: bigint; rootId: bigint; position: Float32Array },
+      signal?: AbortSignal,
     ): Promise<{ newRoot: bigint; operationId: string | undefined }>;
     undoOperation(operationId: string): Promise<{
       newRoots: bigint[];
@@ -2901,6 +2908,7 @@ export class TwigCaptureTab extends Tab {
       return "failed";
     }
 
+    let waiting: StatusMessage | undefined;
     try {
       const sinkSv = BigInt(sink.supervoxel_id);
       const sourceSv = BigInt(source.supervoxel_id);
@@ -3052,18 +3060,60 @@ export class TwigCaptureTab extends Tab {
           position_nm: source.coordinate_nm,
         },
       });
-      const { newRoot, operationId } = await server.mergeSegmentsWithOperation(
-        {
-          segmentId: sinkSv,
-          rootId: sinkRoot,
-          position: Float32Array.from(sink.coordinate_nm),
-        },
-        {
-          segmentId: sourceSv,
-          rootId: sourceRoot,
-          position: Float32Array.from(source.coordinate_nm),
-        },
-      );
+      // A MERGE THAT NEVER ANSWERS MUST NOT FREEZE THE TAB.
+      //
+      // Edits run one at a time (serialEdit), and the request retries
+      // silently while the server answers 503 / 504. With CAVE busy
+      // (2026-11-30) one merge sat there for minutes showing only "...", and
+      // every merge clicked after it sat "Queued" behind it: the pane looked
+      // hung. So: say so after SLOW_EDIT_MS, and give up after
+      // EDIT_TIMEOUT_MS, which frees the queue. What the server did with a
+      // request it never answered is then read back from the graph below.
+      const slow = setTimeout(() => {
+        waiting = StatusMessage.showMessage(
+          `Twig Capture: the server has not answered the merge of ` +
+            `${candidate.target_segment_id} yet. It is retried while the ` +
+            `server is busy, for up to ${EDIT_TIMEOUT_MS / 1000} s.`,
+        );
+      }, SLOW_EDIT_MS);
+      let merged: { newRoot: bigint; operationId: string | undefined };
+      try {
+        merged = await server.mergeSegmentsWithOperation(
+          {
+            segmentId: sinkSv,
+            rootId: sinkRoot,
+            position: Float32Array.from(sink.coordinate_nm),
+          },
+          {
+            segmentId: sourceSv,
+            rootId: sourceRoot,
+            position: Float32Array.from(source.coordinate_nm),
+          },
+          AbortSignal.timeout(EDIT_TIMEOUT_MS),
+        );
+      } catch (e) {
+        // No answer is not "no merge": the edit may have gone through and
+        // only the reply was lost. The graph knows.
+        const [a, b] = await Promise.all([
+          graph!.getRoot!(sinkSv),
+          graph!.getRoot!(sourceSv),
+        ]).catch(() => [0n, 1n]);
+        if (a !== b) throw e;
+        this.targetRoots.set(result.name, a);
+        this.mergeStatus.set(key, "done");
+        StatusMessage.showTemporaryMessage(
+          `Twig Capture: ${candidate.target_segment_id} IS merged (now ${a}), ` +
+            "but the server's reply was lost, so there is no operation id " +
+            "and no decision row was written. Press Refresh to update the list.",
+          12000,
+        );
+        this.render();
+        return "merged";
+      } finally {
+        clearTimeout(slow);
+        waiting?.dispose();
+      }
+      const { newRoot, operationId } = merged;
       // Swap the two old roots for the new one, exactly as graphene's own
       // submitMerge does -- otherwise the view keeps showing retired roots.
       const oldValues = new Uint64Set();
@@ -3116,9 +3166,17 @@ export class TwigCaptureTab extends Tab {
       // Full object, not just the message: graphene wraps HttpError and the
       // server's reason is often only in the stack or the response body.
       console.error("[twig-capture] merge failed", candidate.id, e);
+      const timedOut =
+        e instanceof Error &&
+        (e.name === "TimeoutError" || e.name === "AbortError");
       StatusMessage.showTemporaryMessage(
-        `Twig Capture: merge failed for ${candidate.target_segment_id}: ${e}`,
-        6000,
+        timedOut
+          ? `Twig Capture: NOT merged. The server did not answer the merge of ` +
+              `${candidate.target_segment_id} within ${EDIT_TIMEOUT_MS / 1000} s ` +
+              "(it is busy or unreachable); the two are still separate. " +
+              "Try again with Retry."
+          : `Twig Capture: merge failed for ${candidate.target_segment_id}: ${e}`,
+        timedOut ? 12000 : 6000,
       );
       this.render();
       return "failed";

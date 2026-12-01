@@ -130,6 +130,9 @@ export function decisionsAllowed(urls: readonly string[]): boolean {
   return false;
 }
 
+/** How long a decision POST may wait for CAVE before it is given up. */
+const POST_TIMEOUT_MS = 60000;
+
 export type Verdict =
   | "merge"
   | "no_merge"
@@ -352,11 +355,24 @@ export class DecisionStore {
     const url =
       `${this.server}/annotation/api/v2/aligned_volume/${alignedVolume(this.datastack)}` +
       `/table/${TABLE}/annotations`;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: await this.headers(),
-      body: JSON.stringify(body),
-    });
+    // Bounded: a POST the server never answers would otherwise leave the
+    // row's buttons on "..." for good.
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: await this.headers(),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+      });
+    } catch (e) {
+      if (e instanceof Error && e.name === "TimeoutError") {
+        throw new Error(
+          `CAVE did not answer within ${POST_TIMEOUT_MS / 1000} s; try again`,
+        );
+      }
+      throw e;
+    }
     if (!response.ok) {
       throw new Error(
         `CAVE refused the decision (${response.status}): ` +
