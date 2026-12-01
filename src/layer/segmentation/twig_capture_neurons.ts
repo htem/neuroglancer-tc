@@ -181,7 +181,7 @@ export function neuronLabel(a: NeuronAnnotation | undefined): string {
 
 /** Every annotation of a neuron, one per line, for a tooltip. */
 export function neuronTooltip(a: NeuronAnnotation | undefined): string {
-  if (a === undefined) return "not in SeaTable (or not yet matched)";
+  if (a === undefined) return "not in SeaTable, or not matched yet";
   return NEURON_FIELDS.map((f) => {
     const v = valuesOf(a, f);
     return v.length ? `${NEURON_FIELD_LABELS[f]}: ${v.join(", ")}` : "";

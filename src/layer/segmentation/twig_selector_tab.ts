@@ -836,8 +836,8 @@ export class TwigSelectorTab extends Tab {
     addVisible.classList.add("neuroglancer-twig-capture-merge");
     addVisible.textContent = "Add visible segments";
     addVisible.title =
-      "Queue every segment currently shown in this layer. Select segments " +
-      "in the 3D or slice view (double-click) or in the Seg. tab first.";
+      "Queue every segment shown in this layer. Double-click segments in the " +
+      "3D or slice view, or pick them in the Seg. tab, first.";
     addVisible.addEventListener("click", () => {
       const group = layer.displayState.segmentationGroupState.value;
       const ids = [...group.visibleSegments.keys()].map(String);
@@ -900,8 +900,8 @@ export class TwigSelectorTab extends Tab {
     runRow.appendChild(clear);
     this.togetherButton.classList.add("neuroglancer-twig-capture-merge");
     this.togetherButton.title =
-      "Open the ticked neurons' suggestions in Twig Capture as one list, to " +
-      "review, Stage all and Merge staged across all of them at once.";
+      "Open the ticked neurons' suggestions in Twig Capture as one list, so " +
+      "Stage all and Merge staged cover them all.";
     this.togetherButton.addEventListener("click", () =>
       state.openTogether(
         state.items.map((i) => i.root).filter((r) => state.ticked.has(r)),
@@ -912,9 +912,8 @@ export class TwigSelectorTab extends Tab {
     diag.classList.add("neuroglancer-twig-capture-merge");
     diag.textContent = "Copy diagnostics";
     diag.title =
-      "Copy a plain-text report of this browser's GPU/CPU support, the " +
-      "settings and the recent run log, to send to the Twig Capture team. " +
-      "Contains no login tokens.";
+      "Copy a report of this browser's GPU/CPU support, the settings and " +
+      "the recent run log. It holds no login tokens.";
     diag.addEventListener("click", () => void this.copyReport("diagnostics"));
     runRow.appendChild(diag);
     element.appendChild(runRow);
@@ -996,9 +995,8 @@ export class TwigSelectorTab extends Tab {
     field(
       "Level",
       num(st.level, 1, 4, 1, (v) => (st.level = Math.round(v))),
-      "1: merges onto the selected object. 2: also merges onto the level-1 " +
-        "suggestions with p >= the chain threshold (treated as already " +
-        "merged), and so on.",
+      "1 suggests merges onto the selected object; 2 also onto the level-1 " +
+        "suggestions at or above chain p, and so on.",
     );
     field(
       "chain p ≥",
@@ -1020,7 +1018,7 @@ export class TwigSelectorTab extends Tab {
     const applyAuto = () => {
       for (const el of manual) {
         el.disabled = st.auto;
-        el.title = st.auto ? "Chosen per neuron (auto is on)." : "";
+        el.title = st.auto ? "Set per neuron while auto is ticked." : "";
       }
     };
     auto.addEventListener("change", () => {
@@ -1196,8 +1194,7 @@ export class TwigSelectorTab extends Tab {
     const pick = document.createElement("button");
     pick.classList.add("neuroglancer-twig-capture-merge");
     pick.textContent = "…";
-    pick.title =
-      "Use a model file from this computer (cached in this browser).";
+    pick.title = "Use an .onnx model file from this computer.";
     pick.addEventListener("click", () => file.click());
     row.appendChild(pick);
     row.appendChild(file);
@@ -1305,13 +1302,13 @@ export class TwigSelectorTab extends Tab {
           (typeof searched === "number" ? ` of ${searched}` : "") +
           " region(s) failed, so this result is incomplete. ";
         warn.title =
-          "Usually a dropped connection while reading image chunks. " +
-          "Copy report gives the details.";
+          "The commonest cause is a dropped connection while reading image " +
+          "chunks. Copy diagnostics has the details.";
         if (item.status === "done") {
           const again = document.createElement("button");
           again.textContent = "Re-run";
           again.title =
-            "Run this neuron again (queued; it replaces this result).";
+            "Queue this neuron again. The new result replaces this one.";
           again.addEventListener("click", (e) => {
             e.stopPropagation();
             item.status = "queued";
@@ -1351,7 +1348,7 @@ export class TwigSelectorTab extends Tab {
         line.title =
           (plan.maxCandidateL2 >= NO_L2_LIMIT
             ? `Partners of any size are scored; those above ${LARGE_MERGE_L2} L2 are tagged 'large merge'. `
-            : "") + "The time is a rough estimate (dense tissue is slower).";
+            : "") + "The time is a rough estimate; dense tissue takes longer.";
         row.appendChild(line);
       }
       const actions = document.createElement("div");
@@ -1370,8 +1367,8 @@ export class TwigSelectorTab extends Tab {
         open.classList.add("neuroglancer-twig-capture-merge");
         open.textContent = "Open so far";
         open.title =
-          "Open the suggestions found so far in Twig Capture. The run goes " +
-          "on; press Refresh there to add what it finds next.";
+          "Open the suggestions found so far in Twig Capture. Press Refresh " +
+          "there to add later ones.";
         open.addEventListener("click", () => state.open(item.root));
         actions.appendChild(open);
       }
@@ -1380,8 +1377,7 @@ export class TwigSelectorTab extends Tab {
         rep.classList.add("neuroglancer-twig-capture-merge");
         rep.textContent = "Copy report";
         rep.title =
-          "Copy the error, this machine's GPU/CPU details and the run log, " +
-          "to paste into a message to the Twig Capture team.";
+          "Copy the error, this machine's GPU/CPU details and the run log.";
         rep.addEventListener(
           "click",
           () => void this.copyReport(`root ${item.root} failed`, item),
@@ -1392,7 +1388,7 @@ export class TwigSelectorTab extends Tab {
         const rm = document.createElement("button");
         rm.classList.add("neuroglancer-twig-capture-merge");
         rm.textContent = "×";
-        rm.title = "Remove from the list (the cached result is kept).";
+        rm.title = "Remove from the list. Its cached result is kept.";
         rm.addEventListener("click", () => state.remove(item.root));
         actions.appendChild(rm);
       }

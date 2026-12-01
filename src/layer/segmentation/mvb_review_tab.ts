@@ -151,8 +151,7 @@ export class MvbReviewTab extends Tab {
     this.urlInput.classList.add("neuroglancer-mvb-review-url");
     this.urlInput.placeholder = "queue JSON URL";
     this.urlInput.title =
-      "A queue JSON from python/mvb_rank.py ngqueue, served over HTTP. " +
-      "Remembered in this browser.";
+      "URL of a queue JSON from python/mvb_rank.py ngqueue.";
     this.urlInput.value = this.queueUrl =
       layer.mvbReview.queueUrl ||
       readStored(QUEUE_URL_KEY) ||
@@ -171,7 +170,7 @@ export class MvbReviewTab extends Tab {
     row.appendChild(
       this.button(
         "↻",
-        "Re-read the table: shows other reviewers' calls",
+        "Re-read the table to show other reviewers' calls",
         () => void this.refresh(),
       ),
     );
@@ -224,7 +223,7 @@ export class MvbReviewTab extends Tab {
     verdicts.appendChild(
       this.button(
         "Unsure (u)",
-        "Skip; remembered in this browser only, nothing written",
+        "Skip, and mark unsure in this browser only",
         () => this.markUnsure(),
       ),
     );
