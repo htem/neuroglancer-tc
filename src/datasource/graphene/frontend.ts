@@ -889,6 +889,14 @@ class GrapheneState extends RefCounted implements Trackable {
   public multicutCompleted = new Signal<
     (completion: MulticutCompletion) => void
   >();
+  /**
+   * True from the moment a multicut is sent to the server until its reply
+   * has been dealt with (multicutCompleted included). Whoever fills the
+   * multicut state from outside the tool must leave it alone meanwhile: the
+   * points in it are the ones the reply will be about. Not part of the
+   * layer's JSON.
+   */
+  public multicutSubmitting = new WatchableValue<boolean>(false);
   public mergeState = new MergeState();
   public findPathState = new FindPathState();
 
@@ -1725,6 +1733,9 @@ class GraphConnection extends SegmentationGraphSourceConnection {
     );
   }
 
+  /** Multicuts sent to the server and not yet answered. */
+  private multicutSubmits = 0;
+
   async submitMulticut(annotationToNanometers: Float64Array): Promise<boolean> {
     const {
       state: { multicutState },
@@ -1745,42 +1756,68 @@ class GraphConnection extends SegmentationGraphSourceConnection {
       });
       const submittedSinks = [...sinks].map(copy);
       const submittedSources = [...sources].map(copy);
-      const { newRoots: splitRoots, operationId } =
-        await this.graph.graphServer.splitSegmentsWithOperation(
-          [...sinks].map((x) =>
-            selectionInNanometers(x, annotationToNanometers),
-          ),
-          [...sources].map((x) =>
-            selectionInNanometers(x, annotationToNanometers),
-          ),
-        );
-      if (splitRoots.length === 0) {
-        StatusMessage.showTemporaryMessage(`No split found.`, 3000);
-        return false;
-      } else {
-        const focusSegment = multicutState.focusSegment.value!;
-        multicutState.reset(); // need to clear the focus segment before deleting the multicut segment
-        const { segmentsState } = this;
-        segmentsState.selectedSegments.delete(focusSegment);
-        for (const segment of [...sinks, ...sources]) {
-          segmentsState.selectedSegments.delete(segment.rootId);
+      // The cell being cut, read NOW: the reply takes a while, and by then
+      // the state may have been cleared or filled for another cut.
+      const focusAtSubmit = multicutState.focusSegment.value;
+      const firstSubmitted: SegmentSelection | undefined = [
+        ...sinks,
+        ...sources,
+      ][0];
+      // Counted, so that a second submit made while the first is still
+      // waiting cannot lower the flag early.
+      const { multicutSubmitting } = this.state;
+      multicutSubmitting.value = ++this.multicutSubmits > 0;
+      try {
+        const { newRoots: splitRoots, operationId } =
+          await this.graph.graphServer.splitSegmentsWithOperation(
+            [...sinks].map((x) =>
+              selectionInNanometers(x, annotationToNanometers),
+            ),
+            [...sources].map((x) =>
+              selectionInNanometers(x, annotationToNanometers),
+            ),
+          );
+        if (splitRoots.length === 0) {
+          StatusMessage.showTemporaryMessage(`No split found.`, 3000);
+          return false;
+        } else {
+          // While the state still holds the submitted points its focus is
+          // the cell that was cut, under its newest root (an edit elsewhere
+          // retargets it in place). Otherwise the state was cleared or
+          // refilled meanwhile, and the focus read at submit is the one.
+          const stillSubmitted =
+            firstSubmitted !== undefined &&
+            (sinks.has(firstSubmitted) || sources.has(firstSubmitted));
+          const focusSegment = ((stillSubmitted
+            ? multicutState.focusSegment.value
+            : undefined) ?? focusAtSubmit)!;
+          multicutState.reset(); // need to clear the focus segment before deleting the multicut segment
+          const { segmentsState } = this;
+          segmentsState.selectedSegments.delete(focusSegment);
+          for (const segment of [...sinks, ...sources]) {
+            segmentsState.selectedSegments.delete(segment.rootId);
+          }
+          this.meshAddNewSegments(splitRoots);
+          segmentsState.selectedSegments.add(splitRoots);
+          segmentsState.visibleSegments.add(splitRoots);
+          const oldValues = new Uint64Set();
+          oldValues.add(focusSegment);
+          const newValues = new Uint64Set();
+          newValues.add(splitRoots);
+          this.state.replaceSegments(oldValues, newValues);
+          this.state.multicutCompleted.dispatch({
+            oldRoot: focusSegment,
+            newRoots: splitRoots,
+            operationId,
+            sinks: submittedSinks,
+            sources: submittedSources,
+          });
+          return true;
         }
-        this.meshAddNewSegments(splitRoots);
-        segmentsState.selectedSegments.add(splitRoots);
-        segmentsState.visibleSegments.add(splitRoots);
-        const oldValues = new Uint64Set();
-        oldValues.add(focusSegment);
-        const newValues = new Uint64Set();
-        newValues.add(splitRoots);
-        this.state.replaceSegments(oldValues, newValues);
-        this.state.multicutCompleted.dispatch({
-          oldRoot: focusSegment,
-          newRoots: splitRoots,
-          operationId,
-          sinks: submittedSinks,
-          sources: submittedSources,
-        });
-        return true;
+      } finally {
+        // After multicutCompleted, so a listener that put a clear off until
+        // the submit was over still finds what the completion left.
+        multicutSubmitting.value = --this.multicutSubmits > 0;
       }
     }
   }

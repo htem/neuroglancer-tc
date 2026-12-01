@@ -39,7 +39,12 @@ export function parseEditResponse(json: unknown): EditResponse {
     new_root_ids?: unknown;
     operation_id?: unknown;
   };
-  const roots = Array.isArray(obj.new_root_ids) ? obj.new_root_ids : [];
+  // A reply without the list is malformed, not "nothing was cut": the edit
+  // may well have been made. An EMPTY list is the server saying no cut.
+  if (!Array.isArray(obj.new_root_ids)) {
+    throw new Error("the chunkedgraph's reply has no new_root_ids");
+  }
+  const roots = obj.new_root_ids;
   const { operation_id: op } = obj;
   return {
     newRoots: roots.map((x) => parseUint64(x)),

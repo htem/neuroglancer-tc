@@ -50,8 +50,13 @@ describe("parseEditResponse", () => {
       newRoots: [],
       operationId: "9",
     });
-    expect(parseEditResponse({}).newRoots).toEqual([]);
-    expect(parseEditResponse(null).newRoots).toEqual([]);
+  });
+
+  it("refuses a reply without the list of roots: that is not 'no split'", () => {
+    expect(() => parseEditResponse({})).toThrow(/new_root_ids/);
+    expect(() => parseEditResponse(null)).toThrow(/new_root_ids/);
+    expect(() => parseEditResponse({ operation_id: "9" })).toThrow();
+    expect(() => parseEditResponse({ new_root_ids: "1" })).toThrow();
   });
 
   it("refuses a root that is not a number", () => {
