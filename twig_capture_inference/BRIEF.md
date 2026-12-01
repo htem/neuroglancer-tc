@@ -158,6 +158,137 @@ See PR #2 for the numbers.
 Aedes N=1 runs in 157 s (was 174), with GPU idle 13% (was 28%). See
 PR #2.
 
+**Round 5: what the GPU waits for (2026-11-30).** M1 Max, Chrome.
+
+*Measured first.* WebGPU timestamp queries give the GPU's own time in each
+pass (`benchmark.gpu_pass_seconds`, `gpu_busy_pct`). They showed that the
+"GPU busy" of round 4 was the time patches were *with* the model, not the
+time the GPU computed:
+
+| BANC `720575941461247472`, 3 regions + coverage, 581 patches | before |
+|---|---|
+| end to end | 52.8 s |
+| patches with the model (`model`) | 29.3 s, 50.5 ms/patch |
+| GPU computing (timestamps) | 23.8 s, 40.9 ms/patch: **45% of the run** |
+| page expanding patches to floats (`unpack`) | 3.8 s, 6.5 ms/patch |
+| page uploading 3.5 MB a patch (`gpu_submit`) | 2.4 s, 4.1 ms/patch |
+| to the first patch | ~17 s (L2 graph, cutout, roots, search, EM) |
+
+In the steady state of a larger BANC run (Delta7, 15 regions) the model
+scored 11.8 patches/s against the 24.4/s the GPU can do: the GPU computed
+48% of the time. The page's main thread, which feeds it, was held 73% of
+the time, in tasks of up to 1.6 s (a region's label and neighbour passes),
+and the 12 patches in flight last 0.5 s.
+
+*What changed* (results identical: rows, reject log and every site's
+unrounded p; see "Checking a change"):
+
+1. **Bytes in, one stream** (38c19fb).
+   - A patch is uploaded as its bytes (0.9 MB) and expanded on the GPU by a
+     first dispatch, through a 256-entry table made with the arithmetic the
+     page used, so the network's input is the same to the bit. Every open
+     checks bytes against floats on a test patch; a GPU where they differ
+     uploads floats.
+   - `R3dNetwork.logits` is one stream for all callers, and a region's
+     patches are handed over when the region is ready. The network no
+     longer drains every 16 patches and between regions. Scores are still
+     applied in region order.
+   - The in-flight window is 48 patches (2 s of work), so the GPU has work
+     while the main thread is held.
+2. **The main thread** (28f5c49).
+   - `touchingLabelsCenter` and each patch's EM checks (zero count,
+     organelle features) run on the async-computation workers.
+   - Masks are written as bytes straight into the patch: no 3.5 MB float
+     array per site, held until its EM arrived (1.4 GB for a 400-site
+     region).
+   - The labels present and the relabelling use tables over the label
+     indices instead of a Set and a Map over 4.8 million voxels.
+   - `benchmark.main_thread_seconds` reports the pipeline's synchronous
+     sections, and `main_thread_long_task_seconds` tasks over 50 ms.
+3. **Overlap** (28f5c49). Partner sizes, coverage and contact sites of a
+   region run together; a cutout's `roots_binary` batches go together; two
+   regions are prepared ahead (`TUNING` in `pipeline.ts`,
+   `twigCaptureTuning` in the console). The cutout prefetch used to
+   refetch a region once the region prepared ahead had taken its cutout,
+   and then stall on the two copies nobody took. It now skips them.
+4. **The engine for other models** (5967357). `r3dPlan(graph, extent)`
+   plans the same weights for any input size and reads the channel count
+   from the stem. `R3dNetwork` can compute `batch` patches a pass. The
+   merge model stays at one patch a pass, and its shaders are pinned by a
+   digest in `r3d_plan.spec.ts`.
+
+*Measured after step 1* (the same root and settings, the build at
+38c19fb):
+
+| BANC `720575941461247472`, 581 patches | before | after step 1 |
+|---|---|---|
+| end to end | 52.8 s | **44.7 s** |
+| patches with the model | 29.3 s, 50.5 ms/patch | 23.7 s, 40.8 ms/patch |
+| GPU computing | 23.8 s, 45% of the run | 23.6 s, 53% of the run |
+| GPU computing while it has patches | 81% | 99.5% |
+| patches/s while it has patches | 19.8 | 24.5 |
+| page expanding to floats | 3.8 s | 0 (done on the GPU) |
+| page uploading | 2.4 s | 1.2 s |
+| to the first patch | ~17 s | 16.6 s |
+| fetch, busy: EM / supervoxels / roots / partner sizes | 9.7 / 8.9 / 20.2 / 9.0 s | 7.0 / 9.0 / 14.1 / 9.6 s |
+| result | 63 rows, 581 sites | the same, every p equal to the bit |
+
+The fetch phases overlap each other and the model, so they do not add up.
+What is left of this run is its start: 16.6 s before the GPU has anything,
+which steps 2 and 3 are aimed at. In the larger run's steady state the
+model went from 11.8 to 17 patches/s with step 1 alone; the GPU can do
+24.4.
+
+**Steps 2 to 4 are not measured end to end yet** (2026-11-30): the user
+was working in the same browser. They pass the unit specs (the worker
+tasks call the same functions; `patch_bytes.spec.ts`, `r3d_network.spec.ts`,
+`r3d_plan.spec.ts`), but a before/after run with `twigCaptureCheck.compare`
+is still due, on the BANC root above and on Aedes `648518347555976042`.
+The same goes for the f16 delta on the new path and for a batched pass
+against single passes on a real GPU.
+
+*Tried or considered, and left.*
+- **A faster kernel in f32.** Each output must stay the same sum of the
+  same terms in the same order, which rules out Winograd, subgroup
+  reductions and reordered taps. Tile shapes were swept in round 3. Not
+  tried: reading weights and input straight from the storage buffers
+  (no workgroup copy), which needs a GPU session to measure.
+- **Masks, cutouts and resampling in compute shaders; chunks kept in GPU
+  textures.** Once patches cross as bytes the page spends ~0.3 ms a patch
+  uploading. The label volume a mask shader would need is 19 MB a region,
+  and the EM a patch reads is 0.3 MB, so there is nothing left to win on
+  the upload, and the CPU side of it moved to workers instead.
+- **Reading back less.** A patch's read-back was already 8 bytes and
+  already pipelined; it is 24 with the timestamps.
+- **A batch for the merge model.** Its patch fills the GPU by itself
+  (every stage runs at 2.6-3.2 TFLOP/s), so a batch can only save the
+  per-pass overhead. Not measured yet.
+
+**What the split model's stages need from this engine.** The Twig Splitter
+(branch `splitter`, `SPLITTER.md`) scans a neuron in three stages. None is
+built here; this is what each will need:
+- **A, the no-EM ranker over L2 nodes:** no GPU. Its inputs are the L2
+  cache attributes the merge pipeline already fetches (`getL2Attributes`,
+  2,000 ids a request).
+- **B, the low-resolution EM scan:** many small cutouts. Build the network
+  with `r3dPlan(graph, [d, h, w])` for the scan's cutout and
+  `R3dNetwork.build(plan, { batch, bytes })`: `batchLimit` says how many
+  fit (25 cutouts of 9 x 32 x 32 within WebGPU's default binding limit,
+  more with the adapter's). Hand every cutout to `logits()` as bytes; the
+  network makes up the batches and keeps the window full. If the scan's
+  model has another head or stem than r3d_18's, `r3d_plan.ts` has to learn
+  it: the plan is a fixed architecture, not an ONNX interpreter.
+- **C, the full-resolution two-mask model:** the merge model's input, so
+  `MergeModel.scorePacked` as it is. Each site is scored in both mask
+  orders (`p_merge_orders`): the second patch is the first with its two
+  mask channels swapped, 0.9 MB of bytes and no second EM cutout.
+- **Shared:** the EM chunk cache (`PrecomputedVolume`, 1,024 chunks), the
+  S3 mirrors, `twigPatchChecks` on the workers, the timeline and
+  `benchmark` fields, and `twigCaptureCheck.compare` for before/after.
+- **Not there yet:** a batch whose patches differ only in their masks
+  uploads the EM once per patch; f16 and the batch have not been measured
+  together; `MAX_QUEUED_PATCHES` is counted in merge-sized patches.
+
 **Firefox form.** The unrolled inner loop (Coda §18) is built for Firefox
 on a Mac and is bit-identical (forced in Chrome: same p on 24 patches). It
 is not measured in Firefox: release Firefox 141 on macOS has no WebGPU, so
@@ -168,6 +299,27 @@ slower.
 "webgpu")`, then `await m.scorePatches([...])`, or
 `await m.gpu.profile(patch, 30)` for per-step times. `"webgpu-ort"` gives
 ONNX Runtime for comparison.
+
+**Checking a change.** A change to the inference code must leave a
+neuron's result as it was. From the console of a viewer on the old build
+and again on the new one:
+
+```js
+sel = viewer.layerManager.getLayerByName("seg").layer.twigSelector;
+r = await sel.checkRun("<root>", { maxRegions: 3 });  // saves nothing
+// keep `r` (e.g. in IndexedDB) across the reload, then:
+twigCaptureCheck.compare(before, after);              // tol 1e-5
+```
+
+`checkRun` runs the root with the current settings, shows and saves
+nothing, writes no decision, and returns the result with every scored
+site's unrounded p (`site_scores`). `compare` reports rows moved or
+changed, the reject counts and log, and the largest |dp| over sites;
+`same` is the verdict and `exact` means every p is equal to the bit
+(`compare_results.ts`, with a spec). The f16 option is expected to fail
+this at 1e-5: pass a tolerance to see its delta. Check that the root is
+still the latest first, since an edit between the two runs changes the
+result by itself.
 
 ## What has been measured
 

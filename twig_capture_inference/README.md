@@ -180,6 +180,27 @@ neuron and longer for a big one. On the CPU, expect about 3 s per patch.
 There, set sites/pair to 1 and cap max regions. The **device** setting can
 also pick **GPU (ONNX Runtime)**, the previous GPU path.
 
+*Round 5 (2026-11-30), Apple M1 Max, Chrome.* Timestamp queries showed
+the GPU computing for only 45% of a run: the page's main thread, which
+feeds it, was the limit. Patches now cross to the GPU as bytes in one
+stream, and a region's heavy passes run on workers.
+
+| BANC `720575941461247472`, 3 regions + coverage, 581 patches | before | after |
+|---|---|---|
+| end to end | 52.8 s | 44.7 s |
+| model, per patch | 50.5 ms | 40.8 ms (the GPU's own time: 40.6) |
+| patches/s while the model has patches | 19.8 | 24.5 |
+| GPU computing while the model has patches | 81% | 99.5% |
+| GPU computing, share of the whole run | 45% | 53% |
+| page: expanding and uploading patches | 6.2 s | 1.2 s |
+| suggestions | 63 | the same 63, every p equal to the bit |
+
+"After" is the first of the round's changes only; the rest (workers,
+overlap, the start of a run) is in the code but not measured end to end
+yet. Phases, what was tried and left, and what the split model's stages
+will need from this engine are in [BRIEF.md](BRIEF.md), "Round 5". To
+check a change yourself, see "Checking a change" there.
+
 ## Something went wrong?
 
 Press **Copy diagnostics**, or **Copy report** next to a failed neuron, and
