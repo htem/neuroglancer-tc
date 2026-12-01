@@ -1,0 +1,115 @@
+/**
+ * @license
+ * Copyright 2026 Google Inc.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * The part of the Twig Splitter tab worth putting in a shared link.
+ *
+ * On the LAYER, not the tab, for the same reason as TwigCaptureState: the
+ * tab is built lazily and disposed whenever the panel hides, while the
+ * layer's state has to serialise whether or not anyone has looked.
+ *
+ *   catalogUrl  set only when a link must carry it; otherwise the browser's
+ *               remembered directory is used.
+ *   file        the result file name. This is what makes the tab non-empty.
+ *   site        the site last clicked, so the row can be marked. A link
+ *               that names a site opens the file, marks the row and scrolls
+ *               to it. It NEVER pre-fills the multicut: following a link
+ *               must not arm a graph edit.
+ *   minScore, review, sortKey
+ *               which rows are shown and in what order.
+ *
+ * Deliberately absent: the armed site, the pre-filled points, and what has
+ * been cut. The chunkedgraph and the decisions table are the record of
+ * those, and a stale claim about them is the error that leads to a bad edit.
+ */
+
+import type {
+  SplitReviewFilter,
+  SplitSortKey,
+} from "#src/layer/segmentation/twig_splitter_result.js";
+import { NullarySignal } from "#src/util/signal.js";
+
+/** The layer JSON key this tab's state lives under. */
+export const TWIG_SPLITTER_JSON_KEY = "twigSplitter";
+
+export const SPLIT_REVIEW_FILTERS: readonly SplitReviewFilter[] = [
+  "none",
+  "any",
+  "done",
+  "split_executed",
+  "split_rejected",
+  "split_unsure",
+];
+
+export const SPLIT_SORT_KEYS: readonly SplitSortKey[] = [
+  "score",
+  "size",
+  "file",
+];
+
+export class TwigSplitterState {
+  changed = new NullarySignal();
+  catalogUrl = "";
+  file = "";
+  site = "";
+  /**
+   * Sites with score >= minScore. 0 until stage C has a calibrated
+   * threshold: a default that hid rows would hide them for no known reason.
+   */
+  minScore = 0;
+  /**
+   * Defaults to "none" (not reviewed): a reviewer opening a neuron wants
+   * what is left to do, not sites someone has already judged.
+   */
+  review: SplitReviewFilter = "none";
+  sortKey: SplitSortKey = "score";
+
+  toJSON() {
+    // Only what differs from a fresh tab, so an untouched layer adds nothing
+    // to the link.
+    const x: { [k: string]: unknown } = {};
+    if (this.catalogUrl) x.catalogUrl = this.catalogUrl;
+    if (this.file) x.file = this.file;
+    if (this.site) x.site = this.site;
+    if (this.minScore !== 0) x.minScore = this.minScore;
+    if (this.review !== "none") x.review = this.review;
+    if (this.sortKey !== "score") x.sortKey = this.sortKey;
+    return Object.keys(x).length ? x : undefined;
+  }
+
+  /**
+   * Restore, tolerating anything. A link can outlive the file it names or a
+   * field's type; none of that may throw, because a restoreState that throws
+   * takes the whole viewer down rather than one tab.
+   */
+  restoreState(obj: unknown) {
+    if (obj === undefined || obj === null || typeof obj !== "object") return;
+    const o = obj as { [k: string]: unknown };
+    if (typeof o.catalogUrl === "string") this.catalogUrl = o.catalogUrl;
+    if (typeof o.file === "string") this.file = o.file;
+    if (typeof o.site === "string") this.site = o.site;
+    if (typeof o.minScore === "number" && Number.isFinite(o.minScore)) {
+      this.minScore = Math.min(1, Math.max(0, o.minScore));
+    }
+    this.review = SPLIT_REVIEW_FILTERS.includes(o.review as SplitReviewFilter)
+      ? (o.review as SplitReviewFilter)
+      : "none";
+    this.sortKey = SPLIT_SORT_KEYS.includes(o.sortKey as SplitSortKey)
+      ? (o.sortKey as SplitSortKey)
+      : "score";
+    this.changed.dispatch();
+  }
+}

@@ -1,0 +1,953 @@
+/**
+ * @license
+ * Copyright 2026 Google Inc.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Twig Splitter: the part that must outlive the tab.
+ *
+ * Neuroglancer builds a tab lazily and disposes it whenever the panel hides.
+ * A reviewer may well confirm a cut while another tab is showing, so the
+ * things a finished cut depends on live here, on the LAYER:
+ *
+ *   - the ARMED site: the one whose points this session put into graphene's
+ *     multicut tool;
+ *   - the listener for finished multicuts, which records split_executed;
+ *   - the verdict cache and the writer, with its refusals;
+ *   - today's roots of the open file's supervoxels.
+ *
+ * Nothing here is in the link. See twig_capture_inference/SPLITTER.md.
+ *
+ * THIS SESSION NEVER SUBMITS A GRAPH EDIT. It fills the multicut tool and
+ * opens it; the cut itself goes through Neuroglancer's own multicut code and
+ * the reviewer confirms it there. What it does write is verdict rows in
+ * CAVE, and only after the checks in splitWriteRefusal.
+ */
+
+import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
+import {
+  DecisionStore,
+  decisionsAllowed,
+} from "#src/layer/segmentation/twig_capture_decisions.js";
+import type { ProofreadMark } from "#src/layer/segmentation/twig_capture_proofread.js";
+import {
+  fetchProofread,
+  proofreadTables,
+} from "#src/layer/segmentation/twig_capture_proofread.js";
+import { datasetForUrls } from "#src/layer/segmentation/twig_inference/datasets.js";
+import {
+  caveServer,
+  showOnly,
+  sourceUrls,
+} from "#src/layer/segmentation/twig_layer.js";
+import { runPool } from "#src/layer/segmentation/twig_pool.js";
+import type {
+  SplitDecision,
+  SplitVerdict,
+} from "#src/layer/segmentation/twig_splitter_decisions.js";
+import {
+  fetchSplitDecisions,
+  laterSplitDecision,
+  postSplitDecision,
+  splitKey,
+  splitWriteRefusal,
+} from "#src/layer/segmentation/twig_splitter_decisions.js";
+import type {
+  ArmedSite,
+  MulticutCompletionLike,
+  MulticutPoint,
+  MulticutStateLike,
+  SplitterConnection,
+  SplitterGraph,
+} from "#src/layer/segmentation/twig_splitter_prefill.js";
+import {
+  applyPrefill,
+  completionConcerns,
+  holdsPrefill,
+  multicutInUse,
+  planPrefill,
+  siteSupervoxels,
+  splitOutcome,
+} from "#src/layer/segmentation/twig_splitter_prefill.js";
+import type {
+  SplitResult,
+  SplitSite,
+} from "#src/layer/segmentation/twig_splitter_result.js";
+import { StatusMessage } from "#src/status.js";
+import { restoreTool } from "#src/ui/tool.js";
+import { RefCounted } from "#src/util/disposable.js";
+import { NullarySignal } from "#src/util/signal.js";
+
+/** graphene's multicut tool, by the id it is registered under. */
+const MULTICUT_TOOL_ID = "grapheneMulticutSegments";
+
+/** Chunkedgraph lookups in flight at once. */
+const LOOKUPS_AT_ONCE = 8;
+
+/** The verdict cache is refetched on opening a file once it is this old. */
+const DECISIONS_MAX_AGE_MS = 30_000;
+
+/** What arming a site came to. */
+export type ArmOutcome =
+  /** The multicut tool holds the site's points and is open. */
+  | "armed"
+  /** The two sides are already on different roots; nothing was placed. */
+  | "separated"
+  /** No graphene graph on this layer: the row only navigates. */
+  | "no-graph"
+  /** The layer shows an older state, where the tool refuses to edit. */
+  | "old-state"
+  /** A multicut that is not this session's is in progress. */
+  | "busy"
+  /** A root could not be looked up, or the layer's scale is unknown. */
+  | "failed"
+  /** A later click took over while this one was still looking things up. */
+  | "superseded";
+
+interface Armed extends ArmedSite {
+  result: SplitResult;
+  target: SplitSite;
+  /** The point objects placed in the multicut state: see holdsPrefill. */
+  placed: Set<MulticutPoint>;
+}
+
+/** What a row shows about its site, beyond what the file says. */
+export interface SiteStatus {
+  verdict: SplitDecision | undefined;
+  /** A post for this site is in flight. */
+  posting: boolean;
+  /** The two sides are on different roots today. */
+  separated: { rootA: bigint; rootB: bigint } | undefined;
+  /** A cut was made from this pane and its record did not go through. */
+  unrecorded: boolean;
+  armed: boolean;
+}
+
+export class TwigSplitterSession extends RefCounted {
+  /** Something a row shows has changed: a verdict, a root, the armed site. */
+  changed = new NullarySignal();
+
+  private armed: Armed | undefined;
+  /** Bumped by every arm(); an older one stops when it sees a newer. */
+  private clicks = 0;
+  private unbind: (() => unknown) | undefined;
+  /** Whether the armed site's points were in the tool at the last look. */
+  private shownArmed = false;
+
+  private decisionStore: DecisionStore | undefined;
+  /** Server and datastack the cached verdicts belong to. */
+  private decisionsFor = "";
+  private decisions = new Map<string, SplitDecision>();
+  private decisionsAt = 0;
+  private decisionsLoading: Promise<void> | undefined;
+  /** This session's own posts, with when each was made (local clock). */
+  private ownPosts: { at: number; row: SplitDecision }[] = [];
+  private posting = new Set<string>();
+  /**
+   * Cuts made from this pane whose split_executed row failed to post. Kept
+   * with the operation id, which cannot be recovered later; the row's Split
+   * button retries from here.
+   */
+  private unrecorded = new Map<string, { cell: string; op?: string }>();
+
+  /** Today's root per supervoxel, for one result file at a time. */
+  private rootsFile = "";
+  private roots = new Map<string, bigint>();
+  /**
+   * Bumped whenever the roots are dropped (another file, a reload, a cut).
+   * The tab sweeps a page once per epoch, so a lookup that keeps failing
+   * cannot make it sweep for ever.
+   */
+  rootsEpoch = 0;
+
+  /**
+   * The result the tab last opened, parsed. Kept so that a tab rebuilt after
+   * the panel was hidden shows it at once instead of fetching it again.
+   */
+  opened: SplitResult | undefined;
+
+  private proofreadFor = "";
+  private proofread = new Map<string, ProofreadMark>();
+  private proofreadAsked = new Set<string>();
+  private proofreadFailed = false;
+
+  constructor(
+    public layer: SegmentationUserLayer,
+    /** Tell the reviewer something. Replaceable so tests can listen. */
+    private notify: (text: string, ms: number) => void = (text, ms) => {
+      StatusMessage.showTemporaryMessage(`Twig Splitter: ${text}`, ms);
+    },
+  ) {
+    super();
+    // The graph connection comes and goes with the data source, and the
+    // completion signal lives on its state: follow it. Only graphConnection
+    // is touched here, because the layer is still being constructed.
+    this.registerDisposer(layer.graphConnection.changed.add(() => this.bind()));
+    this.registerDisposer(() => this.unbind?.());
+    this.bind();
+  }
+
+  // ---- the layer's graph ---------------------------------------------------
+
+  private graph(): SplitterGraph | undefined {
+    return this.layer.displayState?.segmentationGroupState.value.graph.value as
+      | SplitterGraph
+      | undefined;
+  }
+
+  private connection(): SplitterConnection | undefined {
+    return this.layer.graphConnection.value as SplitterConnection | undefined;
+  }
+
+  private multicutState(): MulticutStateLike | undefined {
+    return (
+      this.connection()?.state?.multicutState ??
+      this.graph()?.state?.multicutState
+    );
+  }
+
+  private bind() {
+    this.unbind?.();
+    this.unbind = undefined;
+    const signal = this.connection()?.state?.multicutCompleted;
+    if (signal === undefined) return;
+    const unbindCompleted = signal.add((completion) => {
+      // Dispatched from inside the tool's own submit. Nothing thrown here
+      // may reach it: the cut has already been made.
+      this.onCompleted(completion).catch((e) => {
+        this.notify(`could not follow up a finished multicut: ${e}`, 7000);
+      });
+    });
+    // The tool's Clear button empties the points without telling anyone
+    // else. Rows then must stop saying "in multicut", so watch for that.
+    // ONLY to redraw: the armed site itself is kept, because the tool also
+    // empties the state just before it reports a finished cut, and that
+    // report must still find the site it belongs to.
+    const unbindChanged = this.multicutState()?.changed?.add(() => {
+      const shown = this.armedShown();
+      if (shown === this.shownArmed) return;
+      this.shownArmed = shown;
+      this.changed.dispatch();
+    });
+    this.unbind = () => {
+      unbindCompleted();
+      unbindChanged?.();
+    };
+  }
+
+  /** Are the armed site's points in the multicut tool right now? */
+  private armedShown(): boolean {
+    const state = this.multicutState();
+    return state !== undefined && this.ownsPrefill(state);
+  }
+
+  /** Is there a graph to resolve roots with? Without one rows only navigate. */
+  hasGraph(): boolean {
+    return this.graph()?.getRoot !== undefined;
+  }
+
+  private async rootOf(sv: string): Promise<bigint | undefined> {
+    const graph = this.graph();
+    if (graph?.getRoot === undefined) return undefined;
+    try {
+      return await graph.getRoot(BigInt(sv));
+    } catch {
+      return undefined;
+    }
+  }
+
+  // ---- decisions: who may write, the store, the cache --------------------
+
+  /** The CAVE datastack of this LAYER, never taken from a result file. */
+  layerDatastack(): string | undefined {
+    return datasetForUrls(sourceUrls(this.layer))?.datastack;
+  }
+
+  /**
+   * Was this file written for another datastack than the layer's? Its
+   * supervoxel ids then mean nothing in this layer's graph, or worse, name
+   * unrelated cells: no root is looked up and nothing is pre-filled from it.
+   */
+  foreign(result: SplitResult): boolean {
+    const datastack = this.layerDatastack();
+    return (
+      result.dataset !== undefined &&
+      datastack !== undefined &&
+      result.dataset !== datastack
+    );
+  }
+
+  /** May verdicts be recorded for this layer at all? */
+  decisionsAllowed(): boolean {
+    return decisionsAllowed(sourceUrls(this.layer));
+  }
+
+  /** Why a verdict on this file cannot be written; undefined when it can. */
+  refusal(result: SplitResult): string | undefined {
+    return splitWriteRefusal({
+      urls: sourceUrls(this.layer),
+      server: caveServer(this.layer),
+      layerDatastack: this.layerDatastack(),
+      fileDataset: result.dataset,
+    });
+  }
+
+  /** The store for the layer's server and datastack; one, cached. */
+  private store(): DecisionStore | undefined {
+    const server = caveServer(this.layer);
+    const datastack = this.layerDatastack();
+    if (server === undefined || datastack === undefined) return undefined;
+    if (
+      this.decisionStore === undefined ||
+      this.decisionStore.server !== server ||
+      this.decisionStore.datastack !== datastack
+    ) {
+      this.decisionStore = this.makeStore(server, datastack);
+    }
+    const key = `${server}|${datastack}`;
+    if (key !== this.decisionsFor) {
+      this.decisionsFor = key;
+      this.decisions = new Map();
+      this.decisionsAt = 0;
+      this.decisionsLoading = undefined;
+      this.ownPosts = [];
+    }
+    return this.decisionStore;
+  }
+
+  /** Separate so a test can hand in a store that talks to nothing. */
+  protected makeStore(server: string, datastack: string): DecisionStore {
+    return new DecisionStore(server, datastack);
+  }
+
+  /**
+   * Read every split verdict of the datastack: ONE query, whatever the
+   * number of sites or files. Cached; refetched when older than 30 s, or
+   * when forced by the reload button.
+   */
+  async loadDecisions(force = false): Promise<void> {
+    if (!this.decisionsAllowed()) return;
+    const store = this.store();
+    if (store === undefined) return;
+    if (!force && Date.now() - this.decisionsAt < DECISIONS_MAX_AGE_MS) return;
+    if (this.decisionsLoading !== undefined) return this.decisionsLoading;
+    const key = this.decisionsFor;
+    const started = Date.now();
+    const loading = (async () => {
+      try {
+        const found = await fetchSplitDecisions(store);
+        if (this.decisionsFor !== key || this.wasDisposed) return;
+        // A verdict posted while the query was in flight may not be in its
+        // answer. Fold those back in; older ones are in the answer already.
+        this.ownPosts = this.ownPosts.filter((p) => p.at >= started);
+        for (const { row } of this.ownPosts) {
+          const k = splitKey(row.src, row.site);
+          found.set(k, laterSplitDecision(found.get(k), row));
+        }
+        this.decisions = found;
+        this.decisionsAt = Date.now();
+        this.changed.dispatch();
+      } catch (e) {
+        // Reported, never fatal: the table is a record of review, not a
+        // prerequisite for looking at sites.
+        this.notify(`could not read decisions: ${e}`, 5000);
+      }
+    })();
+    this.decisionsLoading = loading;
+    try {
+      await loading;
+    } finally {
+      if (this.decisionsLoading === loading) this.decisionsLoading = undefined;
+    }
+  }
+
+  /** The latest verdict on a site, if any. */
+  verdict(src: string, site: string): SplitDecision | undefined {
+    return this.decisions.get(splitKey(src, site));
+  }
+
+  status(result: SplitResult, site: SplitSite): SiteStatus {
+    const key = splitKey(result.src, site.id);
+    return {
+      verdict: this.decisions.get(key),
+      posting: this.posting.has(key),
+      separated: this.separation(result, site),
+      unrecorded: this.unrecorded.has(key),
+      armed:
+        this.armed !== undefined &&
+        this.armed.src === result.src &&
+        this.armed.site === site.id &&
+        this.armedShown(),
+    };
+  }
+
+  // ---- today's roots -------------------------------------------------------
+
+  private useFile(name: string) {
+    if (this.rootsFile === name) return;
+    this.rootsFile = name;
+    this.roots = new Map();
+    this.rootsEpoch++;
+  }
+
+  /**
+   * A file was opened in the tab. A pre-fill for a site of another file is
+   * cleared: its points sit in the layer state, travel in links and hold the
+   * layer's time lock, and its row is no longer on screen.
+   */
+  fileOpened(result: SplitResult) {
+    this.opened = result;
+    this.useFile(result.name);
+    if (this.armed !== undefined && this.armed.result.name !== result.name) {
+      this.clearPrefill();
+      this.changed.dispatch();
+    }
+  }
+
+  /** The tab no longer shows any file (it connected to another catalog). */
+  fileClosed() {
+    this.opened = undefined;
+    this.useFile("");
+    if (this.armed !== undefined) {
+      this.clearPrefill();
+      this.changed.dispatch();
+    }
+  }
+
+  /** Forget the open file's roots, so the next sweep looks them up again. */
+  forgetRoots() {
+    this.roots = new Map();
+    this.rootsEpoch++;
+  }
+
+  private separation(
+    result: SplitResult,
+    site: SplitSite,
+  ): { rootA: bigint; rootB: bigint } | undefined {
+    if (this.rootsFile !== result.name) return undefined;
+    const rootA = this.roots.get(site.side_a.point.supervoxel_id);
+    const rootB = this.roots.get(site.side_b.point.supervoxel_id);
+    if (rootA === undefined || rootB === undefined || rootA === rootB) {
+      return undefined;
+    }
+    return { rootA, rootB };
+  }
+
+  /**
+   * The neuron's root today: the root most of the file's resolved points
+   * are on. Never the file's root_id, which goes out of date with any edit.
+   */
+  neuronRoot(result: SplitResult): string | undefined {
+    if (this.rootsFile !== result.name || this.roots.size === 0) {
+      return undefined;
+    }
+    const counts = new Map<bigint, number>();
+    let best: bigint | undefined;
+    for (const root of this.roots.values()) {
+      const n = (counts.get(root) ?? 0) + 1;
+      counts.set(root, n);
+      if (best === undefined || n > counts.get(best)!) best = root;
+    }
+    return best === undefined ? undefined : String(best);
+  }
+
+  /**
+   * Resolve the representative supervoxels of `sites` (the rows of one
+   * page) to today's roots, eight at a time, so rows already separated can
+   * say so. Supervoxels already resolved are skipped.
+   *
+   * `current` is asked before each lookup; the sweep stops when it turns
+   * false (another file or page). Returns whether it ran to the end. The
+   * caller re-renders once then; `progress` is for patching one line.
+   */
+  async sweep(
+    result: SplitResult,
+    sites: readonly SplitSite[],
+    current: () => boolean,
+    progress?: (done: number, total: number) => void,
+  ): Promise<boolean> {
+    if (!this.hasGraph() || this.foreign(result)) return false;
+    this.useFile(result.name);
+    const roots = this.roots;
+    const wanted = new Set<string>();
+    for (const s of sites) {
+      for (const sv of [
+        s.side_a.point.supervoxel_id,
+        s.side_b.point.supervoxel_id,
+      ]) {
+        if (!roots.has(sv)) wanted.add(sv);
+      }
+    }
+    const list = [...wanted];
+    let done = 0;
+    await runPool(list, LOOKUPS_AT_ONCE, async (sv) => {
+      if (!current() || this.wasDisposed) return;
+      const root = await this.rootOf(sv);
+      // Into the map this sweep started with: if the file changed meanwhile
+      // that map has been dropped, and the answer with it.
+      if (root !== undefined) roots.set(sv, root);
+      progress?.(++done, list.length);
+    });
+    return current() && !this.wasDisposed;
+  }
+
+  // ---- proofread label of the neuron ---------------------------------------
+
+  /**
+   * The proofread mark of one root, or undefined when there is none to show
+   * yet: the dataset has no proofreading table, or the answer has not
+   * arrived (`changed` fires when it does). One query per root asked.
+   */
+  proofreadMark(root: string): ProofreadMark | undefined {
+    const datastack = this.layerDatastack();
+    if (
+      datastack === undefined ||
+      proofreadTables(datastack).length === 0 ||
+      this.proofreadFailed
+    ) {
+      return undefined;
+    }
+    if (this.proofreadFor !== datastack) {
+      this.proofreadFor = datastack;
+      this.proofread = new Map();
+      this.proofreadAsked = new Set();
+    }
+    const mark = this.proofread.get(root);
+    if (mark !== undefined || this.proofreadAsked.has(root)) return mark;
+    const store = this.store();
+    if (store === undefined) return undefined;
+    this.proofreadAsked.add(root);
+    fetchProofread(store, datastack, [root])
+      .then((marks) => {
+        if (this.proofreadFor !== datastack || this.wasDisposed) return;
+        for (const [r, m] of marks) this.proofread.set(r, m);
+        this.changed.dispatch();
+      })
+      .catch(() => {
+        // Once: a missing login would otherwise retry on every render. The
+        // label is context, so its absence is not worth a toast.
+        this.proofreadFailed = true;
+      });
+    return undefined;
+  }
+
+  // ---- arming: pre-fill the multicut tool ------------------------------------
+
+  /** Is the site armed, with its points still in the multicut tool? */
+  private ownsPrefill(state: MulticutStateLike): boolean {
+    return holdsPrefill(state, this.armed?.placed);
+  }
+
+  /**
+   * Drop the armed site, removing its points from the multicut tool if they
+   * are still this session's own. Points a reviewer placed are never wiped.
+   */
+  clearPrefill() {
+    const state = this.multicutState();
+    if (state !== undefined && this.ownsPrefill(state)) state.reset();
+    this.armed = undefined;
+  }
+
+  /**
+   * Arm a site: resolve today's roots, and if its two sides are still one
+   * cell, show that cell, put side A (red) and side B (blue) into the
+   * multicut tool and open the tool. The reviewer then looks, adjusts the
+   * points if they wish, and submits the cut there.
+   *
+   * Every awaited step re-checks that no later click has taken over.
+   */
+  async arm(result: SplitResult, site: SplitSite): Promise<ArmOutcome> {
+    const click = ++this.clicks;
+    const superseded = () => click !== this.clicks || this.wasDisposed;
+    const graph = this.graph();
+    const state = this.multicutState();
+    if (graph?.getRoot === undefined || state === undefined) return "no-graph";
+    if (this.foreign(result)) {
+      this.notify(
+        `this result is for ${result.dataset}, but the layer is ` +
+          `${this.layerDatastack()}; nothing was placed.`,
+        6000,
+      );
+      return "failed";
+    }
+    if (this.connection()?.segmentsState?.timestamp?.value !== undefined) {
+      this.notify(
+        "the segmentation is shown at an older state, where it cannot be " +
+          "edited. Set the layer's time back to now to split.",
+        6000,
+      );
+      return "old-state";
+    }
+    const busy = () => multicutInUse(state) && !this.ownsPrefill(state);
+    if (busy()) {
+      this.notify(
+        "a multicut is already in progress. Clear it in the multicut tool " +
+          "first; points placed by hand are not replaced.",
+        6000,
+      );
+      return "busy";
+    }
+
+    // Today's roots, always asked afresh at click time: this is what the
+    // correctness of the pre-fill rests on. The two representative points
+    // first; the extra points only if those two are still one cell.
+    const svs = siteSupervoxels(site);
+    const roots = new Map<string, bigint>();
+    const lookup = async (sv: string) => {
+      const root = await this.rootOf(sv);
+      if (root !== undefined) roots.set(sv, root);
+    };
+    await Promise.all(svs.slice(0, 2).map(lookup));
+    if (superseded()) return "superseded";
+    const rootA = roots.get(svs[0]);
+    const rootB = roots.get(svs[1]);
+    if (rootA !== undefined && rootA === rootB) {
+      await runPool([...new Set(svs.slice(2))], LOOKUPS_AT_ONCE, lookup);
+      if (superseded()) return "superseded";
+    }
+    // Fresh answers, so the row can say "already separated" straight away.
+    this.useFile(result.name);
+    for (const [sv, root] of roots) this.roots.set(sv, root);
+
+    const plan = planPrefill(
+      site,
+      roots,
+      this.connection()?.annotationToNanometers?.(),
+    );
+    if (plan.kind === "unresolved") {
+      this.notify(
+        "could not look up this site's supervoxels in the chunkedgraph; " +
+          "nothing was placed.",
+        6000,
+      );
+      return "failed";
+    }
+    if (plan.kind === "no-scale") {
+      this.notify(
+        "could not read the graph layer's voxel size, so points cannot be " +
+          "placed.",
+        6000,
+      );
+      return "failed";
+    }
+    // The reviewer may have started a multicut of their own while the
+    // lookups were in flight.
+    if (busy()) {
+      this.notify(
+        "a multicut is already in progress; nothing was placed.",
+        6000,
+      );
+      return "busy";
+    }
+    if (plan.kind === "separated") {
+      // Already two cells: nothing to cut. Show both, so the reviewer sees
+      // what the cut left, and let the row say so.
+      this.clearPrefill();
+      showOnly(this.layer, [plan.rootA, plan.rootB]);
+      this.changed.dispatch();
+      this.notify(
+        `the two sides are already separate cells (${plan.rootA} and ` +
+          `${plan.rootB}); nothing to cut.`,
+        6000,
+      );
+      return "separated";
+    }
+
+    // Order matters. The old pre-fill goes before the visible set changes
+    // (graphene re-shows a hidden multicut focus segment), and the points go
+    // in before the tool opens, so its display is built once.
+    this.clearPrefill();
+    state.reset();
+    showOnly(this.layer, [plan.root]);
+    const placed = applyPrefill(state, plan);
+    this.armed = {
+      src: result.src,
+      site: site.id,
+      root: plan.root,
+      svA: BigInt(site.side_a.point.supervoxel_id),
+      svB: BigInt(site.side_b.point.supervoxel_id),
+      result,
+      target: site,
+      placed,
+    };
+    this.shownArmed = true;
+    this.activateMulticutTool();
+    this.changed.dispatch();
+    return "armed";
+  }
+
+  /**
+   * Open graphene's multicut tool for this layer, by id and never by key:
+   * the default key C may be taken or unbound.
+   *
+   * The tool is a toggle, so activating it while it is active would CLOSE
+   * it; hence the check first.
+   */
+  private activateMulticutTool() {
+    const binder = this.layer.toolBinder;
+    const { globalBinder } = binder;
+    const active = globalBinder.activeTool_?.tool;
+    if (
+      active !== undefined &&
+      active.context === this.layer &&
+      active.toJSON() === MULTICUT_TOOL_ID
+    ) {
+      return;
+    }
+    const key = binder.jsonToKey.get(JSON.stringify(MULTICUT_TOOL_ID));
+    if (key !== undefined && binder.get(key) !== undefined) {
+      globalBinder.activate(key);
+      return;
+    }
+    const tool = restoreTool(this.layer, MULTICUT_TOOL_ID);
+    if (tool === undefined) {
+      this.notify(
+        "the multicut tool is not available on this layer. The points are " +
+          "placed; open the tool from the Graph tab.",
+        6000,
+      );
+      return;
+    }
+    globalBinder.activateDirect(tool);
+  }
+
+  // ---- a multicut finished -------------------------------------------------
+
+  private async onCompleted(completion: MulticutCompletionLike) {
+    const armed = this.armed;
+    if (!completionConcerns(armed, completion)) return;
+    // The tool has emptied the multicut state: nothing of ours is in it.
+    this.armed = undefined;
+    const { result, target: site } = armed;
+    const [rootA, rootB] = await Promise.all([
+      this.rootOf(site.side_a.point.supervoxel_id),
+      this.rootOf(site.side_b.point.supervoxel_id),
+    ]);
+    // Every other site of the file may now be on a different root.
+    if (this.rootsFile === result.name) {
+      this.roots = new Map();
+      this.rootsEpoch++;
+      if (rootA !== undefined) {
+        this.roots.set(site.side_a.point.supervoxel_id, rootA);
+      }
+      if (rootB !== undefined) {
+        this.roots.set(site.side_b.point.supervoxel_id, rootB);
+      }
+    }
+    const outcome = splitOutcome(armed, completion, rootA, rootB);
+    if (outcome.kind === "executed") {
+      const key = splitKey(result.src, site.id);
+      const refusal = this.refusal(result);
+      if (refusal !== undefined) {
+        this.notify(`the cut was made but not recorded: ${refusal}.`, 7000);
+      } else {
+        // An operation id that is not a plain number cannot go into tag2.
+        const op =
+          outcome.operationId !== undefined && /^\d+$/.test(outcome.operationId)
+            ? outcome.operationId
+            : undefined;
+        // Held BEFORE the post, so a failed post can be retried with the
+        // operation id, which nothing can recover afterwards.
+        this.unrecorded.set(key, { cell: String(outcome.cell), op });
+        // Recorded at once, as the merge pane does after a merge: an
+        // executed edit waiting for a second click is easily left unrecorded.
+        const saved = await this.post(
+          result,
+          site,
+          "split_executed",
+          String(outcome.cell),
+          op,
+        );
+        if (saved && op === undefined) {
+          this.notify(
+            "the split was recorded without an operation id: the server " +
+              "returned none.",
+            6000,
+          );
+        } else if (!saved) {
+          this.notify(
+            "the cut was made but its record was NOT saved. Press Record " +
+              "split on the row to try again.",
+            9000,
+          );
+        }
+      }
+    } else if (outcome.kind === "elsewhere") {
+      this.notify(
+        "that cut did not separate the two sides of the suggested site, so " +
+          "nothing was recorded for it.",
+        7000,
+      );
+    } else if (outcome.kind === "unknown") {
+      this.notify(
+        "a cut was made, but the site's sides could not be looked up " +
+          "afterwards, so nothing was recorded. Click the row to check it.",
+        8000,
+      );
+    }
+    this.changed.dispatch();
+  }
+
+  // ---- writing verdicts ----------------------------------------------------
+
+  /**
+   * Post one row. Refuses when decisions are not allowed for the layer or
+   * the file belongs to another datastack. A missing CAVE token makes the
+   * store throw: it never opens a login.
+   */
+  private async post(
+    result: SplitResult,
+    site: SplitSite,
+    verdict: SplitVerdict,
+    cell: string,
+    op?: string,
+  ): Promise<boolean> {
+    const refusal = this.refusal(result);
+    if (refusal !== undefined) {
+      this.notify(`nothing was written: ${refusal}.`, 6000);
+      return false;
+    }
+    const store = this.store();
+    if (store === undefined) return false;
+    const key = splitKey(result.src, site.id);
+    if (this.posting.has(key)) return false;
+    const forStore = this.decisionsFor;
+    this.posting.add(key);
+    this.changed.dispatch();
+    try {
+      const row = await postSplitDecision(store, {
+        src: result.src,
+        site,
+        verdict,
+        cell,
+        op,
+      });
+      if (verdict === "split_executed") this.unrecorded.delete(key);
+      if (this.decisionsFor === forStore) {
+        this.ownPosts.push({ at: Date.now(), row });
+        // The new row is the latest whatever the clocks say: the cached one
+        // was read before it was written.
+        this.decisions.set(key, row);
+      }
+      return true;
+    } catch (e) {
+      this.notify(`decision NOT saved: ${e}`, 7000);
+      return false;
+    } finally {
+      this.posting.delete(key);
+      this.changed.dispatch();
+    }
+  }
+
+  /**
+   * Record "Not a split" or "Unsure". Writes one row and changes nothing in
+   * the segmentation. `cell=` is the root of side A today.
+   */
+  async recordVerdict(
+    result: SplitResult,
+    site: SplitSite,
+    verdict: "split_rejected" | "split_unsure",
+  ): Promise<boolean> {
+    const refusal = this.refusal(result);
+    if (refusal !== undefined) {
+      this.notify(`nothing was written: ${refusal}.`, 6000);
+      return false;
+    }
+    const cell = await this.rootOf(site.side_a.point.supervoxel_id);
+    if (cell === undefined) {
+      this.notify(
+        "could not tell which cell this is today; nothing was written.",
+        6000,
+      );
+      return false;
+    }
+    const saved = await this.post(result, site, verdict, String(cell));
+    // The verdict is in: the pre-fill for this site has done its job.
+    if (
+      saved &&
+      this.armed !== undefined &&
+      this.armed.src === result.src &&
+      this.armed.site === site.id
+    ) {
+      this.clearPrefill();
+      this.changed.dispatch();
+    }
+    return saved;
+  }
+
+  /**
+   * The Split button. One of three things, in this order:
+   *
+   *   1. a cut made from this pane whose record failed: post it again, with
+   *      the operation id that was kept;
+   *   2. a site found already separated with no executed verdict (cut
+   *      before a reload, or by someone else): record split_executed
+   *      without op=, after checking afresh that it still is separated;
+   *   3. otherwise arm the site, exactly as clicking the row does.
+   *
+   * It never cuts anything itself.
+   */
+  async split(
+    result: SplitResult,
+    site: SplitSite,
+  ): Promise<ArmOutcome | "recorded" | "not-recorded"> {
+    const key = splitKey(result.src, site.id);
+    const kept = this.unrecorded.get(key);
+    if (kept !== undefined) {
+      return (await this.post(
+        result,
+        site,
+        "split_executed",
+        kept.cell,
+        kept.op,
+      ))
+        ? "recorded"
+        : "not-recorded";
+    }
+    if (
+      this.separation(result, site) !== undefined &&
+      this.decisions.get(key)?.tag !== "split_executed"
+    ) {
+      const refusal = this.refusal(result);
+      if (refusal !== undefined) {
+        this.notify(`nothing was written: ${refusal}.`, 6000);
+        return "not-recorded";
+      }
+      const [rootA, rootB] = await Promise.all([
+        this.rootOf(site.side_a.point.supervoxel_id),
+        this.rootOf(site.side_b.point.supervoxel_id),
+      ]);
+      if (this.rootsFile === result.name) {
+        if (rootA !== undefined) {
+          this.roots.set(site.side_a.point.supervoxel_id, rootA);
+        }
+        if (rootB !== undefined) {
+          this.roots.set(site.side_b.point.supervoxel_id, rootB);
+        }
+      }
+      if (rootA !== undefined && rootB !== undefined && rootA !== rootB) {
+        // The root before the cut is not known here, so cell= is side A's
+        // root today; the row carries no op=, which is what marks it as
+        // recorded after the fact.
+        return (await this.post(result, site, "split_executed", String(rootA)))
+          ? "recorded"
+          : "not-recorded";
+      }
+      // Joined again since the sweep (an undo, or a merge): fall through
+      // and offer the cut.
+      this.changed.dispatch();
+    }
+    return this.arm(result, site);
+  }
+}
