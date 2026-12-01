@@ -486,3 +486,10 @@
   justify-content: center;
   padding: 6px 0;
 }
+
+/* "next after merge": a small per-browser option beside the list count. */
+.neuroglancer-twig-capture-next-option {
+  white-space: nowrap;
+  opacity: 0.85;
+  margin-left: 6px;
+}
