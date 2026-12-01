@@ -163,4 +163,4 @@ export function compareResults(a: any, b: any, tol = 1e-5): ResultComparison {
 }
 
 /** From the console: `twigCaptureCheck.compare(before, after)`. */
-(globalThis as any).twigCaptureCheck = { compare: compareResults };
+((globalThis as any).twigCaptureCheck ??= {}).compare = compareResults;

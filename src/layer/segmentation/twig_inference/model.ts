@@ -36,7 +36,7 @@
  * so they are downloaded once per browser.
  */
 
-import { CpuWorker } from "#src/layer/segmentation/twig_inference/cpu_worker.js";
+import { CpuWorkerPool } from "#src/layer/segmentation/twig_inference/cpu_worker.js";
 import { logEvent } from "#src/layer/segmentation/twig_inference/diagnostics.js";
 import { readOnnx } from "#src/layer/segmentation/twig_inference/gpu/onnx_proto.js";
 import { R3dNetwork } from "#src/layer/segmentation/twig_inference/gpu/r3d_network.js";
@@ -235,8 +235,8 @@ export class MergeModel {
     readonly backend: "webgpu" | "wasm",
     /** The WebGPU network, when it runs the model instead of ONNX Runtime. */
     readonly gpu?: R3dNetwork,
-    /** The CPU worker, when ONNX Runtime runs there. */
-    private worker?: CpuWorker,
+    /** The CPU workers, when ONNX Runtime runs there. */
+    private worker?: CpuWorkerPool,
   ) {}
 
   /** Calls to `scorePacked` off the GPU network, one after another. */
@@ -251,7 +251,7 @@ export class MergeModel {
   get runtime() {
     if (this.gpu)
       return `twig-capture webgpu r3d (Coda-derived${this.gpu.frugal ? ", unrolled" : ""}${this.gpu.precision.store === "f16" ? `, ${this.gpu.precision.store} storage ${this.gpu.precision.math} math` : ""}) on ${this.gpu.adapter}`;
-    return `onnxruntime-web ${ORT_VERSION} (${this.backend}${this.worker ? ", worker" : ""})`;
+    return `onnxruntime-web ${ORT_VERSION} (${this.backend}${this.worker ? `, ${this.worker.size} worker${this.worker.size > 1 ? "s" : ""}` : ""})`;
   }
 
   static async create(
@@ -287,7 +287,7 @@ export class MergeModel {
       if (gpu) return new MergeModel(undefined, undefined, "webgpu", gpu);
     }
     if (!useGpu) {
-      const worker = await CpuWorker.open(bytes, onProgress);
+      const worker = await CpuWorkerPool.open(bytes, onProgress);
       if (worker)
         return new MergeModel(undefined, undefined, "wasm", undefined, worker);
     }
@@ -539,3 +539,48 @@ async function openGpuNetwork(
   unpackPatch,
   parityPatches,
 };
+
+/**
+ * For measuring (README, "Checking a change"): score the same `n` random
+ * patches on the CPU with each worker count, and report patches per second
+ * and the largest logit difference from the first count. From the console:
+ * `await twigCaptureCheck.cpuSpeed("<model url>", [1, 3])`.
+ */
+async function cpuSpeed(modelUrl: string, counts = [1, 3], n = 12) {
+  // Downloaded afresh: a measurement should not depend on the cache.
+  const bytes = await (await fetch(modelUrl)).arrayBuffer();
+  const per = 3 * 18 * 128 * 128;
+  const patches = Array.from({ length: n }, (_, k) => {
+    const p = new Float32Array(per);
+    for (let i = 0; i < per; ++i)
+      p[i] = ((i * 2654435761 + k * 97) % 255) / 255;
+    return p;
+  });
+  const rows = [];
+  let first: Float32Array | undefined;
+  for (const count of counts) {
+    const pool = await CpuWorkerPool.open(bytes, undefined, count);
+    if (pool === undefined) throw new Error("no CPU worker");
+    try {
+      await pool.logits(patches.slice(0, pool.size)); // warm up
+      const t0 = performance.now();
+      const logits = await pool.logits(patches);
+      const seconds = (performance.now() - t0) / 1000;
+      first ??= logits;
+      let maxDiff = 0;
+      logits.forEach((v, i) => {
+        maxDiff = Math.max(maxDiff, Math.abs(v - first![i]));
+      });
+      rows.push({
+        workers: pool.size,
+        seconds: +seconds.toFixed(1),
+        patchesPerS: +(n / seconds).toFixed(3),
+        maxLogitDiff: maxDiff,
+      });
+    } finally {
+      pool.close();
+    }
+  }
+  return rows;
+}
+((globalThis as any).twigCaptureCheck ??= {}).cpuSpeed = cpuSpeed;

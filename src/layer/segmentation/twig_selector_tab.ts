@@ -30,7 +30,13 @@
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 import { DecisionStore } from "#src/layer/segmentation/twig_capture_decisions.js";
+import {
+  caveOutageText,
+  isCaveOutage,
+  retryThroughCaveOutage,
+} from "#src/layer/segmentation/twig_cave_retry.js";
 import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
+import { cpuWorkerCount } from "#src/layer/segmentation/twig_inference/cpu_worker.js";
 import "#src/layer/segmentation/twig_inference/compare_results.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
@@ -166,14 +172,22 @@ const AUTO_REGIONS_GPU = 300;
 const AUTO_REGIONS_CPU = 3;
 /** Measured on an Apple M-series laptop (BRIEF.md): seconds per region. */
 const SEC_PER_REGION_GPU = 25;
-const SEC_PER_REGION_CPU = 600;
+/** With one CPU worker; the workers share the patches evenly. */
+const SEC_PER_REGION_ONE_CPU = 600;
+const SEC_PER_REGION_CPU =
+  SEC_PER_REGION_ONE_CPU /
+  cpuWorkerCount(
+    globalThis.navigator?.hardwareConcurrency,
+    (globalThis.navigator as any)?.deviceMemory,
+  );
 
 /**
  * Options from the neuron's size. Partners are never size-limited: those
  * above LARGE_MERGE_L2 are tagged "large merge" in Twig Capture instead,
  * because the model was trained on smaller ones. Every region is
  * searched up to a budget, above which regions are spread over the neuron.
- * On CPU the budget and sites/pair are cut hard: ~10 min per region.
+ * On CPU the budget and sites/pair are cut hard: ~10 min per region on
+ * one core.
  */
 export function autoPlan(
   size: { l2: number; regions: number },
@@ -513,28 +527,53 @@ export class TwigSelectorState {
         }
         if (item.status !== "queued" && !force) continue;
         // This neuron's options: from its size (auto), else the fields.
-        let plan: RunPlan;
+        let plan: RunPlan | undefined;
         try {
-          // Always run on the neuron as it is NOW.
-          await this.updateRoot(item);
-          // Dropped as a duplicate of another queued neuron.
-          if (!this.items.includes(item)) continue;
-          if (this.settings.auto) {
-            const ds = this.dataset()!;
-            item.size ??= await neuronSize(
-              graph,
-              item.root,
-              ds.supervoxelResolution,
-            );
-            const gpu = await this.willUseGpu();
-            this.gpuKnown = gpu;
-            plan = autoPlan(item.size, gpu);
-          } else {
-            plan = this.planFor(item)!;
-          }
+          // CAVE being down says nothing about the neuron: wait and ask again.
+          plan = await retryThroughCaveOutage(
+            async () => {
+              // Always run on the neuron as it is NOW.
+              await this.updateRoot(item);
+              // Dropped as a duplicate of another queued neuron.
+              if (!this.items.includes(item)) return undefined;
+              if (!this.settings.auto) return this.planFor(item)!;
+              const ds = this.dataset()!;
+              item.size ??= await neuronSize(
+                graph,
+                item.root,
+                ds.supervoxelResolution,
+              );
+              const gpu = await this.willUseGpu();
+              this.gpuKnown = gpu;
+              return autoPlan(item.size, gpu);
+            },
+            {
+              signal,
+              onWait: (seconds, attempt, of, e) => {
+                item.status = "running";
+                item.progress = {
+                  phase: `CAVE is not answering; trying again in ${seconds} s (${attempt}/${of})`,
+                  done: 0,
+                  total: 0,
+                  patches: 0,
+                  found: 0,
+                };
+                logEvent("warn", `root ${item.root}: CAVE not answering`, e);
+                this.changed.dispatch();
+              },
+            },
+          );
+          if (plan === undefined) continue;
         } catch (e) {
+          if ((e as any)?.name === "AbortError") {
+            item.status = "cancelled";
+            this.changed.dispatch();
+            break;
+          }
           item.status = "failed";
-          item.error = `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
+          item.error = isCaveOutage(e)
+            ? caveOutageText(e)
+            : `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
           item.errorDetail = errorText(e);
           logEvent("error", `root ${item.root}: sizing failed`, e);
           this.changed.dispatch();
@@ -635,7 +674,9 @@ export class TwigSelectorState {
             item.status = "cancelled";
           } else {
             item.status = "failed";
-            item.error = String((e as any)?.message ?? e);
+            item.error = isCaveOutage(e)
+              ? caveOutageText(e)
+              : String((e as any)?.message ?? e);
             item.errorDetail = errorText(e);
             logEvent("error", `root ${item.root} failed`, e);
           }

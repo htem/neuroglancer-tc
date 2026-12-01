@@ -187,8 +187,14 @@ on an Apple M1 Max, against 81 ms with ONNX Runtime. EM for the next
 regions is fetched and cut out while the GPU scores the current one. Aedes
 `648518347555976042` (36 regions, 2,477 patches) went from 512 s to about
 150 s, with identical suggestions. Expect about 7 s per region, so a few minutes for a small
-neuron and longer for a big one. On the CPU, expect about 3 s per patch.
-There, set sites/pair to 1 and cap max regions. The **device** setting can
+neuron and longer for a big one. On the CPU, expect about 3 s per patch
+per core. The model runs on up to four cores at once (one is left for the
+page; a 4-core machine uses three), each in its own worker with its own
+copy of the model: measured on an M1 Max in headless Chromium, 8 patches
+took 25.2 s on one worker, 12.9 s on two and 6.6 s on four, with identical
+outputs. To measure a machine, run
+`await twigCaptureCheck.cpuSpeed("<model url>", [1, 3])` in the console.
+On the CPU, set sites/pair to 1 and cap max regions. The **device** setting can
 also pick **GPU (ONNX Runtime)**, the previous GPU path.
 
 *Round 5 (2026-11-30), Apple M1 Max, Chrome.* Timestamp queries showed
@@ -213,6 +219,11 @@ will need from this engine are in [BRIEF.md](BRIEF.md), "Round 5". To
 check a change yourself, see "Checking a change" there.
 
 ## Something went wrong?
+
+If CAVE stops answering (it replies with a 5xx, or the browser reports
+"HTTP error 0: Network or CORS error"), a queued neuron waits and asks
+again for about five minutes before it is marked failed. The failure then
+says CAVE is not answering: run the neuron again later.
 
 Press **Copy diagnostics**, or **Copy report** next to a failed neuron, and
 paste the text into a message to us. It holds your browser and OS, GPU

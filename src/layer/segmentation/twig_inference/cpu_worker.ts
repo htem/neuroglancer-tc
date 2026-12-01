@@ -22,8 +22,11 @@
  * CDN script it is loaded from. This worker is made from a Blob instead, which
  * has the page's origin, and loads the same pinned ORT build with
  * importScripts (allowed cross-origin in a classic worker), pointing ORT at
- * the CDN for its wasm. Still single-threaded: threads need the page to be
- * cross-origin isolated (COOP/COEP), which would break CAVE's login popup.
+ * the CDN for its wasm. Each worker is single-threaded: WASM threads need the
+ * page to be cross-origin isolated (COOP/COEP), which would break CAVE's
+ * login popup. To use the other cores anyway, `CpuWorkerPool` opens several
+ * such workers, each with its own copy of the model, and deals the patches
+ * out between them.
  *
  * If the worker cannot be made (a Content-Security-Policy that forbids blob
  * workers, say), `open` returns undefined and ORT runs on the main thread as
@@ -99,10 +102,12 @@ export class CpuWorker {
   static async open(
     bytes: ArrayBuffer,
     onProgress?: (msg: string) => void,
+    /** An extra worker of a pool: its failure is the pool's to report. */
+    extra = false,
   ): Promise<CpuWorker | undefined> {
     let w: CpuWorker | undefined;
     try {
-      onProgress?.("starting model on CPU (WASM, in a worker)…");
+      if (!extra) onProgress?.("starting model on CPU (WASM, in a worker)…");
       const url = URL.createObjectURL(
         new Blob([WORKER_SOURCE], { type: "text/javascript" }),
       );
@@ -111,16 +116,19 @@ export class CpuWorker {
       // A copy: the bytes stay cached for the next open.
       const copy = bytes.slice(0);
       await w.call({ type: "open", bytes: copy }, [copy]);
-      logEvent(
-        "info",
-        `model ready on CPU (WASM) in a worker, ORT ${ORT_VERSION}`,
-      );
+      if (!extra)
+        logEvent(
+          "info",
+          `model ready on CPU (WASM) in a worker, ORT ${ORT_VERSION}`,
+        );
       return w;
     } catch (e) {
       w?.close();
       logEvent(
         "warn",
-        "CPU worker unavailable; running ONNX Runtime on the page",
+        extra
+          ? "an extra CPU worker could not start; running with fewer"
+          : "CPU worker unavailable; running ONNX Runtime on the page",
         e,
       );
       return undefined;
@@ -143,5 +151,90 @@ export class CpuWorker {
     this.worker.terminate();
     for (const w of this.waiting.values()) w.reject(new Error("closed"));
     this.waiting.clear();
+  }
+}
+
+/** At most this many workers: each holds its own copy of the model. */
+const MAX_WORKERS = 4;
+
+/**
+ * How many CPU workers to open: one core is left for the page, which fetches
+ * and cuts the patches. Where the browser reports its memory (Chrome), a
+ * machine with 4 GB or less gets two at most.
+ */
+export function cpuWorkerCount(
+  threads: number | undefined,
+  deviceMemoryGb?: number,
+): number {
+  const byCores = Math.max(1, Math.floor(threads ?? 1) - 1);
+  const byMemory =
+    deviceMemoryGb !== undefined && deviceMemoryGb <= 4 ? 2 : MAX_WORKERS;
+  return Math.min(byCores, byMemory, MAX_WORKERS);
+}
+
+/**
+ * n patches dealt to `workers` workers as [start, end) runs, in order, as
+ * even as they go; workers left with nothing are dropped.
+ */
+export function dealOut(n: number, workers: number): [number, number][] {
+  const out: [number, number][] = [];
+  const w = Math.max(1, Math.min(workers, n));
+  for (let i = 0, start = 0; i < w; ++i) {
+    const end = start + Math.floor(n / w) + (i < n % w ? 1 : 0);
+    if (end > start) out.push([start, end]);
+    start = end;
+  }
+  return out;
+}
+
+/** Several CPU workers scoring side by side, one core each. */
+export class CpuWorkerPool {
+  private constructor(private workers: CpuWorker[]) {}
+
+  get size() {
+    return this.workers.length;
+  }
+
+  /**
+   * A pool with the model loaded in each worker, or undefined if not even
+   * one worker can be made. Extra workers that fail to start are left out.
+   */
+  static async open(
+    bytes: ArrayBuffer,
+    onProgress?: (msg: string) => void,
+    count = cpuWorkerCount(
+      self.navigator?.hardwareConcurrency,
+      (self.navigator as any)?.deviceMemory,
+    ),
+  ): Promise<CpuWorkerPool | undefined> {
+    const first = await CpuWorker.open(bytes, onProgress);
+    if (first === undefined) return undefined;
+    const workers = [first];
+    if (count > 1) {
+      onProgress?.(`starting model on ${count} CPU workers…`);
+      const extra = await Promise.all(
+        Array.from({ length: count - 1 }, () =>
+          CpuWorker.open(bytes, onProgress, true),
+        ),
+      );
+      for (const w of extra) if (w !== undefined) workers.push(w);
+      logEvent("info", `CPU scoring on ${workers.length} workers`);
+    }
+    return new CpuWorkerPool(workers);
+  }
+
+  /** Logits (2 per patch) for these patches, in order. */
+  async logits(patches: Float32Array[]): Promise<Float32Array> {
+    const runs = dealOut(patches.length, this.workers.length);
+    const parts = await Promise.all(
+      runs.map(([a, b], i) => this.workers[i].logits(patches.slice(a, b))),
+    );
+    const out = new Float32Array(2 * patches.length);
+    runs.forEach(([a], i) => out.set(parts[i], 2 * a));
+    return out;
+  }
+
+  close() {
+    for (const w of this.workers) w.close();
   }
 }
