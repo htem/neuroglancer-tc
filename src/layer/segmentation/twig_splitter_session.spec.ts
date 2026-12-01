@@ -110,8 +110,10 @@ function world(url = BANC) {
     },
   };
   const handlers = new Set<(c: MulticutCompletionLike) => void>();
+  const multicutSubmitting = new WatchableValue<boolean>(false);
   const grapheneState = {
     multicutState,
+    multicutSubmitting,
     multicutCompleted: {
       add(handler: (c: MulticutCompletionLike) => void) {
         handlers.add(handler);
@@ -186,27 +188,49 @@ function world(url = BANC) {
   }
   const session = new TestSession(layer, (text) => messages.push(text));
 
-  /** What graphene does once a submitted multicut has succeeded. */
-  const complete = async (completion: Partial<MulticutCompletionLike>) => {
-    const submitted = {
-      sinks: [...sinks].map((p) => ({ segmentId: p.segmentId })),
-      sources: [...sources].map((p) => ({ segmentId: p.segmentId })),
-    };
-    multicutState.reset();
-    for (const handler of handlers) {
-      handler({
-        oldRoot: ROOT,
-        newRoots: [NEW_A, NEW_B],
-        operationId: "812345",
-        ...submitted,
-        ...completion,
-      });
-    }
-    // The handler looks roots up and posts; let it finish.
+  const settle = async () => {
     for (let i = 0; i < 20; ++i) {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
   };
+  /**
+   * What graphene's submitMulticut does, in its order: copy the points and
+   * read the focus, raise the flag and wait for the server; then, on
+   * success, empty the state and report the completion; and lower the flag
+   * last, whatever happened. Returns the two ways the wait can end.
+   */
+  const submit = () => {
+    const submitted = {
+      sinks: [...sinks].map((p) => ({ segmentId: p.segmentId })),
+      sources: [...sources].map((p) => ({ segmentId: p.segmentId })),
+    };
+    const oldRoot = focus ?? ROOT;
+    multicutSubmitting.value = true;
+    return {
+      succeed: async (completion: Partial<MulticutCompletionLike> = {}) => {
+        multicutState.reset();
+        for (const handler of handlers) {
+          handler({
+            oldRoot,
+            newRoots: [NEW_A, NEW_B],
+            operationId: "812345",
+            ...submitted,
+            ...completion,
+          });
+        }
+        multicutSubmitting.value = false;
+        // The handler looks roots up and posts; let it finish.
+        await settle();
+      },
+      fail: async () => {
+        multicutSubmitting.value = false;
+        await settle();
+      },
+    };
+  };
+  /** A submitted multicut that the server answers at once. */
+  const complete = (completion: Partial<MulticutCompletionLike>) =>
+    submit().succeed({ oldRoot: ROOT, ...completion });
   /** The cut separated side A (and its extras) from side B. */
   const cutSite = (index: number) => {
     const s = res.sites[index];
@@ -235,6 +259,7 @@ function world(url = BANC) {
     globalBinder,
     store,
     posted,
+    submit,
     complete,
     cutSite,
     handlers,
@@ -440,6 +465,39 @@ describe("clearing the pre-fill", () => {
     expect(w.session.opened).toBe(other);
   });
 
+  it("stops an arm still looking roots up when another file is opened", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const other = parseSplitResult(
+      "split_720575941234567890_20261130_090000.json",
+      SPLIT_FIXTURE_TEXT,
+    );
+    const arming = w.session.arm(w.res, w.res.sites[0]);
+    w.session.fileOpened(other);
+    expect(await arming).toBe("superseded");
+    // Nothing of the file no longer shown went into the tool.
+    expect(w.sinks.size + w.sources.size).toBe(0);
+    expect(w.globalBinder.activate).not.toHaveBeenCalled();
+    expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(false);
+  });
+
+  it("stops an arm still looking roots up when the file is closed", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const arming = w.session.arm(w.res, w.res.sites[0]);
+    w.session.fileClosed();
+    expect(await arming).toBe("superseded");
+    expect(w.sinks.size + w.sources.size).toBe(0);
+  });
+
+  it("lets an arm finish when the same file is opened again", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const arming = w.session.arm(w.res, w.res.sites[0]);
+    w.session.fileOpened(w.res); // the tab was rebuilt
+    expect(await arming).toBe("armed");
+  });
+
   it("keeps its points when the same file is opened again", async () => {
     const w = world();
     w.session.fileOpened(w.res);
@@ -532,6 +590,116 @@ describe("a finished multicut", () => {
     expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(false);
   });
 
+  it("keeps a submitted cut's site while the server has not answered", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    const cut = w.submit(); // the reviewer pressed Enter; the server is busy
+    // Meanwhile another row is clicked. Its points must not replace the
+    // submitted ones, or the completion would be taken for the new site.
+    w.events.length = 0;
+    expect(await w.session.arm(w.res, w.res.sites[1])).toBe("busy");
+    expect(w.events).toEqual([]);
+    expect(w.getRoot).toHaveBeenCalledTimes(5); // none for the second click
+    expect(w.sinks.size).toBe(3);
+    expect(w.messages.join(" ")).toMatch(/being submitted/);
+    expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(true);
+    // The Split button is the same click.
+    expect(await w.session.split(w.res, w.res.sites[1])).toBe("busy");
+    w.cutSite(0);
+    await cut.succeed();
+    expect(w.posted).toHaveLength(1);
+    expect(w.posted[0].tag).toBe("split_executed");
+    expect(w.posted[0].tag2).toContain(`site=${w.res.sites[0].id};`);
+    expect(w.posted[0].tag2.endsWith(`cell=${ROOT};op=812345`)).toBe(true);
+    expect(w.messages.join(" ")).not.toMatch(/did not separate/);
+    // And the next click arms as usual.
+    expect(await w.session.arm(w.res, w.res.sites[1])).toBe("armed");
+  });
+
+  it("stops an arm whose lookups return after a cut was submitted", async () => {
+    const w = world();
+    await w.session.arm(w.res, w.res.sites[0]);
+    const arming = w.session.arm(w.res, w.res.sites[1]);
+    const cut = w.submit(); // Enter, while site 1 is still being looked up
+    expect(await arming).toBe("busy");
+    expect(w.sinks.size).toBe(3); // site 0's, untouched
+    w.cutSite(0);
+    await cut.succeed();
+    expect(w.posted).toHaveLength(1);
+    expect(w.posted[0].tag2).toContain(`site=${w.res.sites[0].id};`);
+  });
+
+  it("records a submitted cut even if another file is opened meanwhile", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    const cut = w.submit();
+    const other = parseSplitResult(
+      "split_720575941234567890_20261130_090000.json",
+      SPLIT_FIXTURE_TEXT,
+    );
+    w.session.fileOpened(other);
+    // The submitted points are not pulled from under the tool.
+    expect(w.sinks.size).toBe(3);
+    w.cutSite(0);
+    await cut.succeed();
+    expect(w.posted).toHaveLength(1);
+    expect(w.posted[0].tag2).toContain(
+      "src=split_720575941234567890_20261201_101500;",
+    );
+    expect(w.posted[0].tag2.endsWith("op=812345")).toBe(true);
+  });
+
+  it("clears a pre-fill it was asked to clear once a failed submit is over", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    const cut = w.submit();
+    w.session.fileClosed();
+    expect(w.sinks.size).toBe(3);
+    let redraws = 0;
+    w.session.changed.add(() => redraws++);
+    await cut.fail(); // the server refused; the tool leaves its points
+    expect(w.sinks.size + w.sources.size).toBe(0);
+    expect(w.multicutState.focusSegment.value).toBeUndefined();
+    expect(redraws).toBeGreaterThan(0);
+    expect(w.posted).toHaveLength(0);
+    // Nothing is armed any more: a later cut on that cell is not ours.
+    for (const sv of w.roots.keys()) w.roots.set(sv, NEW_A);
+    await w.complete({});
+    expect(w.posted).toHaveLength(0);
+    expect(w.messages.join(" ")).not.toMatch(/did not separate/);
+  });
+
+  it("keeps its pre-fill after a failed submit nobody asked to clear", async () => {
+    const w = world();
+    await w.session.arm(w.res, w.res.sites[0]);
+    await w.submit().fail();
+    expect(w.sinks.size).toBe(3);
+    expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(true);
+  });
+
+  it("does not take a cut's operation id for sides that were apart before it", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    // Another proofreader separates the two sides; this tab has not seen
+    // it. The reviewer then cuts somewhere else on the root still shown.
+    const s = w.res.sites[0];
+    w.roots.set(s.side_a.point.supervoxel_id, 900n);
+    w.roots.set(s.side_b.point.supervoxel_id, 901n);
+    await w.complete({ newRoots: [50n, 51n], operationId: "777" });
+    expect(w.posted).toHaveLength(0);
+    expect(w.session.status(w.res, s).unrecorded).toBe(false);
+    expect(w.messages.join(" ")).toMatch(/already separate cells before/);
+    // The row still learns that the site is cut.
+    expect(w.session.status(w.res, s).separated).toEqual({
+      rootA: 900n,
+      rootB: 901n,
+    });
+  });
+
   it("ignores a multicut on another cell", async () => {
     const w = world();
     await w.session.arm(w.res, w.res.sites[3]);
@@ -619,13 +787,84 @@ describe("recording a verdict", () => {
     expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(true);
   });
 
-  it("writes nothing when the cell cannot be resolved", async () => {
+  it("writes nothing when a side cannot be resolved", async () => {
+    for (const sv of ["76561197960270000", "76561197960270007"]) {
+      const w = world();
+      w.roots.delete(sv);
+      expect(
+        await w.session.recordVerdict(w.res, w.res.sites[1], "split_unsure"),
+      ).toBe(false);
+      expect(w.posted).toHaveLength(0);
+    }
+  });
+
+  it("writes nothing for a site that is cut today, whatever the row showed", async () => {
     const w = world();
-    w.roots.delete("76561197960270000");
+    w.session.fileOpened(w.res);
+    // The page was swept while the site was still one cell...
+    await w.session.sweep(w.res, w.res.sites, () => true);
+    expect(w.session.status(w.res, w.res.sites[0]).separated).toBeUndefined();
+    // ...and then cut by someone else. This tab's row still offers the
+    // buttons; a split_rejected row now would outlive split_executed.
+    w.cutSite(0);
+    w.getRoot.mockClear();
+    for (const verdict of ["split_rejected", "split_unsure"] as const) {
+      expect(
+        await w.session.recordVerdict(w.res, w.res.sites[0], verdict),
+      ).toBe(false);
+    }
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.getRoot).toHaveBeenCalledTimes(4); // both sides, each time
+    expect(w.messages.join(" ")).toMatch(/already separate cells/);
+    // The row knows now.
+    expect(w.session.status(w.res, w.res.sites[0]).separated).toEqual({
+      rootA: NEW_A,
+      rootB: NEW_B,
+    });
+  });
+
+  it("writes nothing over a split it has recorded or still has to record", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    w.cutSite(0);
+    w.store.postRow.mockRejectedValueOnce(new Error("CAVE is down"));
+    await w.complete({});
+    expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(true);
+    // Even if the two sides were joined again since (an undo).
+    for (const sv of w.roots.keys()) w.roots.set(sv, ROOT);
+    w.getRoot.mockClear();
+    expect(
+      await w.session.recordVerdict(w.res, w.res.sites[0], "split_rejected"),
+    ).toBe(false);
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("recorded");
+    expect(
+      await w.session.recordVerdict(w.res, w.res.sites[0], "split_rejected"),
+    ).toBe(false);
+    expect(w.getRoot).not.toHaveBeenCalled();
+    expect(w.posted.map((r) => r.tag)).toEqual(["split_executed"]);
+    expect(w.messages.join(" ")).toMatch(/already cut/);
+  });
+
+  it("writes nothing for a site whose cut is being submitted", async () => {
+    const w = world();
+    await w.session.arm(w.res, w.res.sites[0]);
+    const cut = w.submit();
+    expect(
+      await w.session.recordVerdict(w.res, w.res.sites[0], "split_rejected"),
+    ).toBe(false);
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    // Another site is its own matter, and the submitted points stay.
     expect(
       await w.session.recordVerdict(w.res, w.res.sites[1], "split_unsure"),
-    ).toBe(false);
-    expect(w.posted).toHaveLength(0);
+    ).toBe(true);
+    expect(w.sinks.size).toBe(3);
+    w.cutSite(0);
+    await cut.succeed();
+    expect(w.posted.map((r) => r.tag)).toEqual([
+      "split_unsure",
+      "split_executed",
+    ]);
   });
 
   it("reports a failed post and records no verdict", async () => {
@@ -687,10 +926,31 @@ describe("the writer's refusals", () => {
     expect(w.messages.join(" ")).toMatch(/not recorded/);
   });
 
-  it("allows a file that names no dataset", () => {
+  it("treats a file that names no dataset as it does a foreign one", async () => {
     const w = world();
-    expect(w.session.refusal({ ...w.res, dataset: undefined })).toBeUndefined();
     expect(w.session.refusal(w.res)).toBeUndefined();
+    expect(w.session.foreign(w.res)).toBe(false);
+    // BANC, Aedes and FANC share a CAVE server and build supervoxel ids the
+    // same way: without a dataset nothing says these ids are this layer's.
+    const nameless = { ...w.res, dataset: undefined };
+    expect(w.session.refusal(nameless)).toMatch(/names no dataset/);
+    expect(w.session.foreign(nameless)).toBe(true);
+    expect(
+      await w.session.recordVerdict(
+        nameless,
+        nameless.sites[1],
+        "split_rejected",
+      ),
+    ).toBe(false);
+    expect(await w.session.arm(nameless, nameless.sites[0])).toBe("failed");
+    expect(await w.session.split(nameless, nameless.sites[0])).toBe("failed");
+    expect(await w.session.sweep(nameless, nameless.sites, () => true)).toBe(
+      false,
+    );
+    expect(w.events).toEqual([]);
+    expect(w.getRoot).not.toHaveBeenCalled();
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.messages.join(" ")).toMatch(/names no dataset/);
   });
 
   it("does not read verdicts for a layer that is not allowed", async () => {
@@ -709,18 +969,18 @@ describe("the Split button", () => {
     expect(w.sinks.size).toBe(3);
   });
 
-  it("records a site found already separated, without op=", async () => {
+  it("records nothing for a site found already separated", async () => {
     const w = world();
     w.session.fileOpened(w.res);
     w.cutSite(0);
     // The sweep is what finds it separated.
     expect(await w.session.sweep(w.res, w.res.sites, () => true)).toBe(true);
     expect(w.session.status(w.res, w.res.sites[0]).separated).toBeDefined();
-    expect(await w.session.split(w.res, w.res.sites[0])).toBe("recorded");
-    expect(w.posted).toHaveLength(1);
-    expect(w.posted[0].tag).toBe("split_executed");
-    expect(w.posted[0].tag2.includes("op=")).toBe(false);
-    expect(w.posted[0].tag2.endsWith(`cell=${NEW_A}`)).toBe(true);
+    // split_executed is for a multicut this session saw succeed, with its
+    // operation id. This cut was made elsewhere: the button only shows it.
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("separated");
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.shown).toEqual([NEW_A, NEW_B]);
     // Nothing was placed in the multicut tool.
     expect(w.sinks.size + w.sources.size).toBe(0);
   });

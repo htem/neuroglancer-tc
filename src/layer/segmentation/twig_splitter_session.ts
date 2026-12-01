@@ -144,6 +144,11 @@ export class TwigSplitterSession extends RefCounted {
   private unbind: (() => unknown) | undefined;
   /** Whether the armed site's points were in the tool at the last look. */
   private shownArmed = false;
+  /**
+   * The pre-fill was to be cleared while a submitted multicut was still
+   * waiting for the server. Done once the submit is over: see clearPrefill.
+   */
+  private clearAfterSubmit = false;
 
   private decisionStore: DecisionStore | undefined;
   /** Server and datastack the cached verdicts belong to. */
@@ -240,10 +245,30 @@ export class TwigSplitterSession extends RefCounted {
       this.shownArmed = shown;
       this.changed.dispatch();
     });
+    // A clear that was put off while a submit was in flight. The flag drops
+    // AFTER the completion has been dispatched, so a cut that succeeded has
+    // already taken the armed site by now and this finds nothing to do; it
+    // acts when the submit failed, or was about something else.
+    const submitting = this.connection()?.state?.multicutSubmitting;
+    const unbindSubmitting = submitting?.changed.add(() => {
+      if (submitting.value || !this.clearAfterSubmit) return;
+      this.clearPrefill();
+      this.changed.dispatch();
+    });
     this.unbind = () => {
       unbindCompleted();
       unbindChanged?.();
+      unbindSubmitting?.();
     };
+  }
+
+  /**
+   * Is a submitted multicut waiting for the server? The points in the tool
+   * are then the ones its completion will be about: this session neither
+   * replaces nor clears them, and keeps the armed site they belong to.
+   */
+  private submitting(): boolean {
+    return this.connection()?.state?.multicutSubmitting?.value === true;
   }
 
   /** Are the armed site's points in the multicut tool right now? */
@@ -275,17 +300,26 @@ export class TwigSplitterSession extends RefCounted {
   }
 
   /**
-   * Was this file written for another datastack than the layer's? Its
-   * supervoxel ids then mean nothing in this layer's graph, or worse, name
-   * unrelated cells: no root is looked up and nothing is pre-filled from it.
+   * Was this file written for another datastack than the layer's, or does it
+   * not say which it was written for? Its supervoxel ids then mean nothing
+   * in this layer's graph, or worse, name unrelated cells (datastacks on one
+   * CAVE server build their ids the same way, so an id of one can resolve
+   * in another): no root is looked up and nothing is pre-filled from it.
    */
   foreign(result: SplitResult): boolean {
+    return this.foreignReason(result) !== undefined;
+  }
+
+  /** Why the file is treated as foreign, for the reviewer; else undefined. */
+  foreignReason(result: SplitResult): string | undefined {
+    if (result.dataset === undefined) {
+      return "this result names no dataset, so it cannot be matched to the layer";
+    }
     const datastack = this.layerDatastack();
-    return (
-      result.dataset !== undefined &&
-      datastack !== undefined &&
-      result.dataset !== datastack
-    );
+    if (datastack !== undefined && result.dataset !== datastack) {
+      return `this result is for ${result.dataset}, but the layer is ${datastack}`;
+    }
+    return undefined;
   }
 
   /** May verdicts be recorded for this layer at all? */
@@ -407,6 +441,9 @@ export class TwigSplitterSession extends RefCounted {
    * layer's time lock, and its row is no longer on screen.
    */
   fileOpened(result: SplitResult) {
+    // An arm() still looking roots up for a site of the file shown before
+    // must not place its points now: that row is no longer on screen.
+    if (this.opened?.name !== result.name) this.clicks++;
     this.opened = result;
     this.useFile(result.name);
     if (this.armed !== undefined && this.armed.result.name !== result.name) {
@@ -417,6 +454,8 @@ export class TwigSplitterSession extends RefCounted {
 
   /** The tab no longer shows any file (it connected to another catalog). */
   fileClosed() {
+    // As in fileOpened: a pending arm() is for a file no longer shown.
+    this.clicks++;
     this.opened = undefined;
     this.useFile("");
     if (this.armed !== undefined) {
@@ -552,8 +591,18 @@ export class TwigSplitterSession extends RefCounted {
   /**
    * Drop the armed site, removing its points from the multicut tool if they
    * are still this session's own. Points a reviewer placed are never wiped.
+   *
+   * NOT while a submitted multicut waits for the server. Its completion
+   * reads the tool's state and must find the armed site to record the cut
+   * under, with the operation id that nothing can recover later. The clear
+   * is put off until the submit is over (see bind).
    */
   clearPrefill() {
+    if (this.armed !== undefined && this.submitting()) {
+      this.clearAfterSubmit = true;
+      return;
+    }
+    this.clearAfterSubmit = false;
     const state = this.multicutState();
     if (state !== undefined && this.ownsPrefill(state)) state.reset();
     this.armed = undefined;
@@ -573,12 +622,9 @@ export class TwigSplitterSession extends RefCounted {
     const graph = this.graph();
     const state = this.multicutState();
     if (graph?.getRoot === undefined || state === undefined) return "no-graph";
-    if (this.foreign(result)) {
-      this.notify(
-        `this result is for ${result.dataset}, but the layer is ` +
-          `${this.layerDatastack()}; nothing was placed.`,
-        6000,
-      );
+    const foreign = this.foreignReason(result);
+    if (foreign !== undefined) {
+      this.notify(`${foreign}; nothing was placed.`, 6000);
       return "failed";
     }
     if (this.connection()?.segmentsState?.timestamp?.value !== undefined) {
@@ -589,13 +635,20 @@ export class TwigSplitterSession extends RefCounted {
       );
       return "old-state";
     }
-    const busy = () => multicutInUse(state) && !this.ownsPrefill(state);
-    if (busy()) {
-      this.notify(
-        "a multicut is already in progress. Clear it in the multicut tool " +
-          "first; points placed by hand are not replaced.",
-        6000,
-      );
+    // A submitted cut waiting for the server comes first: its points look
+    // like this session's own pre-fill, and replacing them now would hand
+    // its completion to the wrong site.
+    const busy = (): string | undefined =>
+      this.submitting()
+        ? "a multicut is being submitted. Wait for the server's answer; " +
+          "nothing was placed."
+        : multicutInUse(state) && !this.ownsPrefill(state)
+          ? "a multicut is already in progress. Clear it in the multicut " +
+            "tool first; points placed by hand are not replaced."
+          : undefined;
+    const busyAtClick = busy();
+    if (busyAtClick !== undefined) {
+      this.notify(busyAtClick, 6000);
       return "busy";
     }
 
@@ -641,13 +694,11 @@ export class TwigSplitterSession extends RefCounted {
       );
       return "failed";
     }
-    // The reviewer may have started a multicut of their own while the
-    // lookups were in flight.
-    if (busy()) {
-      this.notify(
-        "a multicut is already in progress; nothing was placed.",
-        6000,
-      );
+    // The reviewer may have started a multicut of their own, or submitted
+    // the one in the tool, while the lookups were in flight.
+    const busyNow = busy();
+    if (busyNow !== undefined) {
+      this.notify(busyNow, 6000);
       return "busy";
     }
     if (plan.kind === "separated") {
@@ -729,6 +780,7 @@ export class TwigSplitterSession extends RefCounted {
     if (!completionConcerns(armed, completion)) return;
     // The tool has emptied the multicut state: nothing of ours is in it.
     this.armed = undefined;
+    this.clearAfterSubmit = false;
     const { result, target: site } = armed;
     const [rootA, rootB] = await Promise.all([
       this.rootOf(site.side_a.point.supervoxel_id),
@@ -788,6 +840,13 @@ export class TwigSplitterSession extends RefCounted {
         "that cut did not separate the two sides of the suggested site, so " +
           "nothing was recorded for it.",
         7000,
+      );
+    } else if (outcome.kind === "apart-before") {
+      this.notify(
+        "the two sides of the suggested site were already separate cells " +
+          "before that cut (an edit this tab had not seen), so nothing was " +
+          "recorded for it.",
+        8000,
       );
     } else if (outcome.kind === "unknown") {
       this.notify(
@@ -852,7 +911,15 @@ export class TwigSplitterSession extends RefCounted {
 
   /**
    * Record "Not a split" or "Unsure". Writes one row and changes nothing in
-   * the segmentation. `cell=` is the root of side A today.
+   * the segmentation. `cell=` is the root of both sides today.
+   *
+   * ONLY FOR A SITE THAT IS STILL UNCUT, checked here and not left to the
+   * disabled button, which is drawn from a sweep and a verdict cache that
+   * may both be out of date. A split_rejected row written after the cut
+   * would replace split_executed under latest-wins and read as a hard
+   * negative in training. So both sides are looked up afresh (two lookups),
+   * and nothing is written when they are on different roots, when this
+   * session knows the site as cut, or while its cut is being submitted.
    */
   async recordVerdict(
     result: SplitResult,
@@ -864,15 +931,62 @@ export class TwigSplitterSession extends RefCounted {
       this.notify(`nothing was written: ${refusal}.`, 6000);
       return false;
     }
-    const cell = await this.rootOf(site.side_a.point.supervoxel_id);
-    if (cell === undefined) {
+    const key = splitKey(result.src, site.id);
+    const knownCut = () =>
+      this.unrecorded.has(key) ||
+      this.decisions.get(key)?.tag === "split_executed";
+    const refuseCut = () => {
+      this.notify(
+        "this site is already cut, so there is no split decision left to " +
+          "record; nothing was written.",
+        6000,
+      );
+      return false;
+    };
+    if (knownCut()) return refuseCut();
+    if (
+      this.submitting() &&
+      this.armed !== undefined &&
+      this.armed.src === result.src &&
+      this.armed.site === site.id
+    ) {
+      this.notify(
+        "this site's cut is being submitted; nothing was written. Wait for " +
+          "the server's answer.",
+        6000,
+      );
+      return false;
+    }
+    const svA = site.side_a.point.supervoxel_id;
+    const svB = site.side_b.point.supervoxel_id;
+    const [rootA, rootB] = await Promise.all([
+      this.rootOf(svA),
+      this.rootOf(svB),
+    ]);
+    if (this.rootsFile === result.name) {
+      if (rootA !== undefined) this.roots.set(svA, rootA);
+      if (rootB !== undefined) this.roots.set(svB, rootB);
+    }
+    if (rootA === undefined || rootB === undefined) {
       this.notify(
         "could not tell which cell this is today; nothing was written.",
         6000,
       );
       return false;
     }
-    const saved = await this.post(result, site, verdict, String(cell));
+    if (rootA !== rootB) {
+      // The row now knows it too, and redraws as "already separated".
+      this.changed.dispatch();
+      this.notify(
+        `the two sides are already separate cells (${rootA} and ${rootB}), ` +
+          "so there is no split decision left to record; nothing was written.",
+        7000,
+      );
+      return false;
+    }
+    // A cut made from this pane may have been recorded during the lookups.
+    if (knownCut()) return refuseCut();
+    const saved = await this.post(result, site, verdict, String(rootA));
     // The verdict is in: the pre-fill for this site has done its job.
     if (
       saved &&
@@ -887,16 +1001,18 @@ export class TwigSplitterSession extends RefCounted {
   }
 
   /**
-   * The Split button. One of three things, in this order:
+   * The Split button. One of two things:
    *
    *   1. a cut made from this pane whose record failed: post it again, with
-   *      the operation id that was kept;
-   *   2. a site found already separated with no executed verdict (cut
-   *      before a reload, or by someone else): record split_executed
-   *      without op=, after checking afresh that it still is separated;
-   *   3. otherwise arm the site, exactly as clicking the row does.
+   *      the cell and the operation id that were kept;
+   *   2. otherwise arm the site, exactly as clicking the row does.
    *
-   * It never cuts anything itself.
+   * It never cuts anything itself, and it never records a split this
+   * session did not see being made: split_executed is written only for a
+   * multicut submitted from the tool while the site was armed, which is
+   * where its operation id comes from. A site found already separated (cut
+   * before a reload, or by someone else) is shown as such and gets no row;
+   * arm() then shows its two cells.
    */
   async split(
     result: SplitResult,
@@ -914,39 +1030,6 @@ export class TwigSplitterSession extends RefCounted {
       ))
         ? "recorded"
         : "not-recorded";
-    }
-    if (
-      this.separation(result, site) !== undefined &&
-      this.decisions.get(key)?.tag !== "split_executed"
-    ) {
-      const refusal = this.refusal(result);
-      if (refusal !== undefined) {
-        this.notify(`nothing was written: ${refusal}.`, 6000);
-        return "not-recorded";
-      }
-      const [rootA, rootB] = await Promise.all([
-        this.rootOf(site.side_a.point.supervoxel_id),
-        this.rootOf(site.side_b.point.supervoxel_id),
-      ]);
-      if (this.rootsFile === result.name) {
-        if (rootA !== undefined) {
-          this.roots.set(site.side_a.point.supervoxel_id, rootA);
-        }
-        if (rootB !== undefined) {
-          this.roots.set(site.side_b.point.supervoxel_id, rootB);
-        }
-      }
-      if (rootA !== undefined && rootB !== undefined && rootA !== rootB) {
-        // The root before the cut is not known here, so cell= is side A's
-        // root today; the row carries no op=, which is what marks it as
-        // recorded after the fact.
-        return (await this.post(result, site, "split_executed", String(rootA)))
-          ? "recorded"
-          : "not-recorded";
-      }
-      // Joined again since the sweep (an undo, or a merge): fall through
-      // and offer the cut.
-      this.changed.dispatch();
     }
     return this.arm(result, site);
   }

@@ -18,6 +18,7 @@ import type {
 } from "#src/layer/segmentation/twig_splitter_result.js";
 import {
   filterAndSortSites,
+  newestByRoot,
   newestForRoot,
   parseSplitResult,
   parseSplitResultObject,
@@ -346,6 +347,36 @@ describe("splitCatalogEntries", () => {
       newestForRoot([...entries].reverse(), "720575941234567890")?.file,
     ).toBe("split_720575941234567890_20261201_101500.json");
     expect(newestForRoot(entries, "1")).toBeUndefined();
+  });
+
+  it("finds the newest run of every root in one pass, as newestForRoot does", () => {
+    // Several roots, runs in no order, ties and missing timestamps.
+    const entries = splitCatalogEntries(
+      [
+        ["7", "2026-12-01T10:00:00"],
+        ["5", "2026-11-30T09:00:00"],
+        ["7", "2026-12-02T08:00:00"],
+        ["5", undefined],
+        ["9", undefined],
+        ["7", "2026-12-02T08:00:00"], // a tie: the first listed wins
+        ["9", undefined],
+        ["5", "2026-11-29T09:00:00"],
+      ].map(([root, timestamp], i) => ({
+        file: `split_${root}_2026120${i}_000000.json`,
+        mode: "split",
+        root_id: root,
+        ...(timestamp ? { timestamp } : {}),
+      })),
+    );
+    expect(entries).toHaveLength(8);
+    const newest = newestByRoot(entries);
+    expect([...newest.keys()]).toEqual(["7", "5", "9"]); // first seen
+    for (const root of ["7", "5", "9"]) {
+      expect(newest.get(root)).toBe(newestForRoot(entries, root));
+    }
+    expect(newest.get("7")?.file).toBe("split_7_20261202_000000.json");
+    expect(newest.get("9")?.file).toBe("split_9_20261204_000000.json");
+    expect(newestByRoot([]).size).toBe(0);
   });
 });
 

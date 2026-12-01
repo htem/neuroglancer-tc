@@ -450,6 +450,23 @@ export function newestForRoot(
   return best;
 }
 
+/**
+ * The newest run of every root, by the rule of newestForRoot, in ONE pass
+ * over the catalog. Keys keep the order in which roots first appear.
+ */
+export function newestByRoot(
+  entries: readonly SplitCatalogEntry[],
+): Map<string, SplitCatalogEntry> {
+  const newest = new Map<string, SplitCatalogEntry>();
+  for (const e of entries) {
+    const best = newest.get(e.root_id);
+    if (best === undefined || (e.timestamp ?? "") > (best.timestamp ?? "")) {
+      newest.set(e.root_id, e);
+    }
+  }
+  return newest;
+}
+
 // ---- size, filter, sort ----------------------------------------------------
 
 /**

@@ -277,10 +277,10 @@ export async function fetchSplitDecisions(
  * undefined when it may.
  *
  * The same allowlist as the merge pane, and one more rule: the result
- * file's dataset must be the layer's datastack. A row posted against the
- * wrong volume is a false label nothing in the row would reveal. The pane
- * hides its buttons on a refusal, but that is a courtesy; the writer asks
- * here again before every post.
+ * file must name its dataset, and that must be the layer's datastack. A
+ * row posted against the wrong volume is a false label nothing in the row
+ * would reveal. The pane hides its buttons on a refusal, but that is a
+ * courtesy; the writer asks here again before every post.
  */
 export function splitWriteRefusal(args: {
   urls: readonly string[];
@@ -298,7 +298,14 @@ export function splitWriteRefusal(args: {
   if (server === undefined || layerDatastack === undefined) {
     return "this layer has no known CAVE datastack";
   }
-  if (fileDataset !== undefined && fileDataset !== layerDatastack) {
+  // A file that does not say what it was written for cannot be checked,
+  // and its ids may resolve in this layer's graph all the same: refused.
+  // The python writer always sets `dataset`; a result computed in the
+  // browser must set it from the layer's datastack.
+  if (fileDataset === undefined) {
+    return "this result names no dataset, so it cannot be matched to the layer";
+  }
+  if (fileDataset !== layerDatastack) {
     return (
       `this result is for ${fileDataset}, but the layer is ` +
       `${layerDatastack}`
@@ -321,8 +328,8 @@ export interface SplitDecisionSite {
  * pt is side A's point and pt2 side B's, both in nm. The caller has already
  * checked that decisions are allowed for the layer and that the file's
  * dataset is the layer's; this builds the row and refuses a malformed one.
- * A split_executed row may lack op= (the server returned none, or the cut
- * was made elsewhere); no other tag may carry one.
+ * A split_executed row may lack op= (the server returned none); no other
+ * tag may carry one.
  */
 export async function postSplitDecision(
   store: Pick<DecisionStore, "postRow" | "datastack">,

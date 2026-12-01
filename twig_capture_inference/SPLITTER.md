@@ -57,7 +57,7 @@ Every D and U field may be `null` or absent.
 | `mode` | `"split"` | R | Anything else is rejected by the parser. |
 | `contract` | int | R | `1`. |
 | `sites` | array of Site | R | May be empty. Best first is conventional; the pane sorts anyway. |
-| `dataset` | string | U | CAVE datastack name, as in merge files (`brain_and_nerve_cord`, ...). The pane takes the datastack from the layer and disables verdicts if this field disagrees. |
+| `dataset` | string | U | CAVE datastack name, as in merge files (`brain_and_nerve_cord`, ...). The pane takes the datastack from the layer. If this field disagrees, **or is missing**, rows only navigate: no root is looked up, nothing is pre-filled and no verdict is written. |
 | `root_id` | string | U | Root that was scanned (after following a retired root). Label and type-ahead only. |
 | `requested_root_id` | string | D | Root the run was asked for. |
 | `root_was_resolved` | bool | D | True if `root_id` differs from the request. |
@@ -358,6 +358,9 @@ as small as possible because this is upstream code:
    `{oldRoot, newRoots, operationId, sinks, sources}`. `submitMulticut`
    copies the points before `multicutState.reset()`, calls the new method,
    and dispatches after the visible set and `replaceSegments` are updated.
+   `GrapheneState.multicutSubmitting` (a `WatchableValue<boolean>`) is true
+   from the request until after that dispatch. The focus segment is read
+   before the request, not after it.
 3. `GraphConnection.annotationToNanometers(): Float64Array | undefined`,
    holding the scale lookup that `submitAction` does inline today. Both the
    tool and the pane call it, so the pre-fill and the submit cannot drift.
@@ -369,22 +372,32 @@ as small as possible because this is upstream code:
 
 1. Ignore it unless a site is armed and `oldRoot === armed.root`.
 2. Resolve `getRoot` for the armed site's two representative supervoxels.
-3. If the roots differ, the suggested site was cut: record `split_executed`
-   with `op=<operationId>` and `cell=<oldRoot>`. The record is posted at
-   once, as the merge pane does after a merge, because an executed edit
-   that waits for a second click is easily left unrecorded. If the post
-   fails, the session keeps the operation id and the row's Split button
-   retries the post.
+3. If the roots differ **and both are among `newRoots`**, this operation cut
+   the suggested site: record `split_executed` with `op=<operationId>` and
+   `cell=<oldRoot>`. The record is posted at once, as the merge pane does
+   after a merge, because an executed edit that waits for a second click is
+   easily left unrecorded. If the post fails, the session keeps the
+   operation id and the row's Split button retries the post.
 4. If the roots are equal, the reviewer cut somewhere else on the same cell.
    Record nothing, say so, and disarm.
+5. If the roots differ but are not both among `newRoots`, the sides were
+   already apart before this cut (an edit this tab had not seen). Record
+   nothing: the operation id is not this site's.
+
+While `multicutSubmitting` is true the points in the tool are the ones the
+completion will be about. The session then arms nothing (`arm()` returns
+"busy"), does not clear the pre-fill and keeps the armed site; a clear asked
+for meanwhile (another file opened, the file closed) is done when the flag
+drops, which is after the completion.
 
 The decision in steps 1 to 4 is a pure function, `splitOutcome`, so it is
 tested without a server. If `/split` returns no `operation_id` the row is
 still recorded, without `op=`, and a message says so.
 
 A site found already separated with no verdict (a cut made before a reload,
-or by someone else) can be recorded with the Split button; that row has no
-`op=`.
+or by someone else) is shown as "already separated" and **gets no row**:
+`split_executed` is written only for a multicut this session saw succeed.
+See question 8.
 
 ### 2.6 Verdicts and the rows written
 
@@ -393,8 +406,15 @@ Table `twig_capture_decisions`, schema `bound_2tag`, append-only.
 | button | `tag` | when |
 |---|---|---|
 | Split | `split_executed` | After a finished multicut separated the two sides (2.5). |
-| Not a split | `split_rejected` | On click. |
-| Unsure | `split_unsure` | On click. |
+| Not a split | `split_rejected` | On click, if the site is still uncut. |
+| Unsure | `split_unsure` | On click, if the site is still uncut. |
+
+"Still uncut" is checked by the writer at the click, not left to the
+disabled button: both representative supervoxels are looked up afresh (two
+lookups) and nothing is written when they are on different roots, when the
+session holds an executed or a not-yet-recorded split for the site, or while
+the site's cut is being submitted. A `split_rejected` row written after the
+cut would replace `split_executed` under latest-wins.
 
 Every row:
 
@@ -416,9 +436,9 @@ Example:
 
 The builder refuses a `src` or `site` containing `;` or `=`. The writer
 refuses when `decisionsAllowed(urls)` is false, when there is no CAVE token
-(it never opens a login), and when the file's `dataset` disagrees with the
-layer's datastack. Hiding the buttons is a courtesy; the refusal is the
-safeguard.
+(it never opens a login), and when the file's `dataset` is missing or
+disagrees with the layer's datastack. Hiding the buttons is a courtesy; the
+refusal is the safeguard.
 
 `DecisionStore.post()` is not used: it always writes `cand=`. A new
 `DecisionStore.postRow({pt, pt2, tag, tag2})` does the POST, and `post()` is
@@ -498,6 +518,17 @@ re-checks that its file is still the open one.
 boxes. It does not blur buttons. While the multicut tool is active, Enter
 submits a real edit, and a focused button would also fire on Enter. So every
 button in this pane blurs itself after its click, through one small wrapper.
+
+Letting go has its own hazard: the viewer then focuses a data panel, and an
+Enter meant for the control (pressed out of habit after pasting a root id,
+or still held down) would submit the multicut tool. Two measures:
+
+- `guardEnterAfterRelease()` (`twig_focus.ts`) swallows Enter after every
+  programmatic blur, for about a second, or until another key, a press of
+  the mouse, or an Enter aimed at a form control. `releaseFocusAfterUse`
+  calls it, so the merge pane and the Twig Selector have it too.
+- Opening another file clears the armed site's pre-fill **before** the file
+  is fetched, so a later Enter finds an empty tool.
 
 ### 2.11 Reused, extracted, new
 
@@ -604,8 +635,14 @@ For the user:
 7. Split is recorded automatically once the multicut has separated the two
    sides (2.5), and the Split button arms the cut and retries a failed
    record. The alternative is a second, explicit click after the cut.
-8. A site found already separated can be recorded as `split_executed`
-   without `op=` (2.5). The alternative is to offer no Split record there.
+8. A site found already separated: record it as `split_executed` without
+   `op=`, or offer no record there? **Currently: no record** (changed after
+   review, 2026-11-30). The first version recorded it on one click, from a
+   verdict cache that can be 30 s old or empty, so the op-less row could
+   replace a genuine row with `op=` under latest-wins, and it contradicted
+   the rule that Split is recorded after the multicut succeeded. If such
+   rows are wanted, they need their own marker in `tag2` and a fresh read
+   of the verdicts before the post.
 
 ---
 
@@ -650,12 +687,13 @@ jsdom. Neither was in the plan; they stand in for step 9 until it is done.
    submitted points include both representative supervoxels of the armed
    site. Otherwise a merge elsewhere on the cell, followed by the cut,
    would leave the cut unrecorded.
-4. **A site recorded after the fact** (2.5, last paragraph) gets `cell=` =
-   side A's root today. The root before the cut is not known then. Such a
-   row has no `op=`.
-5. **On a site that is already cut** the Split button reads "Record split",
-   and Not a split / Unsure are disabled, as the merge tab disables "Not a
-   merge" on a joined candidate.
+4. **No site is recorded after the fact.** The first version recorded a
+   site found already separated, without `op=`; that was removed after
+   review (question 8).
+5. **On a site that is already cut** all three buttons are disabled, as the
+   merge tab disables "Not a merge" on a joined candidate. The Split button
+   reads "Record split" only for a cut made from this pane whose record did
+   not reach CAVE; it then posts the row again with the operation id kept.
 6. **`catalogUrl` in the link** is set while a file is open and cleared
    otherwise. Connecting to another directory closes the open file.
 7. **Parser**: a missing `contract` reads as 1 and a newer one is rejected;
@@ -672,10 +710,16 @@ jsdom. Neither was in the plan; they stand in for step 9 until it is done.
 11. **The parsed file is kept on the session**, so a tab rebuilt after the
     panel was hidden shows it without fetching it again.
 12. The neuron's proofread label does not include "new neuron" marks.
-13. **A file written for another datastack** (1.2, `dataset`) loses more
-    than its verdict buttons: its rows only navigate. No root is looked up
-    and nothing is put into the multicut tool, because its supervoxel ids
-    would name unrelated cells in this layer's graph.
+13. **A file written for another datastack, or naming none** (1.2,
+    `dataset`) loses more than its verdict buttons: its rows only navigate.
+    No root is looked up and nothing is put into the multicut tool, because
+    its supervoxel ids would name unrelated cells in this layer's graph
+    (BANC, Aedes and FANC share one CAVE server and build ids alike).
+14. **A link's site on a later page**: until the marked row has been shown
+    once, every render turns to the page that holds it, so it is found
+    after the verdicts arrive and after the panel is rebuilt.
+15. **A reply to `/split` without `new_root_ids`** is an error, as it was
+    before `edit_response.ts` (then a TypeError), not "No split found".
 
 ### 5.3 Not verified: needs a live CAVE or chunkedgraph session
 
@@ -702,6 +746,20 @@ row was made during development.
 7. **The layer's time lock.** That an armed pre-fill holds it and that it
    is released when the pre-fill is cleared.
 8. **The look of the tab**: layout, the chips, the pager.
+9. **A click during a submit.** With the Submit request held back (blocked
+   or throttled in devtools, on a test layer), click another row: it must
+   say "a multicut is being submitted" and leave the points alone. Tested
+   against stand-ins only; `submitMulticut` itself has no unit test.
+10. **Enter after the root box.** Arm a site, paste another root into the
+    root box and press Enter at once, with the Submit request blocked: no
+    `/split` request may be made. Same with Enter held down in the URL box.
+    The path (blur, the viewer refocusing a data panel, the tool's
+    `at:shift?+enter` binding) was read from the code, not run in a browser.
+11. **That `newRoots` holds the root of each side after a cut**, which the
+    "executed" rule now needs. True of PyChunkedGraph's `/split` reply by
+    its source; if a deployment returned fewer roots, a real cut would be
+    left unrecorded with the message "already separate cells before that
+    cut".
 
 A fixture for step 9 is `SPLIT_FIXTURE_TEXT` in `twig_splitter_fixture.ts`.
 Its ids are invented, so it shows the list and navigation but resolves no

@@ -276,7 +276,11 @@ describe("splitOutcome", () => {
     svA: BigInt(A),
     svB: BigInt(B),
   };
-  const completion = { oldRoot: ROOT, operationId: "812345" };
+  const completion = {
+    oldRoot: ROOT,
+    newRoots: [11n, 12n],
+    operationId: "812345",
+  };
 
   it("records an executed split when the two sides now differ", () => {
     expect(splitOutcome(armed, completion, 11n, 12n)).toEqual({
@@ -288,13 +292,18 @@ describe("splitOutcome", () => {
 
   it("passes on a missing operation id rather than inventing one", () => {
     expect(
-      splitOutcome(armed, { oldRoot: ROOT, operationId: undefined }, 11n, 12n),
+      splitOutcome(armed, { ...completion, operationId: undefined }, 11n, 12n),
     ).toEqual({ kind: "executed", cell: ROOT, operationId: undefined });
   });
 
   it("ignores a multicut on another root", () => {
     expect(
-      splitOutcome(armed, { oldRoot: OTHER, operationId: "1" }, 11n, 12n),
+      splitOutcome(
+        armed,
+        { oldRoot: OTHER, newRoots: [11n, 12n], operationId: "1" },
+        11n,
+        12n,
+      ),
     ).toEqual({ kind: "ignore" });
   });
 
@@ -308,6 +317,33 @@ describe("splitOutcome", () => {
     expect(splitOutcome(armed, completion, 11n, 11n)).toEqual({
       kind: "elsewhere",
     });
+  });
+
+  it("records nothing for sides that were already apart before this cut", () => {
+    // Another tab (or proofreader) had separated the sides: A on 900, B on
+    // 901. The reviewer then cut something else on the stale root. The sides
+    // differ afterwards, but this operation did not separate them, so the
+    // row must not carry its id.
+    const unrelated = { oldRoot: ROOT, newRoots: [50n, 51n], operationId: "7" };
+    expect(splitOutcome(armed, unrelated, 900n, 901n)).toEqual({
+      kind: "apart-before",
+    });
+    // One side on a new root is still not this cut separating the two.
+    expect(splitOutcome(armed, unrelated, 50n, 901n)).toEqual({
+      kind: "apart-before",
+    });
+    expect(splitOutcome(armed, unrelated, 900n, 51n)).toEqual({
+      kind: "apart-before",
+    });
+    // A cut into three pieces: both sides on roots it made.
+    expect(
+      splitOutcome(
+        armed,
+        { ...unrelated, newRoots: [50n, 51n, 52n] },
+        52n,
+        50n,
+      ),
+    ).toMatchObject({ kind: "executed", operationId: "7" });
   });
 
   it("records nothing when a side could not be looked up", () => {
@@ -324,6 +360,7 @@ describe("splitOutcome", () => {
     // placed points, and the cut was then submitted on OTHER.
     const retargeted = {
       oldRoot: OTHER,
+      newRoots: [11n, 12n],
       operationId: "9",
       sinks: [{ segmentId: BigInt(A) }, { segmentId: BigInt(A1) }],
       sources: [{ segmentId: BigInt(B) }],

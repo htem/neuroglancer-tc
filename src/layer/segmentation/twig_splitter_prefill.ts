@@ -72,6 +72,15 @@ export interface GrapheneStateLike {
   multicutCompleted?: {
     add(handler: (completion: MulticutCompletionLike) => void): () => unknown;
   };
+  /**
+   * True while a submitted multicut waits for the server. The points in the
+   * state are then the ones its completion will be about, so nothing may
+   * replace or clear them.
+   */
+  multicutSubmitting?: {
+    value: boolean;
+    changed: { add(handler: () => void): () => unknown };
+  };
 }
 
 /** graphene's GrapheneGraphSource, as far as the splitter touches it. */
@@ -264,10 +273,15 @@ export function multicutInUse(state: MulticutStateLike): boolean {
 export type SplitOutcome =
   /** Not about the armed site: none armed, or another cell was cut. */
   | { kind: "ignore" }
-  /** The armed site's two sides are now on different roots. */
+  /** THIS cut put the armed site's two sides on different roots. */
   | { kind: "executed"; cell: bigint; operationId: string | undefined }
   /** The armed cell was cut, but its two sides are still together. */
   | { kind: "elsewhere" }
+  /**
+   * The two sides are on different roots, but not both on roots this cut
+   * made: they were apart before it, by an edit this tab had not seen.
+   */
+  | { kind: "apart-before" }
   /** The armed cell was cut and a side's root could not be read. */
   | { kind: "unknown" };
 
@@ -299,12 +313,19 @@ export function completionConcerns(
  * representative supervoxels, looked up AFTER the cut; undefined when a
  * lookup failed. Recording follows from this alone: split_executed is
  * written only for "executed", with the cell as it was BEFORE the cut.
+ *
+ * "Executed" needs more than two different roots: BOTH must be among the
+ * roots this operation created. That is exactly the statement that this
+ * operation separated the two sides, and it is what entitles the row to the
+ * operation's id. Sides that were already apart (cut in another tab, or by
+ * another proofreader, while this tab still showed the old root) end on at
+ * most one of the new roots, and nothing is recorded for them.
  */
 export function splitOutcome(
   armed: ArmedSite | undefined,
   completion: Pick<
     MulticutCompletionLike,
-    "oldRoot" | "operationId" | "sinks" | "sources"
+    "oldRoot" | "newRoots" | "operationId" | "sinks" | "sources"
   >,
   rootA: bigint | undefined,
   rootB: bigint | undefined,
@@ -312,6 +333,12 @@ export function splitOutcome(
   if (!completionConcerns(armed, completion)) return { kind: "ignore" };
   if (rootA === undefined || rootB === undefined) return { kind: "unknown" };
   if (rootA === rootB) return { kind: "elsewhere" };
+  if (
+    !completion.newRoots.includes(rootA) ||
+    !completion.newRoots.includes(rootB)
+  ) {
+    return { kind: "apart-before" };
+  }
   return {
     kind: "executed",
     cell: completion.oldRoot,

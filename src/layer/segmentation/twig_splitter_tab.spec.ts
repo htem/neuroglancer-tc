@@ -35,6 +35,8 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     changed: new NullarySignal(),
     opened: undefined as SplitResult | undefined,
     rootsEpoch: 0,
+    wasDisposed: false,
+    clearPrefill: vi.fn(),
     fileOpened: vi.fn((r: SplitResult) => {
       session.opened = r;
     }),
@@ -48,6 +50,7 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     layerDatastack: vi.fn(() => "brain_and_nerve_cord"),
     hasGraph: vi.fn(() => false),
     foreign: vi.fn(() => false),
+    foreignReason: vi.fn((): string | undefined => undefined),
     sweep: vi.fn(async () => true),
     neuronRoot: vi.fn((): string | undefined => undefined),
     proofreadMark: vi.fn(() => undefined),
@@ -142,6 +145,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   document.body.innerHTML = "";
+  // Any key but Enter ends an Enter guard a test left behind (twig_focus).
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
 });
 
 const fixture = () => parseSplitResult(SPLIT_FIXTURE_NAME, SPLIT_FIXTURE_TEXT);
@@ -333,17 +338,55 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
-  it("offers only Record split on a site that is already cut", () => {
+  it("offers no verdict on a site found already cut; the row still navigates", async () => {
     const t = setup();
     const res = fixture();
     t.statuses.set(res.sites[0].id, { separated: { rootA: 1n, rootB: 2n } });
+    t.tab.openResult(res);
+    const [split, notASplit, unsure] = t.buttons(t.rows()[0]);
+    // Not "Record split": this pane did not see that cut being made.
+    expect(split.textContent).toBe("Split");
+    expect(split.disabled).toBe(true);
+    expect(notASplit.disabled).toBe(true);
+    expect(unsure.disabled).toBe(true);
+    expect(t.rows()[0].textContent).toContain("already separated");
+    t.rows()[0].click();
+    await tick();
+    expect(t.session.arm).toHaveBeenCalledTimes(1);
+    expect(t.session.split).not.toHaveBeenCalled();
+    t.tab.dispose();
+  });
+
+  it("offers Record split only for a cut made here whose record failed", () => {
+    const t = setup();
+    const res = fixture();
+    t.statuses.set(res.sites[0].id, {
+      separated: { rootA: 1n, rootB: 2n },
+      unrecorded: true,
+    });
     t.tab.openResult(res);
     const [split, notASplit, unsure] = t.buttons(t.rows()[0]);
     expect(split.textContent).toBe("Record split");
     expect(split.disabled).toBe(false);
     expect(notASplit.disabled).toBe(true);
     expect(unsure.disabled).toBe(true);
-    expect(t.rows()[0].textContent).toContain("already separated");
+    expect(t.rows()[0].textContent).toContain("cut, not recorded");
+    t.tab.dispose();
+  });
+
+  it("says so when a file names no dataset, and only navigates", () => {
+    const t = setup({ refusal: "this result names no dataset" });
+    t.session.foreign.mockReturnValue(true);
+    t.session.foreignReason.mockReturnValue(
+      "this result names no dataset, so it cannot be matched to the layer",
+    );
+    t.session.hasGraph.mockReturnValue(true);
+    t.tab.openResult({ ...fixture(), dataset: undefined });
+    expect(t.tab.element.textContent).toContain("no dataset");
+    expect(
+      t.tab.element.querySelectorAll(".neuroglancer-twig-capture-row button"),
+    ).toHaveLength(0);
+    expect(t.session.sweep).not.toHaveBeenCalled();
     t.tab.dispose();
   });
 
@@ -421,6 +464,222 @@ describe("TwigSplitterTab", () => {
     t.session.changed.dispatch();
     for (let i = 0; i < 4; ++i) await tick();
     expect(t.session.sweep).toHaveBeenCalledTimes(2);
+    t.tab.dispose();
+  });
+
+  /** A result with `n` sites, s0 the best. */
+  const many = (n: number) => {
+    const res = fixture();
+    const base = res.sites[0];
+    res.sites = Array.from({ length: n }, (_x, i) => ({
+      ...base,
+      id: `s${i}`,
+      index: i,
+      score: 1 - i / 1000,
+    }));
+    return res;
+  };
+  const marked = (t: ReturnType<typeof setup>) =>
+    t
+      .rows()
+      .filter((r) =>
+        r.classList.contains("neuroglancer-twig-capture-row-shared"),
+      );
+
+  it("turns to the page of the site a link names", async () => {
+    const res = many(150);
+    const t = setup({ state: { file: res.name, site: "s120", review: "any" } });
+    t.tab.openResult(res);
+    await tick();
+    expect(t.tab.element.textContent).toContain("page 2 of 2");
+    expect(t.rows()).toHaveLength(50);
+    expect(marked(t)).toHaveLength(1);
+    expect(marked(t)[0].textContent).toMatch(/^121/); // its rank
+    expect(scrolled).toHaveBeenCalledTimes(1);
+    // The reviewer then pages back, and stays there across re-renders.
+    const prev = Array.from(
+      t.tab.element.querySelectorAll<HTMLButtonElement>(
+        ".neuroglancer-twig-splitter-pager button",
+      ),
+    )[0];
+    prev.click();
+    t.session.changed.dispatch();
+    await tick();
+    expect(t.tab.element.textContent).toContain("page 1 of 2");
+    expect(scrolled).toHaveBeenCalledTimes(1);
+    t.tab.dispose();
+  });
+
+  it("follows the named site when the verdicts move it to another page", async () => {
+    const res = many(450);
+    const t = setup({ state: { file: res.name, site: "s220" } }); // not reviewed
+    // The verdicts arrive after the first render, as they do from CAVE.
+    let arrive: () => void = () => {};
+    t.session.loadDecisions.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        arrive = resolve;
+      }),
+    );
+    t.tab.openResult(res);
+    await tick();
+    expect(t.tab.element.textContent).toContain("page 3 of 5");
+    expect(marked(t)).toHaveLength(1);
+    expect(scrolled).toHaveBeenCalledTimes(1);
+    // Sites 0 to 149 turn out to be reviewed and leave the list: the named
+    // one is now row 71, on page 1, while the tab still shows page 3.
+    for (let i = 0; i < 150; ++i) {
+      t.verdicts.set(`s${i}`, {
+        id: i,
+        tag: "split_rejected",
+        src: res.src,
+        site: `s${i}`,
+        cell: "1",
+        tag2: "",
+        created: 1,
+      });
+    }
+    arrive();
+    t.session.changed.dispatch();
+    await tick();
+    await tick();
+    expect(t.tab.element.textContent).toContain("300 of 450 site(s)");
+    expect(t.tab.element.textContent).toContain("page 1 of 3");
+    expect(marked(t)).toHaveLength(1);
+    expect(marked(t)[0].textContent).toMatch(/^71/);
+    expect(scrolled).toHaveBeenCalledTimes(2); // it moved, so once more
+    // From here the page is the reviewer's: a later change of the list
+    // does not pull it back.
+    for (let i = 150; i < 220; ++i) {
+      t.verdicts.set(`s${i}`, { ...t.verdicts.get("s0")!, site: `s${i}` });
+    }
+    t.session.changed.dispatch();
+    await tick();
+    await tick();
+    expect(scrolled).toHaveBeenCalledTimes(2);
+    t.tab.dispose();
+  });
+
+  it("shows the row last clicked again when the panel is rebuilt", async () => {
+    const res = many(150);
+    const t = setup({ state: { review: "any" } });
+    t.tab.openResult(res);
+    t.state.site = "s130"; // clicked on page 2 before the panel was hidden
+    t.tab.dispose();
+    document.body.innerHTML = "";
+    const again = new TwigSplitterTab(t.layer);
+    document.body.appendChild(again.element);
+    expect(again.element.textContent).toContain("page 2 of 2");
+    expect(
+      again.element.querySelectorAll(".neuroglancer-twig-capture-row-shared"),
+    ).toHaveLength(1);
+    again.dispose();
+  });
+
+  it("does not restart a sweep that stops short for the session's own reasons", async () => {
+    const t = setup();
+    t.session.hasGraph.mockReturnValue(true);
+    // What the real session answers once it is disposed with its layer,
+    // while this tab is still on screen: "not finished", at once.
+    let calls = 0;
+    t.session.sweep.mockImplementation(async () => {
+      if (++calls >= 200) t.tab.dispose(); // the old behaviour, cut short
+      return false;
+    });
+    t.tab.openResult(fixture());
+    for (let i = 0; i < 4; ++i) await tick();
+    expect(calls).toBe(1);
+    // Not on later renders either...
+    t.session.changed.dispatch();
+    for (let i = 0; i < 4; ++i) await tick();
+    expect(calls).toBe(1);
+    // ...until the roots are dropped (a reload, a cut).
+    t.session.rootsEpoch++;
+    t.session.changed.dispatch();
+    for (let i = 0; i < 4; ++i) await tick();
+    expect(calls).toBe(2);
+    t.tab.dispose();
+  });
+
+  it("does not sweep for a session that is already disposed", async () => {
+    const t = setup();
+    t.session.hasGraph.mockReturnValue(true);
+    t.session.wasDisposed = true;
+    t.tab.openResult(fixture());
+    for (let i = 0; i < 4; ++i) await tick();
+    expect(t.session.sweep).not.toHaveBeenCalled();
+    t.tab.dispose();
+  });
+
+  it("drops the armed site at once when another root is picked, and swallows the Enter after", async () => {
+    const t = setup();
+    for (let i = 0; i < 4; ++i) await tick(); // the catalog
+    const res = fixture();
+    t.tab.openResult({
+      ...res,
+      name: "split_720575941234567890_20261130_090000.json",
+    });
+    t.session.clearPrefill.mockClear();
+    vi.mocked(fetch).mockClear();
+    const input = t.tab.element.querySelector<HTMLInputElement>(
+      'input[placeholder="type a root id…"]',
+    )!;
+    // What the viewer does with Enter while the multicut tool is open.
+    const submits: string[] = [];
+    const panel = document.createElement("div");
+    document.body.appendChild(panel);
+    panel.addEventListener("keydown", (e) => submits.push(e.key));
+    const enter = () =>
+      panel.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+
+    input.focus();
+    input.value = "720575941234567890"; // pasted: its newest run is another file
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    // Synchronously: before the file has even been asked for, the multicut
+    // tool no longer holds the old site's points, and the box has let go.
+    expect(t.session.clearPrefill).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(t.session.fileOpened).toHaveBeenCalledTimes(1); // the first file only
+    expect(document.activeElement).not.toBe(input);
+    enter(); // out of habit
+    expect(submits).toEqual([]);
+    panel.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    enter(); // after looking and clicking, Enter is the reviewer's again
+    expect(submits).toEqual(["Enter"]);
+    t.tab.dispose();
+  });
+
+  it("swallows the Enter after a root already open is typed again", async () => {
+    const t = setup();
+    for (let i = 0; i < 4; ++i) await tick();
+    t.tab.openResult(fixture()); // the newest run of its root
+    t.session.clearPrefill.mockClear();
+    const input = t.tab.element.querySelector<HTMLInputElement>(
+      'input[placeholder="type a root id…"]',
+    )!;
+    const submits: string[] = [];
+    const panel = document.createElement("div");
+    document.body.appendChild(panel);
+    panel.addEventListener("keydown", (e) => submits.push(e.key));
+    input.focus();
+    input.value = "720575941234567890";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    // Same file: nothing is reopened and the armed site stays...
+    expect(t.session.clearPrefill).not.toHaveBeenCalled();
+    // ...so the Enter that follows must not reach the multicut tool.
+    panel.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(submits).toEqual([]);
     t.tab.dispose();
   });
 });
