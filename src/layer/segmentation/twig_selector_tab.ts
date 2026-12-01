@@ -913,8 +913,8 @@ export class TwigSelectorTab extends Tab {
     diag.textContent = "Copy diagnostics";
     diag.title =
       "Copy a plain-text report of this browser's GPU/CPU support, the " +
-      "settings and the recent run log, to send to the Twig Capture team " +
-      "when something goes wrong. Contains no login tokens.";
+      "settings and the recent run log, to send to the Twig Capture team. " +
+      "Contains no login tokens.";
     diag.addEventListener("click", () => void this.copyReport("diagnostics"));
     runRow.appendChild(diag);
     element.appendChild(runRow);
@@ -1013,11 +1013,8 @@ export class TwigSelectorTab extends Tab {
       "auto",
       auto,
       "Choose max regions, partner size and sites/pair for each neuron from " +
-        "its size and your device: every region up to 300 on GPU (3 on CPU), " +
-        "spread over the neuron above that; partners of any size for a " +
-        "fragment (<= 50 L2 nodes), so it can find the neuron it belongs to, " +
-        "and small twigs (<= 20 L2) for a neuron; 8 sites/pair on GPU, 1 on " +
-        "CPU. Each queued neuron shows its plan. Untick to set them by hand.",
+        "its size and your device. Each queued neuron shows its plan; untick " +
+        "to set them by hand.",
     );
     const manual: (HTMLInputElement | HTMLSelectElement)[] = [];
     const applyAuto = () => {
@@ -1042,11 +1039,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "max regions",
       regionsEl,
-      "Per level. One region is a 6.4 x 6.4 um search window around one " +
-        "1.1 um bin of the object's L2 graph: a fragment needs a few, most " +
-        "neurons 30-200, big ones several hundred. On a laptop GPU a region " +
-        "takes ~15-50 s. 200 covers most neurons completely; above the cap, " +
-        "regions are spread evenly over the whole neuron. On CPU use 1-3.",
+      "Search windows per level, each 6.4 x 6.4 um; most neurons need " +
+        "30-200. Above the cap, regions are spread evenly over the neuron; " +
+        "on CPU use 1-3.",
     );
     field(
       "candidate L2 ≤",
@@ -1061,11 +1056,9 @@ export class TwigSelectorTab extends Tab {
         manual.push(el);
         return el;
       })(),
-      "Largest partner proposed, in L2 nodes. No limit by default " +
-        `(${NO_L2_LIMIT}). Partners above ${LARGE_MERGE_L2} L2 -- the size ` +
-        "the model was trained on -- are tagged 'large merge' in Twig " +
-        `Capture: check them before merging. Set ${LARGE_MERGE_L2} to ` +
-        "match the cluster runner.",
+      "Largest partner proposed, in L2 nodes; no limit by default " +
+        `(${NO_L2_LIMIT}). Partners above ${LARGE_MERGE_L2} L2 are tagged ` +
+        "'large merge' in Twig Capture, to check before merging.",
     );
     const sites = document.createElement("select");
     for (const [v, label] of [
@@ -1086,9 +1079,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "sites/pair",
       sites,
-      "Contact sites scored per pair (the largest first). The cluster runner " +
-        "scores up to 8 and keeps the max; 1 is several times less work, " +
-        "useful on CPU, but can miss a merge whose best site is not the largest.",
+      "Contact sites scored per pair, largest first. 1 is several times " +
+        "less work than 8, but can miss a merge whose best site is not the " +
+        "largest.",
     );
     const gapSel = document.createElement("select");
     for (const [v, label] of [
@@ -1109,11 +1102,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "contact gap",
       gapSel,
-      "Pieces up to this many supervoxel voxels apart (32 nm; FANC 34.4 nm) " +
-        "count as touching, as the cluster runner's --contact_gap. Merges " +
-        'across a thin gap become candidates; they are tagged "gap" in Twig ' +
-        "Capture, and are less reliable than touching ones. 0 is the old " +
-        "touching-only search.",
+      "Pieces up to this many voxels apart count as touching. Merges across " +
+        'a gap are tagged "gap" in Twig Capture and are less reliable than ' +
+        "touching ones.",
     );
     const early = document.createElement("input");
     early.type = "checkbox";
@@ -1126,9 +1117,7 @@ export class TwigSelectorTab extends Tab {
       "stop at first confident site",
       early,
       `Once a pair has a site with p >= ${EARLY_STOP_P}, skip its other sites. ` +
-        "Fewer patches, but such rows' p is a lower bound (the result records " +
-        "early_stop_p). Off by default: it waits for each region's scores, so " +
-        "regions overlap less.",
+        "Fewer patches, but such rows' p is a lower bound.",
     );
     const precSel = document.createElement("select");
     for (const [v, label] of [
@@ -1148,9 +1137,8 @@ export class TwigSelectorTab extends Tab {
     field(
       "GPU precision",
       precSel,
-      "f16 stores the WebGPU network's activations and weights as half floats " +
-        "(arithmetic stays f32): ~1.4x faster on an Apple M1 Max, with p within " +
-        "~1e-4 of f32. Needs a GPU with shader-f16; otherwise f32 is used.",
+      "f16 is about 1.4x faster, with p within ~1e-4 of f32. Needs a GPU " +
+        "with shader-f16; otherwise f32 is used.",
     );
     const backend = document.createElement("select");
     for (const [v, label] of [
@@ -1176,10 +1164,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "device",
       backend,
-      "auto uses the GPU when the browser offers WebGPU, else the CPU. CPU " +
-        "works everywhere but is much slower. GPU runs Twig Capture's own " +
-        "WebGPU network (checked against ONNX Runtime the first time); " +
-        "GPU (ONNX Runtime) is the slower previous path.",
+      "auto uses the GPU when the browser offers WebGPU, else the CPU, " +
+        "which is much slower. GPU (ONNX Runtime) is the slower previous " +
+        "GPU path.",
     );
     const model = document.createElement("input");
     model.type = "text";
@@ -1193,8 +1180,7 @@ export class TwigSelectorTab extends Tab {
     field(
       "model",
       model,
-      "URL of the ONNX model (Conv2d rewrite, see twig_capture_inference/). " +
-        "Downloaded once and cached in this browser.",
+      "URL of the ONNX model. Downloaded once and cached in this browser.",
     );
     const file = document.createElement("input");
     file.type = "file";

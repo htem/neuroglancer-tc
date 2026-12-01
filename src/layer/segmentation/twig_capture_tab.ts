@@ -998,9 +998,8 @@ export class TwigCaptureTab extends Tab {
     this.refreshButton.classList.add("neuroglancer-twig-capture-merge");
     this.refreshButton.textContent = "Refresh";
     this.refreshButton.title =
-      "Re-resolve every listed candidate against the live graph and flag any " +
-      "that are already part of this neuron. Does not recompute contact, " +
-      "enclosure or EM -- those come from the inference run.";
+      "Re-check every listed candidate against the live graph and flag those " +
+      "already part of this neuron. Scores are not recomputed.";
     this.refreshButton.addEventListener("click", () => {
       // An in-browser result can have moved on since it was opened: a run
       // still going adds suggestions, and its finished result replaces the
@@ -1025,9 +1024,7 @@ export class TwigCaptureTab extends Tab {
     this.showChainButton.textContent = "Show chain";
     this.showChainButton.style.display = "none";
     this.showChainButton.title =
-      "Display the seed and every accepted hop at once. A chain is a path " +
-      "through several fragments, so judging it means seeing all of them " +
-      "together -- one hop on its own abuts its parent, not the seed.";
+      "Show the seed and every accepted hop of the chain together.";
     this.showChainButton.addEventListener("click", () => {
       const result = this.active;
       if (result === undefined) return;
@@ -1072,11 +1069,8 @@ export class TwigCaptureTab extends Tab {
     const nextLabel = document.createElement("label");
     nextLabel.classList.add("neuroglancer-twig-capture-next-option");
     nextLabel.title =
-      "After you press Merge, go straight to the next suggestion while the " +
-      "merge runs in the background. The merged row shows its state and " +
-      "leaves the list when the server confirms; if the merge fails it " +
-      "stays, marked Retry, with a message. Untick to stay on the row " +
-      "until the merge is confirmed.";
+      "After Merge, go straight to the next suggestion while the merge runs " +
+      "in the background. A failed merge stays in the list, marked Retry.";
     const nextBox = document.createElement("input");
     nextBox.type = "checkbox";
     nextBox.checked = this.nextAfterMerge;
@@ -1414,9 +1408,7 @@ export class TwigCaptureTab extends Tab {
     head.title =
       `Filter neurons by their ${meta.source ?? "SeaTable"} annotations ` +
       `(${NEURON_META_FILE}${meta.generated ? `, ${meta.generated.slice(0, 16)}` : ""}). ` +
-      "Narrows the all-neurons list and the root-id picker. A neuron edited " +
-      "since inference is matched through its latest root; one not in the " +
-      "table counts as blank.";
+      "Narrows the all-neurons list and the root-id picker.";
     row.appendChild(head);
     for (const field of NEURON_FIELDS) {
       if (!meta.fields.includes(field)) continue;
@@ -1858,10 +1850,9 @@ export class TwigCaptureTab extends Tab {
 
     this.gapSelect = addFacet(
       "gap",
-      "gap = found only through the runner's --contact_gap: the candidate " +
-        "does not touch the neuron in the 32 nm cutout, only comes within " +
-        "a voxel of it. Scored by a model trained on touching pairs, so " +
-        "its p is a weak guide; reviews of these rows are new training data.",
+      "A gap candidate does not touch the neuron, only comes within a voxel " +
+        "of it. Its p is a weak guide, as the model was trained on touching " +
+        "pairs.",
       [
         ["any", "any"],
         ["hide", "hide gap"],
@@ -1873,10 +1864,9 @@ export class TwigCaptureTab extends Tab {
 
     this.reviewSelect = addFacet(
       "review",
-      "Filters on decisions recorded in twig_capture_decisions (CAVE) for " +
-        "this neuron, including other people's. Disabled when decisions are " +
-        "not enabled for this segmentation source, since nothing is loaded " +
-        "and every row would look unreviewed.",
+      "Filters on decisions recorded in twig_capture_decisions for this " +
+        "neuron, including other people's. Disabled when decisions are not " +
+        "enabled for this segmentation source.",
       [
         ["any", "any"],
         ["none", "not reviewed"],
@@ -1906,10 +1896,9 @@ export class TwigCaptureTab extends Tab {
       sort.appendChild(opt);
     }
     sort.title =
-      "orphan synapses (total) ranks by cand_synapses_total: synapses on the " +
-      "candidate's whole extent, i.e. what attaching it recovers. Falls back " +
-      "to the wide window for older files, which understates it. Files with " +
-      "no synapse counts at all sort as zero.";
+      "orphan synapses (total) ranks by the synapses on the candidate's " +
+      "whole extent, which is what attaching it recovers. Files with no " +
+      "synapse counts sort as zero.";
     sort.value = this.sortKey;
     sort.addEventListener("change", () => {
       this.sortKey = sort.value as typeof this.sortKey;
@@ -3419,10 +3408,9 @@ export class TwigCaptureTab extends Tab {
       b.textContent = `Merge staged (${n})`;
       b.disabled = n === 0;
       b.title =
-        `Merge the ticked candidates into ${this.active?.members ? "their neurons, neuron by neuron" : "this neuron"}, one at a time. Each is ` +
-        "re-resolved from its supervoxels first; one that changed hands " +
-        "since inference, or whose contact is no longer on the neuron, is " +
-        "skipped and left for you. A failed merge stops the run.";
+        `Merge the ticked candidates into ${this.active?.members ? "their neurons, neuron by neuron" : "this neuron"}, one at a time. ` +
+        "One that changed since inference is skipped and left for you, and " +
+        "a failed merge stops the run.";
       return;
     }
     if (this.active === undefined) {
@@ -3441,11 +3429,8 @@ export class TwigCaptureTab extends Tab {
       this.graphene()?.graphServer === undefined;
     b.title =
       `Stage every listed candidate of ${this.active.members ? `these ${this.active.members.length} neurons` : "this neuron"} that can still be merged ` +
-      "(not already joined, not judged no_merge, new_neuron or " +
-      "split_needed) and show them " +
-      "all in the " +
-      "view. Nothing is edited: untick the ones you do not want, then Merge " +
-      "staged.";
+      "and show them all in the view. Nothing is edited: untick the ones " +
+      "you do not want, then Merge staged.";
   }
 
   /** Select-and-show one segment: the segment list keeps only selected ones visible. */
@@ -3570,8 +3555,8 @@ export class TwigCaptureTab extends Tab {
         verdicts.unshift([
           "new_neuron",
           "New neuron",
-          "is a whole neuron of its own, to add to the table (and to " +
-            "backbone proofread).",
+          "is a whole neuron of its own, to add to the table and backbone " +
+            "proofread.",
         ]);
       }
       for (const [verdict, label, help] of verdicts) {
@@ -3587,9 +3572,8 @@ export class TwigCaptureTab extends Tab {
               `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
               "new neuron."
           : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
-            "row to twig_capture_decisions about this cell alone (cand= its " +
-            "root, side=sink, both points inside it). It does not change " +
-            "the segmentation.";
+            "row to twig_capture_decisions and does not change the " +
+            "segmentation.";
         b.addEventListener("click", (event: MouseEvent) => {
           event.stopPropagation();
           void this.recordCellDecision(result, verdict);
@@ -4714,13 +4698,12 @@ export class TwigCaptureTab extends Tab {
           ? `hop ${candidate.hop} \u00b7 d${depth}`
           : `hop ${candidate.hop}`;
       hop.title =
-        `Iteration ${candidate.hop} of the walk; ${depth} merge(s) from the ` +
-        `seed along this branch` +
+        `Hop ${candidate.hop} of the walk, ${depth} merge(s) from the seed` +
         (candidate.parent_root
           ? `, attached to ${candidate.parent_root}`
           : "") +
-        `. A hop is only meaningful if every hop before it on the same ` +
-        `branch is correct. Clicking this row shows the whole branch.`;
+        `. It only counts if every earlier hop on this branch is correct; ` +
+        `click the row to show the whole branch.`;
       main.appendChild(hop);
 
       if (candidate.is_cell) {
@@ -4741,8 +4724,7 @@ export class TwigCaptureTab extends Tab {
         tag.textContent = "upstream rejected";
         tag.title =
           `An earlier hop on this branch (${blocker}) was marked no_merge, ` +
-          `so this candidate attached to something that does not belong to ` +
-          `the seed. Its probability no longer means anything.`;
+          `so this candidate's probability no longer means anything.`;
         main.appendChild(tag);
       }
     }
@@ -4781,12 +4763,10 @@ export class TwigCaptureTab extends Tab {
       tag.classList.add("neuroglancer-twig-capture-tag-hop");
       tag.textContent = `level ${candidate.hop}`;
       tag.title =
-        `A level-${candidate.hop} suggestion: it attaches to ` +
+        `A level-${candidate.hop} suggestion that attaches to ` +
         (candidate.via_root
-          ? `${candidate.via_root}, an earlier suggestion, `
-          : "the neuron ") +
-        "and was found by treating the earlier confident suggestions as " +
-        "already merged. Merge that one first.";
+          ? `${candidate.via_root}, an earlier suggestion. Merge that one first.`
+          : "the neuron through an earlier suggestion. Merge that one first.");
       main.appendChild(tag);
     }
 
@@ -4802,12 +4782,9 @@ export class TwigCaptureTab extends Tab {
         (unknown
           ? "This partner's size could not be looked up, so treat it as a " +
             "possibly large merge. "
-          : `This partner has ${candidate.num_l2_nodes} L2 nodes. `) +
-        `The model was ` +
-        `trained on partners of up to ${LARGE_MERGE_L2} and sees only ~1 um ` +
-        "around the contact, not the fragment's size, so a wrong large " +
-        "merge does the most damage. Look at the whole fragment before " +
-        "merging.";
+          : `This partner has ${candidate.num_l2_nodes} L2 nodes; the model ` +
+            `was trained on partners of up to ${LARGE_MERGE_L2}. `) +
+        "Look at the whole fragment before merging.";
       main.appendChild(tag);
     }
 
@@ -4825,9 +4802,8 @@ export class TwigCaptureTab extends Tab {
       tag.classList.add("neuroglancer-twig-capture-tag");
       tag.textContent = "gap";
       tag.title =
-        "Does not touch the neuron in the 32 nm cutout; found only within " +
-        "a voxel of it (--contact_gap). The model has not been trained on " +
-        "gaps yet, so judge it from the EM.";
+        "Does not touch the neuron, only comes within a voxel of it. The " +
+        "model has not been trained on gaps yet, so judge it from the EM.";
       main.appendChild(tag);
     }
 
@@ -4847,8 +4823,8 @@ export class TwigCaptureTab extends Tab {
       tag.textContent = `${between} syn A\u2194B`;
       tag.title =
         `${between} synapse(s) near this contact run between the neuron and ` +
-        "this candidate. A cell rarely synapses onto itself, so this is " +
-        "evidence they are different neurons. Check before merging.";
+        "this candidate, which suggests they are different neurons. Check " +
+        "before merging.";
       main.appendChild(tag);
     }
 
@@ -4864,10 +4840,9 @@ export class TwigCaptureTab extends Tab {
       chip.classList.add("neuroglancer-twig-capture-tag-syn");
       chip.textContent = `${totalSyn} syn`;
       chip.title =
-        `${totalSyn} synapses on this candidate's whole extent -- what ` +
-        "attaching it would add to the connectome's completeness. Counted " +
-        "over every supervoxel of the candidate, not just the scoring " +
-        "window, so it does not match the per-window numbers below.";
+        `${totalSyn} synapses on this candidate's whole extent, which is ` +
+        "what attaching it would recover. It is not limited to the scoring " +
+        "window, so it differs from the per-window numbers below.";
       main.appendChild(chip);
     }
 
@@ -4955,12 +4930,9 @@ export class TwigCaptureTab extends Tab {
       status === "already" ||
       this.batch !== undefined;
     merge.title =
-      "Writes to the chunkedgraph: adds an edge joining this candidate to the " +
-      "neuron, attributed to you and visible to everyone." +
-      (allowed
-        ? " The decision is also recorded in twig_capture_decisions, with the " +
-          "operation id."
-        : "");
+      "Edits the shared segmentation: joins this candidate to the neuron, " +
+      "attributed to you and visible to everyone." +
+      (allowed ? " Also writes the decision to twig_capture_decisions." : "");
     merge.addEventListener("click", (event: MouseEvent) => {
       event.stopPropagation();
       void this.doMerge(candidate);
@@ -4999,8 +4971,8 @@ export class TwigCaptureTab extends Tab {
           ? "This candidate is already part of the neuron, so there is no " +
             "merge decision left to record. Undo the merge first if it was " +
             "wrong."
-          : `${help} Writes a row to twig_capture_decisions in CAVE, ` +
-            "attributed to you. It does not change the segmentation.";
+          : `${help} Writes a row to twig_capture_decisions, attributed ` +
+            "to you, and does not change the segmentation.";
         b.addEventListener("click", (event: MouseEvent) => {
           event.stopPropagation();
           void this.recordDecision(candidate, verdict);
@@ -5033,17 +5005,14 @@ export class TwigCaptureTab extends Tab {
           // A neuron under review is already a neuron; only an orphan side
           // can be newly found to be one.
           orph ? ["sink", "source"] : ["source"],
-          "is a whole neuron of its own, to add to the table (and to " +
-            "backbone proofread). A note about that cell only: it says " +
-            "nothing about the pair, so Merge as well if the two belong " +
-            "together, or Not a merge if not. Counts as unsure for training.",
+          "is a whole neuron of its own; the pair still needs Merge or Not " +
+            "a merge.",
         ],
         [
           "split_needed",
           "Split needed",
           ["sink", "source"],
-          "contains a false merge that should be resolved before this pair " +
-            "is judged. Left out of training, and not staged by Stage all.",
+          "contains a false merge to resolve before this pair is judged.",
         ],
       ];
       for (const side of ["sink", "source"] as const) {
@@ -5088,28 +5057,24 @@ export class TwigCaptureTab extends Tab {
           }
           tag.textContent = proofreadText(mark, this.listDataset());
           tag.title =
-            `From CAVE ${proofreadTables(this.listDataset())
+            `Read live from ${proofreadTables(this.listDataset())
               .map(([t]) => t)
-              .join(" / ")}, read live for root ${mark.now ?? root}` +
-            (mark.now !== undefined
-              ? ` (the cell today; ${root} has been edited since inference). `
-              : ". ") +
+              .join(" / ")} for root ${mark.now ?? root}` +
+            (mark.now !== undefined ? `, today's root of ${root}. ` : ". ") +
             (mark.outdated
-              ? "This root id has been edited since inference, so its " +
-                "status cannot be read under it."
+              ? "This root has been edited since inference, so its status " +
+                "cannot be read."
               : mark.labels.length === 0
                 ? mark.newNeuron
-                  ? "Recorded as a new neuron in twig_capture_decisions; not " +
+                  ? "Recorded as a new neuron in twig_capture_decisions, not " +
                     "yet in a proofreading table."
                   : "No proofreading mark on this root."
                 : (mark.current
-                    ? "Marked on this exact root."
-                    : "Marked on an earlier version; the cell has been " +
-                      "edited since.") +
+                    ? "Marked on this exact root"
+                    : "Marked on an earlier version of the cell") +
                   (warn
-                    ? " The candidate is a proofread cell: merging joins two " +
-                      "finished cells, which is rarely right."
-                    : ""));
+                    ? "; merging two finished cells is rarely right."
+                    : "."));
           group.appendChild(tag);
         }
         for (const [verdict, label, , help] of mine) {
@@ -5142,8 +5107,8 @@ export class TwigCaptureTab extends Tab {
                     `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
                     "new neuron. If it should not join, use Not a merge."
                   : `Record that the ${role} (${root}) ${help} Writes a ${verdict} ` +
-                    `row to twig_capture_decisions with cell=${root};side=${side}. ` +
-                    "It does not change the segmentation.";
+                    "row to twig_capture_decisions and does not change the " +
+                    "segmentation.";
           b.addEventListener("click", (event: MouseEvent) => {
             event.stopPropagation();
             void this.recordDecision(candidate, verdict, undefined, {
@@ -5275,38 +5240,17 @@ export class TwigCaptureTab extends Tab {
         `\u00d7 ${(box[2] / 1000).toFixed(1)} \u00b5m`
       : "a fixed box";
 
-    const lines: string[] = [
-      "ORPHAN SYNAPSES \u2014 what attaching this candidate would recover.",
-      "",
-    ];
+    const lines: string[] = [];
     if (total != null) {
       lines.push(
-        `orphan total ${total}: every synapse on the candidate, over its ` +
-          "whole extent, counted by supervoxel. This is the number a merge " +
-          "converts from one-sided to fully identified, and what the " +
-          '"orphan synapses (total)" sort uses.',
+        `orphan total ${total}: every synapse on the candidate's whole ` +
+          "extent, which is what a merge recovers.",
       );
     }
     if (wide != null) {
       lines.push(
-        `wide: the same counting restricted to ${boxText} centred on the ` +
-          "contact site. T is this neuron, O is the candidate, each as " +
-          `pre/post. ${wide.total} synapses from all neurons lie in that ` +
-          "box, so the attributed numbers do not sum to it.",
-      );
-      if (wide.between > 0) {
-        lines.push(
-          `between ${wide.between}: synapses running FROM one of this pair ` +
-            "TO the other. A cell rarely synapses onto itself, so this is " +
-            "evidence they are different neurons.",
-        );
-      }
-    }
-    if (total != null && wide != null) {
-      lines.push(
-        "The two differ because the box sees only part of a fragment: " +
-          "measured over 80 fragments it captured a mean of 76% of their " +
-          "synapses. Rank on the total; read wide for context.",
+        `wide: synapses within ${boxText} around the contact, as pre/post ` +
+          "for this neuron (T) and the candidate (O).",
       );
     }
     el.title = lines.join("\n");
