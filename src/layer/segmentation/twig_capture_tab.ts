@@ -458,6 +458,9 @@ function markMergeNoticeSeen() {
   }
 }
 
+/** See TwigCaptureTab.graphene(): one quiet view per graph object. */
+const quietGraphs = new WeakMap<object, GrapheneLike>();
+
 /** Say that a graph edit is slow after this long ... */
 const SLOW_EDIT_MS = 8000;
 /** ... and give up on it after this long, so later edits are not stuck
@@ -2147,9 +2150,7 @@ export class TwigCaptureTab extends Tab {
     const shown: { root: bigint; role: PairRole }[] = [];
     // getRoot is on GrapheneGraphSource, not on the abstract base, so probe
     // for it structurally rather than widening the base class.
-    const graph = group.graph.value as
-      | { getRoot?(id: bigint, timestamp?: number): Promise<bigint> }
-      | undefined;
+    const graph = this.graphene();
     let remapped = 0;
     for (const id of ids) {
       let show = id;
@@ -2860,10 +2861,35 @@ export class TwigCaptureTab extends Tab {
     this.render();
   }
 
+  /**
+   * The layer's graph, with QUIET root lookups.
+   *
+   * graphene's getRoot puts up a status line per call ("Retrieving root for
+   * segment ...") and leaves an error line when one fails. This tab makes
+   * them by the hundred, unasked: one per listed candidate on load and on
+   * Refresh, more for proofread labels and every row click. On a slow or
+   * busy server those lines stacked up over the view until the page was
+   * reloaded (reported by a proofreader, 2026-12-01). The tab reports its
+   * own failures where they matter (a merge, a verdict), so its lookups say
+   * nothing.
+   */
   private graphene(): GrapheneLike | undefined {
-    return this.layer.displayState.segmentationGroupState.value.graph.value as
-      | GrapheneLike
+    const graph = this.layer.displayState.segmentationGroupState.value.graph
+      .value as
+      | (GrapheneLike & { getRootQuiet?(id: bigint): Promise<bigint> })
       | undefined;
+    if (graph === undefined || graph.getRootQuiet === undefined) return graph;
+    let quiet = quietGraphs.get(graph);
+    if (quiet === undefined) {
+      // Same object underneath (graphServer, state, fetchGraph ... through
+      // the prototype); only getRoot differs. A lookup at a timestamp is
+      // not what the quiet method does, so it keeps the original.
+      quiet = Object.create(graph) as GrapheneLike;
+      quiet.getRoot = (id: bigint, timestamp?: number) =>
+        timestamp ? graph.getRoot!(id, timestamp) : graph.getRootQuiet!(id);
+      quietGraphs.set(graph, quiet);
+    }
+    return quiet;
   }
 
   /**
