@@ -24,15 +24,21 @@
  *   pt2   a point on side B
  *   tag   split_executed | split_rejected | split_unsure
  *   tag2  src=<result file stem>;site=<site id>;ctr=<x,y,z>;cell=<root>
- *         [;op=<operation id>]
+ *         [;op=<operation id>] [;found=separated]
  *
  *   src   the split result file, without ".json"
  *   site  the site's id within that file
  *   ctr   the cut centre on the datastack's decision grid (ctrVoxels)
  *   cell  the root of the reviewed cell at review time; for split_executed
- *         the root BEFORE the cut
+ *         the root BEFORE the cut, except on a found=separated row, where
+ *         that root is not known and cell is side A's root at the click
  *   op    the chunkedgraph operation id; only on split_executed, and only
  *         when the server returned one
+ *   found "separated": only on split_executed, and never with op=. The
+ *         reviewer found the two sides already on different roots and
+ *         recorded that; the cut was NOT made from this pane, so who made
+ *         it, when, and by which operation are unknown. A split_executed
+ *         row without found= is a cut this pane saw succeed.
  *
  * NO cand=, ON PURPOSE. The merge pane keys every row it reads on cand= and
  * skips a row without it, so these rows are invisible to it, including in
@@ -73,6 +79,14 @@ export const SPLIT_VERDICT_LABELS: Record<SplitVerdict, string> = {
   split_unsure: "unsure",
 };
 
+/**
+ * The value of found= on a split_executed row recorded for a site that was
+ * found already separated, as opposed to one cut from this pane.
+ */
+export const FOUND_SEPARATED = "separated";
+
+export type SplitFound = typeof FOUND_SEPARATED;
+
 export interface SplitTag2 {
   src: string;
   site: string;
@@ -81,6 +95,8 @@ export interface SplitTag2 {
   /** Root of the cell at review; "" when the row has none. */
   cell: string;
   op?: string;
+  /** Recorded for a site found already separated: see FOUND_SEPARATED. */
+  found?: SplitFound;
 }
 
 function field(tag2: string, name: string): string | undefined {
@@ -93,7 +109,8 @@ function field(tag2: string, name: string): string | undefined {
  *
  * Refuses anything that would not read back as written: `;` or `=` in src
  * or site would split into extra fields, and a cell or op that is not a
- * plain number is not an id.
+ * plain number is not an id. found= and op= never go together: a site
+ * found already separated has no operation this pane can vouch for.
  */
 export function buildSplitTag2(args: {
   src: string;
@@ -102,8 +119,9 @@ export function buildSplitTag2(args: {
   datastack?: string;
   cell: string;
   op?: string;
+  found?: SplitFound;
 }): string {
-  const { src, site, centerNm, datastack, cell, op } = args;
+  const { src, site, centerNm, datastack, cell, op, found } = args;
   for (const [name, value] of [
     ["src", src],
     ["site", site],
@@ -132,6 +150,17 @@ export function buildSplitTag2(args: {
     }
     parts.push(`op=${op}`);
   }
+  if (found !== undefined) {
+    if (found !== FOUND_SEPARATED) {
+      throw new Error(`split decision: found "${found}" is not a known marker`);
+    }
+    if (op !== undefined && op !== "") {
+      throw new Error(
+        "split decision: a site found already separated has no operation id",
+      );
+    }
+    parts.push(`found=${found}`);
+  }
   return parts.join(";");
 }
 
@@ -145,12 +174,16 @@ export function parseSplitTag2(tag2: string): SplitTag2 | undefined {
   const site = field(tag2, "site");
   if (!src || !site) return undefined;
   const op = field(tag2, "op");
+  // Any other value of found= is not one this reader knows: left out, and
+  // the row reads as it would without it.
+  const found = field(tag2, "found") === FOUND_SEPARATED;
   return {
     src,
     site,
     ctr: field(tag2, "ctr") ?? "",
     cell: field(tag2, "cell") ?? "",
     ...(op ? { op } : {}),
+    ...(found ? { found: FOUND_SEPARATED } : {}),
   };
 }
 
@@ -166,6 +199,8 @@ export interface SplitDecision {
   site: string;
   cell: string;
   op?: string;
+  /** Set on a split recorded for a site found already separated. */
+  found?: SplitFound;
   tag2: string;
   /** Server time of the row, ms since the epoch; 0 when unreadable. */
   created: number;
@@ -199,6 +234,10 @@ export function splitDecisionOf(row: {
     site: parsed.site,
     cell: parsed.cell,
     ...(parsed.op !== undefined ? { op: parsed.op } : {}),
+    // The marker means something on split_executed only.
+    ...(parsed.found !== undefined && row.tag === "split_executed"
+      ? { found: parsed.found }
+      : {}),
     tag2,
     created: createdMs(row.created),
   };
@@ -238,6 +277,27 @@ export function foldSplitRows(
 }
 
 /**
+ * The sites that have a split_executed row at all, latest or not, keyed on
+ * splitKey. With or without found=.
+ *
+ * This is what a record of a site found already separated is checked
+ * against: such a row is never added to a site that has an executed row,
+ * whatever was written after it, so it can neither duplicate one nor take
+ * the place of one that carries an operation id.
+ */
+export function executedSplitKeys(
+  rows: readonly { [k: string]: unknown }[],
+): Set<string> {
+  const keys = new Set<string>();
+  for (const raw of rows) {
+    if (raw === null || typeof raw !== "object") continue;
+    const row = splitDecisionOf(raw);
+    if (row?.tag === "split_executed") keys.add(splitKey(row.src, row.site));
+  }
+  return keys;
+}
+
+/**
  * The live-query filter for the split family. On the TAG, not on a root: a
  * retired root can never make it fail, and an executed split is found
  * whichever of its two new roots a point landed in.
@@ -247,16 +307,16 @@ export const SPLIT_QUERY_FRAGMENT =
   `[${SPLIT_TAGS.map((t) => `"${t}"`).join(",")}]}}`;
 
 /**
- * Every split verdict in the datastack, latest per site. One request,
- * however many sites or files are open.
+ * Every row of the split family in the datastack, as CAVE returns them.
+ * One request, however many sites or files are open.
  *
  * A table nobody has written to yet has no segmentation table, and CAVE
  * answers "relation ... does not exist": that means no rows, not an error.
  */
-export async function fetchSplitDecisions(
+export async function fetchSplitRows(
   store: Pick<DecisionStore, "liveQuery">,
   signal?: AbortSignal,
-): Promise<Map<string, SplitDecision>> {
+): Promise<{ [k: string]: unknown }[]> {
   let rows: unknown;
   try {
     rows = await store.liveQuery(
@@ -266,10 +326,18 @@ export async function fetchSplitDecisions(
       signal,
     );
   } catch (e) {
-    if (/does not exist/i.test(String(e))) return new Map();
+    if (/does not exist/i.test(String(e))) return [];
     throw e;
   }
-  return foldSplitRows(Array.isArray(rows) ? rows : []);
+  return Array.isArray(rows) ? rows : [];
+}
+
+/** Every split verdict in the datastack, latest per site: one request. */
+export async function fetchSplitDecisions(
+  store: Pick<DecisionStore, "liveQuery">,
+  signal?: AbortSignal,
+): Promise<Map<string, SplitDecision>> {
+  return foldSplitRows(await fetchSplitRows(store, signal));
 }
 
 /**
@@ -329,7 +397,8 @@ export interface SplitDecisionSite {
  * checked that decisions are allowed for the layer and that the file's
  * dataset is the layer's; this builds the row and refuses a malformed one.
  * A split_executed row may lack op= (the server returned none); no other
- * tag may carry one.
+ * tag may carry one. `found` marks a split_executed row for a site found
+ * already separated; no other tag may carry it, and it excludes op.
  */
 export async function postSplitDecision(
   store: Pick<DecisionStore, "postRow" | "datastack">,
@@ -339,15 +408,19 @@ export async function postSplitDecision(
     verdict: SplitVerdict;
     cell: string;
     op?: string;
+    found?: SplitFound;
   },
 ): Promise<SplitDecision> {
-  const { src, site, verdict, cell } = args;
+  const { src, site, verdict, cell, found } = args;
   const op = args.op === "" ? undefined : args.op;
   if (!isSplitTag(verdict)) {
     throw new Error(`split decision: "${verdict}" is not a split verdict`);
   }
   if (op !== undefined && verdict !== "split_executed") {
     throw new Error(`split decision: ${verdict} cannot carry an operation id`);
+  }
+  if (found !== undefined && verdict !== "split_executed") {
+    throw new Error(`split decision: ${verdict} cannot carry found=`);
   }
   const pt = site.side_a.point.coordinate_nm;
   const pt2 = site.side_b.point.coordinate_nm;
@@ -363,6 +436,7 @@ export async function postSplitDecision(
     datastack: store.datastack,
     cell,
     op,
+    found,
   });
   // The merge pane must never see this row. buildSplitTag2 cannot produce a
   // cand= field, and this is the check that it stays that way.
@@ -382,6 +456,7 @@ export async function postSplitDecision(
     site: site.id,
     cell,
     ...(op !== undefined ? { op } : {}),
+    ...(found !== undefined ? { found } : {}),
     tag2,
     created: Date.now(),
   };

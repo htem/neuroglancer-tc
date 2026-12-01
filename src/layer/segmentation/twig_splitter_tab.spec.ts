@@ -58,6 +58,7 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     status: vi.fn(
       (_r: SplitResult, site: SplitSite): SiteStatus => ({
         verdict: verdicts.get(site.id),
+        splitRecorded: verdicts.get(site.id)?.tag === "split_executed",
         posting: false,
         separated: undefined,
         unrecorded: false,
@@ -68,6 +69,7 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     arm: vi.fn(async () => "armed" as const),
     split: vi.fn(async () => "armed" as const),
     recordVerdict: vi.fn(async () => true),
+    recordFound: vi.fn(async () => "recorded" as const),
   };
   const state = new TwigSplitterState();
   state.restoreState({ catalogUrl: CATALOG, ...options.state });
@@ -338,22 +340,70 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
-  it("offers no verdict on a site found already cut; the row still navigates", async () => {
+  it("offers Record split on a site found already cut, and only on its click records it", async () => {
     const t = setup();
     const res = fixture();
     t.statuses.set(res.sites[0].id, { separated: { rootA: 1n, rootB: 2n } });
     t.tab.openResult(res);
     const [split, notASplit, unsure] = t.buttons(t.rows()[0]);
-    // Not "Record split": this pane did not see that cut being made.
-    expect(split.textContent).toBe("Split");
-    expect(split.disabled).toBe(true);
+    expect(split.textContent).toBe("Record split");
+    expect(split.disabled).toBe(false);
+    expect(split.title).toMatch(/found already separated/);
     expect(notASplit.disabled).toBe(true);
     expect(unsure.disabled).toBe(true);
     expect(t.rows()[0].textContent).toContain("already separated");
+    // Drawing the row, and clicking it, record nothing.
+    expect(t.session.recordFound).not.toHaveBeenCalled();
     t.rows()[0].click();
     await tick();
     expect(t.session.arm).toHaveBeenCalledTimes(1);
+    expect(t.session.recordFound).not.toHaveBeenCalled();
+    // The button records through the session, which checks it all again,
+    // and does not also arm, navigate, or take the retry path.
+    t.moved.mockClear();
+    t.buttons(t.rows()[0])[0].click();
+    await tick();
+    expect(t.session.recordFound).toHaveBeenCalledTimes(1);
+    expect(t.session.recordFound).toHaveBeenCalledWith(res, res.sites[0]);
+    expect(t.session.arm).toHaveBeenCalledTimes(1);
     expect(t.session.split).not.toHaveBeenCalled();
+    expect(t.moved).not.toHaveBeenCalled();
+    t.tab.dispose();
+  });
+
+  it("offers no record on a separated site that has a split recorded", () => {
+    const t = setup({ state: { review: "any" } });
+    const res = fixture();
+    const first = () => t.buttons(t.rows()[0]);
+    t.statuses.set(res.sites[0].id, { separated: { rootA: 1n, rootB: 2n } });
+    // The latest verdict is the split, cut here or found.
+    for (const more of [{ op: "812345" }, { found: "separated" as const }]) {
+      t.verdicts.set(res.sites[0].id, {
+        id: 1,
+        tag: "split_executed",
+        src: res.src,
+        site: res.sites[0].id,
+        cell: "5",
+        tag2: "",
+        created: 1,
+        ...more,
+      });
+      t.tab.openResult(res);
+      expect(first()[0].textContent).toBe("Split");
+      expect(first().map((b) => b.disabled)).toEqual([true, true, true]);
+    }
+    // A found split says so on hover, where one cut here shows its op.
+    expect(t.rows()[0].title).toMatch(/found already separated/);
+    // An executed row under a later verdict: still nothing to record.
+    t.verdicts.delete(res.sites[0].id);
+    t.statuses.set(res.sites[0].id, {
+      separated: { rootA: 1n, rootB: 2n },
+      splitRecorded: true,
+    });
+    t.tab.openResult(res);
+    expect(first()[0].textContent).toBe("Split");
+    expect(first().map((b) => b.disabled)).toEqual([true, true, true]);
+    expect(t.session.recordFound).not.toHaveBeenCalled();
     t.tab.dispose();
   });
 

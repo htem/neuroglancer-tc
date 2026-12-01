@@ -976,8 +976,9 @@ describe("the Split button", () => {
     // The sweep is what finds it separated.
     expect(await w.session.sweep(w.res, w.res.sites, () => true)).toBe(true);
     expect(w.session.status(w.res, w.res.sites[0]).separated).toBeDefined();
-    // split_executed is for a multicut this session saw succeed, with its
-    // operation id. This cut was made elsewhere: the button only shows it.
+    // This path writes split_executed only for a multicut this session saw
+    // succeed, with its operation id. This cut was made elsewhere: split()
+    // only shows it. Recording it is recordFound, on its own button.
     expect(await w.session.split(w.res, w.res.sites[0])).toBe("separated");
     expect(w.store.postRow).not.toHaveBeenCalled();
     expect(w.shown).toEqual([NEW_A, NEW_B]);
@@ -993,6 +994,278 @@ describe("the Split button", () => {
     for (const sv of w.roots.keys()) w.roots.set(sv, ROOT); // an undo
     expect(await w.session.split(w.res, w.res.sites[0])).toBe("armed");
     expect(w.posted).toHaveLength(0);
+  });
+});
+
+describe("recording a site found already separated", () => {
+  const executedRow = (
+    id: number,
+    site: string,
+    created: number,
+    tag = "split_executed",
+    more = ";op=812345",
+  ) => ({
+    id,
+    tag,
+    tag2: `src=split_720575941234567890_20261201_101500;site=${site};ctr=1,2,3;cell=${ROOT}${more}`,
+    created,
+  });
+
+  /** A file whose first site was cut by someone else, and swept. */
+  const found = async (url?: string) => {
+    const w = world(url);
+    w.session.fileOpened(w.res);
+    w.cutSite(0);
+    await w.session.sweep(w.res, w.res.sites, () => true);
+    expect(w.session.status(w.res, w.res.sites[0]).separated).toBeDefined();
+    w.getRoot.mockClear();
+    return w;
+  };
+
+  it("is never written without the click", async () => {
+    const w = await found();
+    await w.session.loadDecisions(true);
+    // Shown, armed (which shows the two cells) and the Split path: no row.
+    await w.session.arm(w.res, w.res.sites[0]);
+    await w.session.split(w.res, w.res.sites[0]);
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.session.status(w.res, w.res.sites[0]).splitRecorded).toBe(false);
+  });
+
+  it("posts split_executed once, marked found=separated, after reading and looking up afresh", async () => {
+    const w = await found();
+    // The cache is young: the click must read CAVE again all the same.
+    await w.session.loadDecisions();
+    expect(w.store.liveQuery).toHaveBeenCalledTimes(1);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe("recorded");
+    expect(w.store.liveQuery).toHaveBeenCalledTimes(2);
+    expect(w.getRoot).toHaveBeenCalledTimes(2); // both sides, again
+    expect(w.posted).toHaveLength(1);
+    const [row] = w.posted;
+    expect(row.tag).toBe("split_executed");
+    // cell= is side A's root today; the root before the cut is not known.
+    expect(row.tag2).toMatch(
+      new RegExp(
+        `;site=${w.res.sites[0].id};.*;cell=${NEW_A};found=separated$`,
+      ),
+    );
+    expect(row.tag2.includes("op=")).toBe(false);
+    expect(candOf(row.tag2)).toBe("");
+    expect(row.pt).toEqual(
+      w.res.sites[0].side_a.point.coordinate_nm.slice(0, 3),
+    );
+    const status = w.session.status(w.res, w.res.sites[0]);
+    expect(status.verdict).toMatchObject({
+      tag: "split_executed",
+      found: "separated",
+    });
+    expect(status.verdict?.op).toBeUndefined();
+    expect(status.splitRecorded).toBe(true);
+    expect(status.posting).toBe(false);
+    // Nothing was put into the multicut tool, and nothing else was touched.
+    expect(w.sinks.size + w.sources.size).toBe(0);
+    // A second click finds the row, even if CAVE does not return it yet.
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "already-recorded",
+    );
+    expect(w.posted).toHaveLength(1);
+    expect(w.messages.join(" ")).toMatch(/already recorded/);
+  });
+
+  it("posts once for two clicks at the same moment", async () => {
+    const w = await found();
+    const first = w.session.recordFound(w.res, w.res.sites[0]);
+    expect(w.session.status(w.res, w.res.sites[0]).posting).toBe(true);
+    const second = w.session.recordFound(w.res, w.res.sites[0]);
+    expect(await second).toBe("not-recorded");
+    expect(await first).toBe("recorded");
+    expect(w.store.postRow).toHaveBeenCalledTimes(1);
+    expect(w.posted[0].tag2).toMatch(/;found=separated$/);
+  });
+
+  it("waits out a read already on its way and reads again", async () => {
+    const w = await found();
+    let release: (rows: unknown[]) => void = () => {};
+    w.store.liveQuery.mockReturnValueOnce(
+      new Promise<unknown[]>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const loading = w.session.loadDecisions(true);
+    const click = w.session.recordFound(w.res, w.res.sites[0]);
+    // That read was asked before the click; someone records the split
+    // while it is in flight, so only the next read shows it.
+    w.store.liveQuery.mockResolvedValueOnce([
+      executedRow(7, w.res.sites[0].id, 500),
+    ]);
+    release([]);
+    await loading;
+    expect(await click).toBe("already-recorded");
+    expect(w.store.liveQuery).toHaveBeenCalledTimes(2);
+    expect(w.store.postRow).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing when the fresh read shows a split already recorded", async () => {
+    const w = await found();
+    // Read once, when nothing was recorded: this is what the row showed.
+    await w.session.loadDecisions(true);
+    expect(w.session.verdict(w.res.src, w.res.sites[0].id)).toBeUndefined();
+    // Since then the reviewer who made the cut recorded it, with its op.
+    w.store.liveQuery.mockResolvedValue([
+      executedRow(7, w.res.sites[0].id, 500),
+    ]);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "already-recorded",
+    );
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.getRoot).not.toHaveBeenCalled();
+    // The row now shows that record instead, operation id and all.
+    expect(w.session.verdict(w.res.src, w.res.sites[0].id)).toMatchObject({
+      tag: "split_executed",
+      op: "812345",
+    });
+    expect(w.messages.join(" ")).toMatch(/already recorded/);
+  });
+
+  it("writes nothing over an executed row that is not the latest, nor a found one", async () => {
+    for (const rows of [
+      // cut and recorded, then a later verdict on top of it
+      (site: string) => [
+        executedRow(7, site, 500),
+        executedRow(8, site, 600, "split_rejected", ""),
+      ],
+      // recorded as found by someone else
+      (site: string) => [
+        executedRow(9, site, 500, "split_executed", ";found=separated"),
+      ],
+    ]) {
+      const w = await found();
+      w.store.liveQuery.mockResolvedValue(rows(w.res.sites[0].id));
+      expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+        "already-recorded",
+      );
+      expect(w.store.postRow).not.toHaveBeenCalled();
+      expect(w.session.status(w.res, w.res.sites[0]).splitRecorded).toBe(true);
+    }
+  });
+
+  it("is not stopped by another site's or another file's executed row", async () => {
+    const w = await found();
+    w.store.liveQuery.mockResolvedValue([
+      executedRow(7, w.res.sites[1].id, 500),
+      {
+        ...executedRow(8, w.res.sites[0].id, 500),
+        tag2: `src=split_720575941234567890_20261130_090000;site=${w.res.sites[0].id};ctr=1,2,3;cell=${ROOT};op=5`,
+      },
+      // A verdict that is not a split: recording the split now replaces it.
+      executedRow(9, w.res.sites[0].id, 400, "split_unsure", ""),
+    ]);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe("recorded");
+    expect(w.posted).toHaveLength(1);
+    expect(w.session.verdict(w.res.src, w.res.sites[0].id)?.found).toBe(
+      "separated",
+    );
+  });
+
+  it("writes nothing when the two sides turn out to be one cell again", async () => {
+    const w = await found();
+    for (const sv of w.roots.keys()) w.roots.set(sv, ROOT); // an undo
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe("joined");
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.getRoot).toHaveBeenCalledTimes(2);
+    expect(w.messages.join(" ")).toMatch(/one cell again/);
+    // The row knows now, and offers the cut again.
+    const status = w.session.status(w.res, w.res.sites[0]);
+    expect(status.separated).toBeUndefined();
+    expect(status.posting).toBe(false);
+  });
+
+  it("writes nothing when the verdicts cannot be read, or a side not looked up", async () => {
+    const w = await found();
+    w.store.liveQuery.mockRejectedValueOnce(new Error("CAVE is down"));
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "not-recorded",
+    );
+    expect(w.getRoot).not.toHaveBeenCalled();
+    expect(w.messages.join(" ")).toMatch(/could not read the decisions/);
+    w.roots.delete(w.res.sites[0].side_b.point.supervoxel_id);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "not-recorded",
+    );
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.session.status(w.res, w.res.sites[0]).posting).toBe(false);
+  });
+
+  it("refuses while this site's cut is being submitted", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    const cut = w.submit();
+    // The server has made the cut but its answer is not here yet: the two
+    // sides already look separated to anyone who asks.
+    w.cutSite(0);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "not-recorded",
+    );
+    expect(w.store.liveQuery).not.toHaveBeenCalled();
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.messages.join(" ")).toMatch(/being submitted/);
+    await cut.succeed();
+    // One row, the cut's own, with its operation id and no marker.
+    expect(w.posted).toHaveLength(1);
+    expect(w.posted[0].tag2).toMatch(/;op=812345$/);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "already-recorded",
+    );
+    expect(w.posted).toHaveLength(1);
+  });
+
+  it("refuses while a cut made here is still to be recorded, and leaves it its operation id", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    w.cutSite(0);
+    w.store.postRow.mockRejectedValueOnce(new Error("CAVE is down"));
+    await w.complete({});
+    expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(true);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "not-recorded",
+    );
+    expect(w.store.liveQuery).not.toHaveBeenCalled();
+    expect(w.posted).toHaveLength(0);
+    expect(w.messages.join(" ")).toMatch(/still to be recorded/);
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("recorded");
+    expect(w.posted.map((r) => r.tag2.replace(/^.*;cell=\d+/, ""))).toEqual([
+      ";op=812345",
+    ]);
+  });
+
+  it("writes nothing where a verdict may not be written", async () => {
+    const w = await found(NOT_ALLOWED);
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe(
+      "not-recorded",
+    );
+    const v = await found();
+    const other = { ...v.res, dataset: "wclee_aedes_brain" };
+    expect(await v.session.recordFound(other, other.sites[0])).toBe(
+      "not-recorded",
+    );
+    for (const x of [w, v]) {
+      expect(x.store.liveQuery).not.toHaveBeenCalled();
+      expect(x.store.postRow).not.toHaveBeenCalled();
+      expect(x.getRoot).not.toHaveBeenCalled();
+    }
+  });
+
+  it("clears a pre-fill left on the site once it is recorded", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    expect(w.sinks.size).toBe(3);
+    w.cutSite(0); // by someone else, while the points sat in the tool
+    expect(await w.session.recordFound(w.res, w.res.sites[0])).toBe("recorded");
+    expect(w.sinks.size + w.sources.size).toBe(0);
+    expect(w.session.status(w.res, w.res.sites[0]).armed).toBe(false);
   });
 });
 

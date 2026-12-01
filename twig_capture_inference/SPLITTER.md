@@ -2,7 +2,7 @@
 
 Branch `splitter` (viewer: htem/neuroglancer-tc, python: htem/twigcapture).
 Written 2026-11-30. Status: viewer side implemented the same day (tab
-v0.1), tested with unit tests only; see section 5 for what differs from this
+v0.2), tested with unit tests only; see section 5 for what differs from this
 design and what has not been checked against a live server. Python side: no
 result writer yet.
 
@@ -185,6 +185,22 @@ all sites of all neurons (file index, site id, score, xyz, smaller-side
 size, cut area, stage A rank), following `candidates.json.gz`. It would feed
 an all-neurons list with one fetch.
 
+### 1.7 What comes back: verdict rows
+
+The other half of the contract is what the pane writes for python to read:
+rows in `twig_capture_decisions`, specified in 2.6 and read as in 2.7. In
+short, per site (`src` + `site`), latest row wins:
+
+| `tag` | `tag2` ends with | meaning for training |
+|---|---|---|
+| `split_executed` | `;op=<id>` | Positive. The cut was made from the pane by this reviewer; `cell=` is the root before it. |
+| `split_executed` | neither `op=` nor `found=` | Positive, made from the pane; the server returned no operation id. |
+| `split_executed` | `;found=separated` | Positive **of unknown operation**: the reviewer found the two sides already separate and recorded it. The cut may have been made by anyone; never `op=`, and `cell=` is a root from after the cut. |
+| `split_rejected` | | Negative: one cell here. |
+| `split_unsure` | | Neither. |
+
+No split row ever carries `cand=`.
+
 ---
 
 ## 2. Pane design
@@ -257,7 +273,8 @@ A row is one line:
 - status: the latest verdict, or "already separated", or "..." while a post
   is pending;
 - buttons **Split**, **Not a split**, **Unsure**. Hidden when decisions are
-  not allowed for the layer.
+  not allowed for the layer. On a site found already separated with no
+  split recorded, the first button reads **Record split** (2.5, 2.6).
 
 Everything else (L2 id, generator numbers, both mask orders) goes in the
 row's tooltip.
@@ -394,10 +411,29 @@ The decision in steps 1 to 4 is a pure function, `splitOutcome`, so it is
 tested without a server. If `/split` returns no `operation_id` the row is
 still recorded, without `op=`, and a message says so.
 
-A site found already separated with no verdict (a cut made before a reload,
-or by someone else) is shown as "already separated" and **gets no row**:
-`split_executed` is written only for a multicut this session saw succeed.
-See question 8.
+A site found already separated (a cut made before a reload, or by someone
+else) is shown as "already separated". Nothing is recorded for it by
+itself: the automatic record above is only for a multicut this session saw
+succeed. The reviewer **can** record it, with the row's **Record split**
+button (question 8, decided). That click, and nothing else, runs
+`TwigSplitterSession.recordFound`:
+
+1. Refuse while this site's cut is being submitted (`multicutSubmitting`
+   with the site armed), and while the session holds a cut of its own for
+   the site whose record has not gone through. That one has an operation
+   id and is retried by the same button through `split()`.
+2. Read the split verdicts from CAVE again: a read started after the click,
+   not the 30 s cache and not a read that was already in flight. If the
+   site has a `split_executed` row, **the latest or an earlier one, with or
+   without `found=`**, write nothing and show that row. If the read fails,
+   write nothing.
+3. Look up both representative supervoxels again (two lookups). Write
+   nothing unless both resolve and their roots still differ; if they are
+   equal the row redraws as uncut.
+4. Check 1 and 2 once more against what arrived meanwhile, then post one
+   `split_executed` row with `;found=separated` and no `op=` (2.6).
+
+A second click while the first is still checking or posting does nothing.
 
 ### 2.6 Verdicts and the rows written
 
@@ -405,7 +441,8 @@ Table `twig_capture_decisions`, schema `bound_2tag`, append-only.
 
 | button | `tag` | when |
 |---|---|---|
-| Split | `split_executed` | After a finished multicut separated the two sides (2.5). |
+| Split | `split_executed` | After a finished multicut separated the two sides (2.5). Automatic. |
+| Record split, on a site found already separated | `split_executed` with `found=separated` | On click, after the checks of 2.5. Never automatic. |
 | Not a split | `split_rejected` | On click, if the site is still uncut. |
 | Unsure | `split_unsure` | On click, if the site is still uncut. |
 
@@ -420,21 +457,33 @@ Every row:
 
 - `pt` = `side_a.point.coordinate_nm`, `pt2` = `side_b.point.coordinate_nm`,
   in nm.
-- `tag2` = `src=<file stem>;site=<site id>;ctr=<x,y,z>;cell=<root>[;op=<id>]`
+- `tag2` = `src=<file stem>;site=<site id>;ctr=<x,y,z>;cell=<root>[;op=<id>][;found=separated]`
   - `src`: file name without `.json`.
   - `ctr`: `center_nm` on the decision grid of the datastack, from the
     existing `ctrVoxels` (to be exported), so CRANTb and FANC get their own
     grids.
-  - `cell`: root of the reviewed cell at review time. For `split_executed`
-    it is the root **before** the cut; otherwise today's root of side A.
+  - `cell`: root of the reviewed cell at review time. For a
+    `split_executed` row of a cut made here it is the root **before** the
+    cut; otherwise today's root of side A. On a `found=separated` row that
+    is side A's root **after** the cut: the root before it is not known.
   - `op`: only on `split_executed`, when the server returned one.
+  - `found=separated`: only on `split_executed`, and never together with
+    `op=`. The reviewer found the two sides already on different roots and
+    recorded that. The cut was **not** made from this pane: who made it,
+    when, with which points and by which operation are unknown, and the row
+    is attributed to the reviewer who recorded it, not to whoever cut. A
+    `split_executed` row **without** `found=` is a cut this pane saw
+    succeed (with `op=` unless the server returned none). `separated` is
+    the only value; a reader ignores a value it does not know.
   - **No `cand=`.** The merge pane keys rows on `cand=` and skips rows
     without it, so it never sees these, including in deployed viewers.
 
-Example:
+Examples, a cut made here and a site found already separated:
 `src=split_720575941234567890_20261201_101500;site=76561197960265728-76561197960265999;ctr=51234,20111,3050;cell=720575941234567890;op=812345`
+`src=split_720575941234567890_20261201_101500;site=76561197960265728-76561197960265999;ctr=51234,20111,3050;cell=720575941234567901;found=separated`
 
-The builder refuses a `src` or `site` containing `;` or `=`. The writer
+The builder refuses a `src` or `site` containing `;` or `=`, `found=` beside
+an `op=`, and `found=` on any tag but `split_executed`. The writer
 refuses when `decisionsAllowed(urls)` is false, when there is no CAVE token
 (it never opens a login), and when the file's `dataset` is missing or
 disagrees with the layer's datastack. Hiding the buttons is a courtesy; the
@@ -467,6 +516,15 @@ store.liveQuery(DECISIONS_TABLE, new Date().toISOString(),
   clearing when another file is opened.
 - **Latest wins**, by `created`, ties broken by `id`: the same rule as merge
   verdicts. Python must apply the same rule when building training sets.
+  `found=` plays no part in it: rows with and without the marker are
+  ordered alike, and the winning row keeps its own `op` or `found`.
+- **Python, training:** treat a `split_executed` row with `found=separated`
+  as a positive of unknown operation. The site is a real split, but the cut
+  may have been made by anyone, at any time and with any points; there is
+  no `op=` to join on, and `cell=` is a root from after the cut.
+- Beside the latest verdict per site, the session keeps the set of sites
+  that have any `split_executed` row (`executedSplitKeys`), from the same
+  rows. That set is what "Record split" on a found site is checked against.
 - "relation does not exist" (a table never written to) means no rows, not an
   error.
 - The result is cached on the session per server and datastack. It is
@@ -505,7 +563,8 @@ family ever passes about 50,000 rows, add a server-side filter on `src`.
 | Show the pane | 1 (`index.json`) |
 | Open a file | 1 file, 1 decision query (cached), 1 proofread query, up to 200 `getRoot` (8 at a time) |
 | Click a row | 2 to 18 `getRoot` |
-| Record a verdict | 0 to 1 `getRoot`, 1 POST |
+| Record a verdict | 2 `getRoot`, 1 POST |
+| Record split on a site found already separated | 1 decision query (forced), 2 `getRoot`, 1 POST |
 | Finished multicut | 2 `getRoot`, 1 POST |
 
 Rendering follows the merge tab: full rebuild with the scroll position kept,
@@ -630,19 +689,20 @@ response, never by a live split:
 6. The type of `created` in a `liveQuery` row (number or ISO string). The
    fold accepts both.
 
-For the user:
+For the user (both decided by the user, 2026-11-30):
 
-7. Split is recorded automatically once the multicut has separated the two
-   sides (2.5), and the Split button arms the cut and retries a failed
-   record. The alternative is a second, explicit click after the cut.
-8. A site found already separated: record it as `split_executed` without
-   `op=`, or offer no record there? **Currently: no record** (changed after
-   review, 2026-11-30). The first version recorded it on one click, from a
-   verdict cache that can be 30 s old or empty, so the op-less row could
-   replace a genuine row with `op=` under latest-wins, and it contradicted
-   the rule that Split is recorded after the multicut succeeded. If such
-   rows are wanted, they need their own marker in `tag2` and a fresh read
-   of the verdicts before the post.
+7. **Decided: keep as built.** Split is recorded automatically once the
+   multicut has separated the two sides (2.5), and the Split button arms
+   the cut and retries a failed record. The alternative, a second explicit
+   click after the cut, was not chosen.
+8. **Decided: yes, it can be recorded.** A site found already separated can
+   be recorded as `split_executed` without `op=`. The first version did
+   this on one click from a verdict cache that can be 30 s old or empty, so
+   the op-less row could duplicate or replace a genuine row with `op=`
+   under latest-wins, and nothing told it from a cut made here; a review
+   removed it. It is back in a safe form: an explicit **Record split**
+   button, a fresh read of the verdicts and a fresh lookup of both sides
+   before the post, and the marker `;found=separated` in `tag2` (2.5, 2.6).
 
 ---
 
@@ -659,10 +719,10 @@ Under `src/layer/segmentation/` unless stated.
 |---|---|
 | `twig_splitter_result.ts` | Types, the parser, `splitCatalogEntries`, `filterAndSortSites`. |
 | `twig_splitter_fixture.ts` | A hand-written result file and index, as text. For tests and for step 9. |
-| `twig_splitter_decisions.ts` | Tags, tag2 builder and parser, `foldSplitRows`, `fetchSplitDecisions`, `postSplitDecision`, `splitWriteRefusal`. |
+| `twig_splitter_decisions.ts` | Tags, tag2 builder and parser (with `found=separated`), `foldSplitRows`, `executedSplitKeys`, `fetchSplitRows`, `fetchSplitDecisions`, `postSplitDecision`, `splitWriteRefusal`. |
 | `twig_splitter_state.ts` | `TwigSplitterState`, layer key `twigSplitter`. |
 | `twig_splitter_prefill.ts` | `planPrefill`, `applyPrefill`, `holdsPrefill`, `completionConcerns`, `splitOutcome`, structural graphene types. |
-| `twig_splitter_session.ts` | `TwigSplitterSession` (`layer.twigSplitterSession`). |
+| `twig_splitter_session.ts` | `TwigSplitterSession` (`layer.twigSplitterSession`), with `recordFound`. |
 | `twig_splitter_tab.ts` | `TwigSplitterTab`, version footer. |
 | `twig_catalog.ts`, `twig_layer.ts`, `twig_pool.ts` | Extracted from the merge tab, which now calls them. |
 | `twig_capture_decisions.ts` | `DECISIONS_TABLE`, `ctrVoxels` exported, `DecisionStore.postRow`. |
@@ -687,13 +747,24 @@ jsdom. Neither was in the plan; they stand in for step 9 until it is done.
    submitted points include both representative supervoxels of the armed
    site. Otherwise a merge elsewhere on the cell, followed by the cut,
    would leave the cut unrecorded.
-4. **No site is recorded after the fact.** The first version recorded a
-   site found already separated, without `op=`; that was removed after
-   review (question 8).
-5. **On a site that is already cut** all three buttons are disabled, as the
-   merge tab disables "Not a merge" on a joined candidate. The Split button
-   reads "Record split" only for a cut made from this pane whose record did
-   not reach CAVE; it then posts the row again with the operation id kept.
+4. **A site found already separated is recorded only on its own click**
+   (question 8, decided): `recordFound`, with the checks of 2.5 and the
+   `found=separated` marker of 2.6. The first version recorded such a site
+   from the Split path, unmarked and from cached verdicts; a review removed
+   that, and it has not come back: `split()` still records nothing for a
+   cut it did not see. The check against existing rows is wider than the
+   latest verdict: any `split_executed` row for the site stops it, so a
+   found row cannot sit on top of an executed row that a later verdict
+   covered. A found row **can** follow a `split_rejected` or `split_unsure`
+   row, and then wins under latest-wins: the site is two cells today.
+5. **On a site that is already cut** "Not a split" and "Unsure" are
+   disabled, as the merge tab disables "Not a merge" on a joined candidate.
+   The first button reads "Record split" in two cases, which write
+   different rows: a cut made from this pane whose record did not reach
+   CAVE (posted again with the operation id kept), and a site found already
+   separated with no split recorded (`found=separated`, no `op=`).
+   Otherwise it reads "Split" and is disabled. While the checks of a found
+   record run, the row shows "…" as it does during a post.
 6. **`catalogUrl` in the link** is set while a file is open and cleared
    otherwise. Connecting to another directory closes the open file.
 7. **Parser**: a missing `contract` reads as 1 and a newer one is rejected;
@@ -760,6 +831,14 @@ row was made during development.
     its source; if a deployment returned fewer roots, a real cut would be
     left unrecorded with the message "already separate cells before that
     cut".
+
+12. **"Record split" on a site found already separated.** The whole path
+    against a real table: that the forced `liveQuery` returns a row another
+    reviewer posted seconds before (the check against duplicates is only
+    as fresh as that read; two reviewers clicking within the same second
+    can still both post, and latest-wins then picks one of two equivalent
+    rows), and that CAVE accepts a `tag2` ending in `;found=separated`.
+    Tested against stand-ins only.
 
 A fixture for step 9 is `SPLIT_FIXTURE_TEXT` in `twig_splitter_fixture.ts`.
 Its ids are invented, so it shows the list and navigation but resolves no

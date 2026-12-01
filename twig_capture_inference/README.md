@@ -197,6 +197,10 @@ there are no published split results yet, so its URL box starts empty.
    When your cut separates the two sides, it is recorded as a split, with
    its operation id.
 5. If it is not a false merge, press **Not a split**, or **Unsure**.
+6. A site that is already two cells (cut before, by you or anyone) says
+   "already separated". **Record split** on that row records it as a split
+   found already separated, without an operation id. Nothing is recorded
+   for such a site unless you press it.
 
 Verdicts go to the same CAVE table as merge verdicts
 (`twig_capture_decisions`), under their own tags (`split_executed`,

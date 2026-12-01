@@ -28,8 +28,10 @@
  * THIS TAB NEVER EDITS THE SEGMENTATION. The cut goes through Neuroglancer's
  * multicut code and is confirmed there (Submit, or Enter). When that cut
  * separates the two sides, the session records split_executed with the
- * operation id. Verdicts are rows in the CAVE table twig_capture_decisions,
- * in a tag family the merge pane never reads.
+ * operation id. A site found already separated, by an edit not made here,
+ * can be recorded with its own button; that row is marked found=separated
+ * and has no operation id. Verdicts are rows in the CAVE table
+ * twig_capture_decisions, in a tag family the merge pane never reads.
  *
  * The tab holds only controls and rows. It is disposed whenever the panel
  * hides, so everything that must survive (the armed site, the listener for
@@ -86,8 +88,9 @@ import { Tab } from "#src/widget/tab_view.js";
  *
  * v0.1 (2026-11-30): first version. Catalog of split results, site list
  * with filters, pre-fill of the multicut tool, verdicts in CAVE.
+ * v0.2 (2026-11-30): "Record split" on a site found already separated.
  */
-const TWIG_SPLITTER_VERSION = "v0.1";
+const TWIG_SPLITTER_VERSION = "v0.2";
 const TWIG_SPLITTER_DATE = "20261130";
 
 /**
@@ -179,6 +182,7 @@ function siteTooltip(site: SplitSite, status: SiteStatus): string {
   if (v !== undefined) {
     lines.push(
       `recorded: ${SPLIT_VERDICT_LABELS[v.tag]}` +
+        (v.found ? ", found already separated (not cut from this pane)" : "") +
         (v.cell ? `, cell ${v.cell}` : "") +
         (v.op ? `, operation ${v.op}` : ""),
     );
@@ -1041,7 +1045,10 @@ export class TwigSplitterTab extends Tab {
     } else if (status.verdict !== undefined) {
       add(
         SPLIT_VERDICT_LABELS[status.verdict.tag],
-        "The latest verdict recorded in CAVE.",
+        status.verdict.found
+          ? "The latest verdict recorded in CAVE: the site was found " +
+              "already separated, not cut from this pane."
+          : "The latest verdict recorded in CAVE.",
         "neuroglancer-twig-capture-tag",
         `neuroglancer-twig-splitter-verdict-${status.verdict.tag}`,
       );
@@ -1049,7 +1056,8 @@ export class TwigSplitterTab extends Tab {
       add(
         "already separated",
         "The two sides are different cells today, by an edit not made " +
-          "from this pane. Nothing is recorded for it.",
+          "from this pane. Nothing is recorded for it unless you press " +
+          "Record split.",
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-verdict-split_executed",
       );
@@ -1086,27 +1094,40 @@ export class TwigSplitterTab extends Tab {
     if (allowed) {
       const actions = document.createElement("div");
       actions.classList.add("neuroglancer-twig-capture-actions");
-      // "Record split" only for a cut made from this pane whose record did
-      // not go through: its operation id is still held. A site found
-      // already separated was cut by an edit this pane did not see; it is
-      // shown as such and nothing is recorded for it.
+      // "Record split" in two cases, and they write different rows:
+      //   - a cut made from this pane whose record did not go through: its
+      //     operation id is still held, and the row carries it;
+      //   - a site FOUND already separated, by an edit this pane did not
+      //     see, with no split recorded for it: the reviewer may record
+      //     that, as a row marked found=separated and without op=. Only on
+      //     this click, never by itself; the session checks it all again.
       const record = status.unrecorded;
+      const found =
+        !record && status.separated !== undefined && !status.splitRecorded;
       const split = this.button(
-        status.posting ? "…" : record ? "Record split" : "Split",
+        status.posting ? "…" : record || found ? "Record split" : "Split",
         record
           ? "Record in CAVE the cut you made here, with its operation id. " +
               "Nothing in the segmentation changes."
-          : executed
-            ? "This split is already recorded."
-            : status.separated !== undefined
-              ? "The two sides are already separate cells, so there is " +
-                "nothing to cut. Click the row to see them."
-              : "Go there and put the two sides into the multicut tool. " +
-                "Nothing is cut until you submit it there; a cut that " +
-                "separates the two sides is then recorded as a split.",
-        () => void this.goTo(result, site, true),
+          : found
+            ? "The two sides are already separate cells, by an edit not " +
+              "made from this pane. Record that in CAVE as a split found " +
+              "already separated (no operation id), attributed to you. " +
+              "Nothing in the segmentation changes."
+            : executed
+              ? "This split is already recorded."
+              : status.separated !== undefined
+                ? "The two sides are already separate cells and a split " +
+                  "was recorded for this site before, so there is nothing " +
+                  "to cut or record. Click the row to see them."
+                : "Go there and put the two sides into the multicut tool. " +
+                  "Nothing is cut until you submit it there; a cut that " +
+                  "separates the two sides is then recorded as a split.",
+        found
+          ? () => void this.session.recordFound(result, site)
+          : () => void this.goTo(result, site, true),
       );
-      split.disabled = status.posting || (cut && !record);
+      split.disabled = status.posting || (cut && !record && !found);
       actions.appendChild(split);
       for (const [verdict, label, help] of [
         ["split_rejected", "Not a split", "Record that this is one cell here."],

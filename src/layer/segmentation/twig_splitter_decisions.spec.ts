@@ -17,10 +17,12 @@ import {
 } from "#src/layer/segmentation/twig_capture_decisions.js";
 import type { SplitDecision } from "#src/layer/segmentation/twig_splitter_decisions.js";
 import {
+  FOUND_SEPARATED,
   SPLIT_QUERY_FRAGMENT,
   SPLIT_TAGS,
   buildSplitTag2,
   createdMs,
+  executedSplitKeys,
   fetchSplitDecisions,
   foldSplitRows,
   isSplitTag,
@@ -77,6 +79,53 @@ describe("split tag2", () => {
     }
   });
 
+  it("round-trips a site found already separated: found=, and no op=", () => {
+    const tag2 = buildSplitTag2({
+      src: SRC,
+      site: SITE,
+      centerNm: CENTER,
+      datastack: "brain_and_nerve_cord",
+      cell: CELL,
+      found: FOUND_SEPARATED,
+    });
+    expect(tag2).toBe(
+      `src=${SRC};site=${SITE};ctr=51234,20111,3050;cell=${CELL};found=separated`,
+    );
+    expect(parseSplitTag2(tag2)).toEqual({
+      src: SRC,
+      site: SITE,
+      ctr: "51234,20111,3050",
+      cell: CELL,
+      found: "separated",
+    });
+    expect(tag2.includes("op=")).toBe(false);
+    expect(candOf(tag2)).toBe("");
+    // A row without the marker reads back without it.
+    expect(
+      parseSplitTag2(`src=${SRC};site=${SITE};ctr=1,2,3;cell=${CELL};op=5`),
+    ).not.toHaveProperty("found");
+  });
+
+  it("refuses found= beside an operation id, and a marker it does not know", () => {
+    const args = { src: SRC, site: SITE, centerNm: CENTER, cell: CELL };
+    expect(() =>
+      buildSplitTag2({ ...args, op: "812345", found: FOUND_SEPARATED }),
+    ).toThrow(/no operation id/);
+    expect(() =>
+      buildSplitTag2({ ...args, found: "elsewhere" as never }),
+    ).toThrow(/found/);
+    // An empty op is no op, as everywhere else.
+    expect(buildSplitTag2({ ...args, op: "", found: FOUND_SEPARATED })).toMatch(
+      /;found=separated$/,
+    );
+  });
+
+  it("reads a found= it does not know as no marker, and the row all the same", () => {
+    expect(
+      parseSplitTag2(`src=${SRC};site=${SITE};ctr=1,2,3;cell=${CELL};found=x`),
+    ).toEqual({ src: SRC, site: SITE, ctr: "1,2,3", cell: CELL });
+  });
+
   it("writes ctr on each datastack's own grid", () => {
     const ctr = (datastack?: string) =>
       parseSplitTag2(
@@ -122,7 +171,11 @@ describe("split tag2", () => {
   });
 
   it("never carries cand=, which is what hides it from the merge pane", () => {
-    for (const op of [undefined, "5"]) {
+    for (const [op, found] of [
+      [undefined, undefined],
+      ["5", undefined],
+      [undefined, FOUND_SEPARATED],
+    ] as const) {
       for (const datastack of [undefined, "kronauer_ant"]) {
         const tag2 = buildSplitTag2({
           src: SRC,
@@ -131,6 +184,7 @@ describe("split tag2", () => {
           datastack,
           cell: CELL,
           op,
+          found,
         });
         expect(candOf(tag2)).toBe("");
       }
@@ -248,6 +302,67 @@ describe("foldSplitRows", () => {
     });
   });
 
+  it("reads rows with and without found=, under the same latest-wins rule", () => {
+    const found = `${tag2For(SRC, SITE)};found=separated`;
+    const cut = tag2For(SRC, SITE, "812345");
+    // The marker changes nothing about which row wins: created, then id.
+    const early = row(1, "split_executed", 100, found);
+    const late = row(2, "split_executed", 200, cut);
+    for (const rows of [
+      [early, late],
+      [late, early],
+    ]) {
+      const d = only(rows) as SplitDecision;
+      expect(d.op).toBe("812345");
+      expect(d).not.toHaveProperty("found");
+    }
+    const d = only([
+      row(3, "split_rejected", 100),
+      row(4, "split_executed", 200, found),
+    ]) as SplitDecision;
+    expect(d).toEqual({
+      id: 4,
+      tag: "split_executed",
+      src: SRC,
+      site: SITE,
+      cell: CELL,
+      found: "separated",
+      tag2: found,
+      created: 200,
+    });
+    // A tie in created goes to the higher id, marker or not.
+    expect(
+      only([
+        row(8, "split_executed", 100, found),
+        row(7, "split_executed", 100, cut),
+      ])?.found,
+    ).toBe("separated");
+    // The marker belongs to split_executed; on another tag it is not read.
+    expect(only([row(5, "split_rejected", 100, found)])).not.toHaveProperty(
+      "found",
+    );
+  });
+
+  it("knows the sites that have an executed row, latest or not", () => {
+    const other = "76561197960270000-76561197960270007";
+    const keys = executedSplitKeys([
+      // executed, then a later verdict: still a site with an executed row
+      row(1, "split_executed", 100, tag2For(SRC, SITE, "812345")),
+      row(2, "split_rejected", 200),
+      // never executed
+      row(3, "split_unsure", 100, tag2For(SRC, other)),
+      // a found row counts as one
+      row(4, "split_executed", 100, `${tag2For(SRC, "1-2")};found=separated`),
+      // not split rows
+      row(5, "split_executed", 100, `src=${SRC};site=3-4;cand=99`),
+      row(6, "merge", 100, "src=1_x;cand=9;ctr=1,2,3"),
+      null as unknown as { [k: string]: unknown },
+    ]);
+    expect([...keys].sort()).toEqual(
+      [splitKey(SRC, SITE), splitKey(SRC, "1-2")].sort(),
+    );
+  });
+
   it("skips merge rows, rows without site=, and other tags", () => {
     const out = foldSplitRows([
       // merge-family rows
@@ -315,6 +430,13 @@ const MIXED_ROWS = [
     tag: "split_rejected",
     tag2: tag2For(SRC, "76561197960270000-76561197960270007"),
     created: 1300,
+    pt_root_id: CELL,
+  },
+  {
+    id: 5,
+    tag: "split_executed",
+    tag2: `${tag2For(SRC, "76561197960280000-76561197960280003")};found=separated`,
+    created: 1400,
     pt_root_id: CELL,
   },
 ];
@@ -397,10 +519,15 @@ describe("two families in one table", () => {
       [
         splitKey(SRC, SITE),
         splitKey(SRC, "76561197960270000-76561197960270007"),
+        splitKey(SRC, "76561197960280000-76561197960280003"),
       ].sort(),
     );
     for (const row of found.values()) expect(isSplitTag(row.tag)).toBe(true);
     expect(found.get(splitKey(SRC, SITE))?.op).toBe("812345");
+    expect(found.get(splitKey(SRC, SITE))).not.toHaveProperty("found");
+    expect(
+      found.get(splitKey(SRC, "76561197960280000-76561197960280003")),
+    ).toMatchObject({ tag: "split_executed", found: "separated" });
     // One query, filtered on the tag family by the server.
     const queries = calls.filter((c) => c.url.includes("/query"));
     expect(queries).toHaveLength(1);
@@ -527,6 +654,18 @@ describe("posting a split verdict", () => {
     await expect(
       postSplitDecision(store, { ...args, verdict: "merge" as never }),
     ).rejects.toThrow(/not a split verdict/);
+    // found= is for split_executed, and never beside an operation id.
+    await expect(
+      postSplitDecision(store, { ...args, found: FOUND_SEPARATED }),
+    ).rejects.toThrow(/found=/);
+    await expect(
+      postSplitDecision(store, {
+        ...args,
+        verdict: "split_executed",
+        op: "5",
+        found: FOUND_SEPARATED,
+      }),
+    ).rejects.toThrow(/no operation id/);
     await expect(
       postSplitDecision(store, { ...args, cell: "not-a-root" }),
     ).rejects.toThrow(/cell/);
@@ -555,5 +694,36 @@ describe("posting a split verdict", () => {
       tag: "split_executed",
       tag2: `src=${SRC};site=${SITE};ctr=51234,20111,3267;cell=${CELL}`,
     });
+  });
+
+  it("records a site found already separated with found=, and no op= or cand=", async () => {
+    const postRow = vi.fn(async () => 11);
+    const row = await postSplitDecision(
+      { postRow, datastack: "brain_and_nerve_cord" },
+      {
+        src: SRC,
+        site,
+        verdict: "split_executed",
+        cell: CELL,
+        found: FOUND_SEPARATED,
+      },
+    );
+    const tag2 = `src=${SRC};site=${SITE};ctr=51234,20111,3050;cell=${CELL};found=separated`;
+    expect(postRow).toHaveBeenCalledTimes(1);
+    expect(postRow).toHaveBeenCalledWith({
+      pt: [409840.0, 160880.0, 137227.5],
+      pt2: [409936.0, 160912.0, 137272.5],
+      tag: "split_executed",
+      tag2,
+    });
+    expect(row).toMatchObject({ id: 11, found: "separated", tag2 });
+    expect(row.op).toBeUndefined();
+    expect(candOf(tag2)).toBe("");
+    // It reads back as the same verdict, marker included.
+    expect(
+      foldSplitRows([{ id: 11, tag: "split_executed", tag2, created: 1 }]).get(
+        splitKey(SRC, SITE),
+      ),
+    ).toMatchObject({ tag: "split_executed", found: "separated" });
   });
 });

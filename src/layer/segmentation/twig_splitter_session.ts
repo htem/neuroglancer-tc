@@ -54,10 +54,14 @@ import {
 import { runPool } from "#src/layer/segmentation/twig_pool.js";
 import type {
   SplitDecision,
+  SplitFound,
   SplitVerdict,
 } from "#src/layer/segmentation/twig_splitter_decisions.js";
 import {
-  fetchSplitDecisions,
+  FOUND_SEPARATED,
+  executedSplitKeys,
+  fetchSplitRows,
+  foldSplitRows,
   laterSplitDecision,
   postSplitDecision,
   splitKey,
@@ -115,6 +119,17 @@ export type ArmOutcome =
   /** A later click took over while this one was still looking things up. */
   | "superseded";
 
+/** What recording a site found already separated came to. */
+export type FoundOutcome =
+  /** One split_executed row with found=separated was written. */
+  | "recorded"
+  /** The site already has a split_executed row; nothing was written. */
+  | "already-recorded"
+  /** The two sides are one cell again; nothing was written. */
+  | "joined"
+  /** Refused, or a read, a lookup or the post failed; nothing was written. */
+  | "not-recorded";
+
 interface Armed extends ArmedSite {
   result: SplitResult;
   target: SplitSite;
@@ -125,7 +140,12 @@ interface Armed extends ArmedSite {
 /** What a row shows about its site, beyond what the file says. */
 export interface SiteStatus {
   verdict: SplitDecision | undefined;
-  /** A post for this site is in flight. */
+  /**
+   * The site has a split_executed row, the latest or an earlier one. A
+   * site found already separated can then not be recorded again.
+   */
+  splitRecorded: boolean;
+  /** A post for this site is in flight, or the checks before one. */
   posting: boolean;
   /** The two sides are on different roots today. */
   separated: { rootA: bigint; rootB: bigint } | undefined;
@@ -155,10 +175,19 @@ export class TwigSplitterSession extends RefCounted {
   private decisionsFor = "";
   private decisions = new Map<string, SplitDecision>();
   private decisionsAt = 0;
-  private decisionsLoading: Promise<void> | undefined;
+  private decisionsLoading: Promise<boolean> | undefined;
+  /**
+   * The sites with a split_executed row at the last read, latest or not:
+   * see executedSplitKeys.
+   */
+  private executed = new Set<string>();
+  /** The sites this session posted split_executed for. Never dropped. */
+  private ownExecuted = new Set<string>();
   /** This session's own posts, with when each was made (local clock). */
   private ownPosts: { at: number; row: SplitDecision }[] = [];
   private posting = new Set<string>();
+  /** Sites whose "found already separated" record is being checked. */
+  private recording = new Set<string>();
   /**
    * Cuts made from this pane whose split_executed row failed to post. Kept
    * with the operation id, which cannot be recovered later; the row's Split
@@ -355,6 +384,8 @@ export class TwigSplitterSession extends RefCounted {
       this.decisions = new Map();
       this.decisionsAt = 0;
       this.decisionsLoading = undefined;
+      this.executed = new Set();
+      this.ownExecuted = new Set();
       this.ownPosts = [];
     }
     return this.decisionStore;
@@ -371,17 +402,29 @@ export class TwigSplitterSession extends RefCounted {
    * when forced by the reload button.
    */
   async loadDecisions(force = false): Promise<void> {
-    if (!this.decisionsAllowed()) return;
+    await this.readDecisions(force);
+  }
+
+  /**
+   * loadDecisions, saying whether the cache now holds what CAVE answered
+   * (or, unforced, is still young enough). False when decisions are not
+   * allowed, the read failed, or the layer changed datastack meanwhile.
+   */
+  private async readDecisions(force: boolean): Promise<boolean> {
+    if (!this.decisionsAllowed()) return false;
     const store = this.store();
-    if (store === undefined) return;
-    if (!force && Date.now() - this.decisionsAt < DECISIONS_MAX_AGE_MS) return;
+    if (store === undefined) return false;
+    if (!force && Date.now() - this.decisionsAt < DECISIONS_MAX_AGE_MS) {
+      return true;
+    }
     if (this.decisionsLoading !== undefined) return this.decisionsLoading;
     const key = this.decisionsFor;
     const started = Date.now();
     const loading = (async () => {
       try {
-        const found = await fetchSplitDecisions(store);
-        if (this.decisionsFor !== key || this.wasDisposed) return;
+        const rows = await fetchSplitRows(store);
+        if (this.decisionsFor !== key || this.wasDisposed) return false;
+        const found = foldSplitRows(rows);
         // A verdict posted while the query was in flight may not be in its
         // answer. Fold those back in; older ones are in the answer already.
         this.ownPosts = this.ownPosts.filter((p) => p.at >= started);
@@ -390,20 +433,42 @@ export class TwigSplitterSession extends RefCounted {
           found.set(k, laterSplitDecision(found.get(k), row));
         }
         this.decisions = found;
+        this.executed = executedSplitKeys(rows);
         this.decisionsAt = Date.now();
         this.changed.dispatch();
+        return true;
       } catch (e) {
         // Reported, never fatal: the table is a record of review, not a
         // prerequisite for looking at sites.
         this.notify(`could not read decisions: ${e}`, 5000);
+        return false;
       }
     })();
     this.decisionsLoading = loading;
     try {
-      await loading;
+      return await loading;
     } finally {
       if (this.decisionsLoading === loading) this.decisionsLoading = undefined;
     }
+  }
+
+  /**
+   * Read the verdicts again, now: a read that started after this call, not
+   * the cache and not a read that was already on its way. What a record of
+   * a site found already separated is checked against.
+   */
+  private async freshDecisions(): Promise<boolean> {
+    while (this.decisionsLoading !== undefined) await this.decisionsLoading;
+    return this.readDecisions(true);
+  }
+
+  /** Does the site have a split_executed row, as far as this session knows? */
+  private hasExecuted(key: string): boolean {
+    return (
+      this.executed.has(key) ||
+      this.ownExecuted.has(key) ||
+      this.decisions.get(key)?.tag === "split_executed"
+    );
   }
 
   /** The latest verdict on a site, if any. */
@@ -415,7 +480,8 @@ export class TwigSplitterSession extends RefCounted {
     const key = splitKey(result.src, site.id);
     return {
       verdict: this.decisions.get(key),
-      posting: this.posting.has(key),
+      splitRecorded: this.hasExecuted(key),
+      posting: this.posting.has(key) || this.recording.has(key),
       separated: this.separation(result, site),
       unrecorded: this.unrecorded.has(key),
       armed:
@@ -871,6 +937,7 @@ export class TwigSplitterSession extends RefCounted {
     verdict: SplitVerdict,
     cell: string,
     op?: string,
+    found?: SplitFound,
   ): Promise<boolean> {
     const refusal = this.refusal(result);
     if (refusal !== undefined) {
@@ -891,9 +958,11 @@ export class TwigSplitterSession extends RefCounted {
         verdict,
         cell,
         op,
+        found,
       });
       if (verdict === "split_executed") this.unrecorded.delete(key);
       if (this.decisionsFor === forStore) {
+        if (verdict === "split_executed") this.ownExecuted.add(key);
         this.ownPosts.push({ at: Date.now(), row });
         // The new row is the latest whatever the clocks say: the cached one
         // was read before it was written.
@@ -907,6 +976,16 @@ export class TwigSplitterSession extends RefCounted {
       this.posting.delete(key);
       this.changed.dispatch();
     }
+  }
+
+  /** Is this site's own cut waiting for the server's answer? */
+  private submittingSite(result: SplitResult, site: SplitSite): boolean {
+    return (
+      this.submitting() &&
+      this.armed !== undefined &&
+      this.armed.src === result.src &&
+      this.armed.site === site.id
+    );
   }
 
   /**
@@ -944,12 +1023,7 @@ export class TwigSplitterSession extends RefCounted {
       return false;
     };
     if (knownCut()) return refuseCut();
-    if (
-      this.submitting() &&
-      this.armed !== undefined &&
-      this.armed.src === result.src &&
-      this.armed.site === site.id
-    ) {
+    if (this.submittingSite(result, site)) {
       this.notify(
         "this site's cut is being submitted; nothing was written. Wait for " +
           "the server's answer.",
@@ -1008,11 +1082,11 @@ export class TwigSplitterSession extends RefCounted {
    *   2. otherwise arm the site, exactly as clicking the row does.
    *
    * It never cuts anything itself, and it never records a split this
-   * session did not see being made: split_executed is written only for a
-   * multicut submitted from the tool while the site was armed, which is
-   * where its operation id comes from. A site found already separated (cut
-   * before a reload, or by someone else) is shown as such and gets no row;
-   * arm() then shows its two cells.
+   * session did not see being made: the row written here is for a multicut
+   * submitted from the tool while the site was armed, which is where its
+   * operation id comes from. A site found already separated (cut before a
+   * reload, or by someone else) is only shown by this: arm() shows its two
+   * cells. Recording it is recordFound, on its own button.
    */
   async split(
     result: SplitResult,
@@ -1032,5 +1106,123 @@ export class TwigSplitterSession extends RefCounted {
         : "not-recorded";
     }
     return this.arm(result, site);
+  }
+
+  /**
+   * The "Record split" button of a site FOUND already separated: its two
+   * sides are on different roots today, by an edit this pane did not see
+   * (made before a reload, or by someone else). Writes one split_executed
+   * row with `found=separated` and no op=, so it can always be told from a
+   * cut made here. `cell=` is side A's root today: the root before the cut
+   * is not known. Nothing in the segmentation changes.
+   *
+   * Only ever from that click, and only after checking everything again,
+   * because the row the button was drawn on came from a sweep and a verdict
+   * cache that may both be out of date:
+   *
+   *   1. not while this site's cut is being submitted, nor while this
+   *      session holds a cut of its own still to be recorded for it (that
+   *      one carries an operation id and is retried by split());
+   *   2. the verdicts are read from CAVE again, and nothing is written if
+   *      the site has a split_executed row, the latest or an earlier one:
+   *      no duplicate, and no row with op= is displaced. If the read fails
+   *      nothing is written either;
+   *   3. both representative supervoxels are looked up again, and nothing
+   *      is written unless they are still on different roots.
+   */
+  async recordFound(
+    result: SplitResult,
+    site: SplitSite,
+  ): Promise<FoundOutcome> {
+    const refusal = this.refusal(result);
+    if (refusal !== undefined) {
+      this.notify(`nothing was written: ${refusal}.`, 6000);
+      return "not-recorded";
+    }
+    const key = splitKey(result.src, site.id);
+    // A second click while the first is still checking or posting.
+    if (this.recording.has(key) || this.posting.has(key)) return "not-recorded";
+    const held = (): string | undefined =>
+      this.unrecorded.has(key)
+        ? "a cut made from this pane is still to be recorded for this " +
+          "site, with its operation id; nothing else was written."
+        : this.submittingSite(result, site)
+          ? "this site's cut is being submitted; nothing was written. " +
+            "Wait for the server's answer."
+          : undefined;
+    const refuse = (text: string): "not-recorded" => {
+      this.notify(text, 6000);
+      return "not-recorded";
+    };
+    const already = (): "already-recorded" => {
+      this.notify(
+        "a split is already recorded for this site; nothing was written.",
+        6000,
+      );
+      return "already-recorded";
+    };
+    const heldAtClick = held();
+    if (heldAtClick !== undefined) return refuse(heldAtClick);
+    this.recording.add(key);
+    this.changed.dispatch();
+    try {
+      if (!(await this.freshDecisions())) {
+        return refuse(
+          "could not read the decisions already recorded, so nothing was " +
+            "written for this site.",
+        );
+      }
+      if (this.hasExecuted(key)) return already();
+      const svA = site.side_a.point.supervoxel_id;
+      const svB = site.side_b.point.supervoxel_id;
+      const [rootA, rootB] = await Promise.all([
+        this.rootOf(svA),
+        this.rootOf(svB),
+      ]);
+      if (this.rootsFile === result.name) {
+        if (rootA !== undefined) this.roots.set(svA, rootA);
+        if (rootB !== undefined) this.roots.set(svB, rootB);
+      }
+      if (rootA === undefined || rootB === undefined) {
+        return refuse(
+          "could not look up this site's two sides in the chunkedgraph; " +
+            "nothing was written.",
+        );
+      }
+      if (rootA === rootB) {
+        // Joined again since the sweep (an undo, or a merge). The row
+        // redraws as uncut and offers the cut.
+        this.notify(
+          `the two sides are one cell again (${rootA}), so there is no ` +
+            "split to record; nothing was written.",
+          7000,
+        );
+        return "joined";
+      }
+      // A cut of this session's own may have come in during the lookups.
+      const heldNow = held();
+      if (heldNow !== undefined) return refuse(heldNow);
+      if (this.hasExecuted(key)) return already();
+      const saved = await this.post(
+        result,
+        site,
+        "split_executed",
+        String(rootA),
+        undefined,
+        FOUND_SEPARATED,
+      );
+      if (
+        saved &&
+        this.armed !== undefined &&
+        this.armed.src === result.src &&
+        this.armed.site === site.id
+      ) {
+        this.clearPrefill();
+      }
+      return saved ? "recorded" : "not-recorded";
+    } finally {
+      this.recording.delete(key);
+      this.changed.dispatch();
+    }
   }
 }
