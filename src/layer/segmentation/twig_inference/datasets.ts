@@ -48,6 +48,14 @@ export interface TwigDataset {
    */
   catalogUrl: string;
   /**
+   * Split results catalog (cluster runs of the splitter, their own
+   * index.json) the Twig Splitter tab opens by default. Never the merge
+   * results directory: see twig_capture_inference/SPLITTER.md, 1.1. Unset
+   * until a dataset has split results served; the tab then starts with an
+   * empty URL box.
+   */
+  splitCatalogUrl?: string;
+  /**
    * CAVE synapse table that in-browser results take cand_synapses_total
    * from (pre + post rows on the partner). The same tables as the cluster's
    * counts: BANC and Aedes synapses_v2 (Aedes v3 is not served by CAVE),

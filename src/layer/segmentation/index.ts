@@ -50,6 +50,12 @@ import {
   TwigSelectorState,
   TwigSelectorTab,
 } from "#src/layer/segmentation/twig_selector_tab.js";
+import { TwigSplitterSession } from "#src/layer/segmentation/twig_splitter_session.js";
+import {
+  TWIG_SPLITTER_JSON_KEY,
+  TwigSplitterState,
+} from "#src/layer/segmentation/twig_splitter_state.js";
+import { TwigSplitterTab } from "#src/layer/segmentation/twig_splitter_tab.js";
 import {
   MeshLayer,
   MeshSource,
@@ -638,6 +644,8 @@ const Base = UserLayerWithAnnotationsMixin(UserLayer);
 export class SegmentationUserLayer extends Base {
   /** Shareable Twig Capture state; see TwigCaptureState. */
   twigCapture = new TwigCaptureState();
+  /** Shareable Twig Splitter state; see TwigSplitterState. */
+  twigSplitter = new TwigSplitterState();
   /** Shareable MVB review state (queue URL, current object); see MvbReviewState. */
   mvbReview = new MvbReviewState();
   /** Twig Capture results computed in this browser (IndexedDB-backed). */
@@ -651,6 +659,13 @@ export class SegmentationUserLayer extends Base {
   graphConnection = new WatchableValue<
     SegmentationGraphSourceConnection | undefined
   >(undefined);
+  /**
+   * Twig Splitter: the armed site, the listener for finished multicuts and
+   * the verdict cache. On the layer because the tab is disposed whenever
+   * the panel hides; never serialised. After graphConnection, which its
+   * constructor subscribes to.
+   */
+  twigSplitterSession = this.registerDisposer(new TwigSplitterSession(this));
 
   bindSegmentListWidth(element: HTMLElement) {
     return bindSegmentListWidth(this.displayState, element);
@@ -781,11 +796,20 @@ export class SegmentationUserLayer extends Base {
     // tab is built lazily below and so may never exist, while the layer must
     // serialise regardless. See TwigCaptureState for what it holds and why.
     this.twigCapture.changed.add(this.specificationChanged.dispatch);
+    this.twigSplitter.changed.add(this.specificationChanged.dispatch);
     this.mvbReview.changed.add(this.specificationChanged.dispatch);
     this.tabs.add("twigCapture", {
       label: "Twig Capture",
       order: -20,
       getter: () => new TwigCaptureTab(this),
+      hidden: hideGraphTab,
+    });
+    // Twig Splitter: the counterpart that suggests splits (false merges).
+    // Between Twig Capture and Twig Selector, under the same condition.
+    this.tabs.add("twigSplitter", {
+      label: "Twig Splitter",
+      order: -19.5,
+      getter: () => new TwigSplitterTab(this),
       hidden: hideGraphTab,
     });
     // In-browser Twig Capture: choose objects, run the merge model locally,
@@ -1083,6 +1107,7 @@ export class SegmentationUserLayer extends Base {
   restoreState(specification: any) {
     super.restoreState(specification);
     this.twigCapture.restoreState(specification[TWIG_CAPTURE_JSON_KEY]);
+    this.twigSplitter.restoreState(specification[TWIG_SPLITTER_JSON_KEY]);
     this.mvbReview.restoreState(specification[MVB_REVIEW_JSON_KEY]);
     this.displayState.selectedAlpha.restoreState(
       specification[json_keys.SELECTED_ALPHA_JSON_KEY],
@@ -1194,6 +1219,8 @@ export class SegmentationUserLayer extends Base {
     }
     const twig = this.twigCapture.toJSON();
     if (twig !== undefined) x[TWIG_CAPTURE_JSON_KEY] = twig;
+    const splitter = this.twigSplitter.toJSON();
+    if (splitter !== undefined) x[TWIG_SPLITTER_JSON_KEY] = splitter;
     const mvb = this.mvbReview.toJSON();
     if (mvb !== undefined) x[MVB_REVIEW_JSON_KEY] = mvb;
     x[json_keys.EQUIVALENCES_JSON_KEY] =

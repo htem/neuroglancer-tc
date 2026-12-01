@@ -180,6 +180,34 @@ neuron and longer for a big one. On the CPU, expect about 3 s per patch.
 There, set sites/pair to 1 and cap max regions. The **device** setting can
 also pick **GPU (ONNX Runtime)**, the previous GPU path.
 
+## Twig Splitter: split suggestions
+
+Twig Capture suggests merges. The **Twig Splitter** tab suggests **splits**:
+places where a neuron may be two cells wrongly joined. It is new (v0.1), and
+there are no published split results yet, so its URL box starts empty.
+
+1. Select the segmentation layer and open the **Twig Splitter** tab.
+2. Paste the URL of a split results directory and press **Connect**. Type a
+   root id to open that neuron's suggested sites, best first.
+3. Click a row. The view flies there and shows the cell. The two sides of
+   the suggested cut go into Neuroglancer's own multicut tool, side A in
+   red and side B in blue, and the tool opens.
+4. Look, move or add points if you wish, and press **Submit** in the
+   multicut tool (or Enter) to cut. **The tab never cuts anything itself.**
+   When your cut separates the two sides, it is recorded as a split, with
+   its operation id.
+5. If it is not a false merge, press **Not a split**, or **Unsure**.
+
+Verdicts go to the same CAVE table as merge verdicts
+(`twig_capture_decisions`), under their own tags (`split_executed`,
+`split_rejected`, `split_unsure`). Twig Capture does not show them, and the
+Twig Splitter does not show merge verdicts. The list shows sites nobody has
+reviewed yet unless you change the **review** filter.
+
+The result file format, the design of the tab and what is still open are
+in [SPLITTER.md](SPLITTER.md). The python side is the `splitter` branch of
+twigcapture.
+
 ## Something went wrong?
 
 Press **Copy diagnostics**, or **Copy report** next to a failed neuron, and
