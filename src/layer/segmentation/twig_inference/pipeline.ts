@@ -36,6 +36,7 @@ import {
 } from "#src/layer/segmentation/twig_inference/datasets.js";
 import { logEvent } from "#src/layer/segmentation/twig_inference/diagnostics.js";
 import type { MergeModel } from "#src/layer/segmentation/twig_inference/model.js";
+import { packPatch } from "#src/layer/segmentation/twig_inference/model.js";
 import type { HostStats } from "#src/layer/segmentation/twig_inference/precomputed_reader.js";
 import {
   IdTable,
@@ -95,6 +96,12 @@ export interface RunOptions {
    */
   earlyStopP?: number;
   modelUrl: string;
+  /**
+   * For checking a change (README, "Checking a change"): also return every
+   * scored site's unrounded p, in the order the scores were applied, as
+   * `site_scores`.
+   */
+  recordScores?: boolean;
 }
 
 export interface Progress {
@@ -370,24 +377,6 @@ const PREFETCH_REGIONS = 2;
  */
 const MAX_QUEUED_PATCHES = 512;
 
-/** A patch as bytes: EM (0-255) then the two masks (0 or 1). */
-function packPatch(em: Uint8Array, x: Float32Array): Uint8Array {
-  const v = PATCH_VOXELS;
-  const out = new Uint8Array(3 * v);
-  out.set(em, 0);
-  for (let k = v; k < 3 * v; ++k) out[k] = x[k];
-  return out;
-}
-
-/** The model's floats for a packed patch, as the pipeline always wrote them. */
-function unpackPatch(b: Uint8Array): Float32Array {
-  const v = PATCH_VOXELS;
-  const x = new Float32Array(3 * v);
-  for (let k = 0; k < v; ++k) x[k] = (b[k] / 255) * 2 - 1;
-  for (let k = v; k < 3 * v; ++k) x[k] = b[k];
-  return x;
-}
-
 /** How often a run hands Twig Capture its suggestions so far (ms). */
 const PARTIAL_EVERY_MS = 5000;
 
@@ -447,6 +436,19 @@ export async function runTwigCapture(
   ctx.sv.resetIds();
   const timer = new PhaseTimer();
   const tl = new Timeline();
+  const gpuBefore = { ...model.gpu?.stats };
+  // The page's main thread: tasks over 50 ms (browsers that report them).
+  let longTaskMs = 0;
+  let longTasks: PerformanceObserver | undefined;
+  try {
+    longTasks = new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) longTaskMs += e.duration;
+    });
+    longTasks.observe({ entryTypes: ["longtask"] });
+  } catch {
+    longTasks = undefined;
+  }
+  let firstPatchAt: number | undefined;
   const hostsBefore = new Map(
     [...hostStats].map(([k, v]) => [k, { ...v }] as [string, HostStats]),
   );
@@ -555,7 +557,11 @@ export async function runTwigCapture(
       candidates,
     });
   };
+  const siteScores: { pair: string; rank: number; hop: number; p: number }[] =
+    [];
   const applySite = (b: SiteBuilt, p: number, hop: number, found: number) => {
+    if (opts.recordScores)
+      siteScores.push({ pair: b.pair, rank: b.rank, hop, p });
     let list = pairSites.get(b.pair);
     if (!list) pairSites.set(b.pair, (list = []));
     list.push({ b, p, hop, gap: !!b.row.gap_contact });
@@ -746,9 +752,11 @@ export async function runTwigCapture(
     return f;
   };
 
-  // Scoring runs behind the regions: a region queues its patches and the
-  // next region is cut out while the model scores them. Results are applied
-  // in region order, exactly as if each region had waited for its scores.
+  // Scoring runs behind the regions: a region hands its patches to the
+  // model (which scores them behind the earlier regions', see
+  // MergeModel.scorePacked) and the next region is cut out meanwhile.
+  // Results are applied in region order (`scoring`), exactly as if each
+  // region had waited for its scores.
   // `queuedPairs` stands in for `best` for pairs queued but not yet applied,
   // which is all a later region reads of `best` within a level.
   let scoring: Promise<void> = Promise.resolve();
@@ -757,6 +765,20 @@ export async function runTwigCapture(
   /** Patches queued and not yet scored: the model's ready queue. */
   let waitingPatches = 0;
   const queuedPairs = new Map<string, number>();
+  // The model is busy while any region's patches are with it: "model" in
+  // phase_seconds and "gpu" on the timeline are that time.
+  let modelJobs = 0;
+  let modelSince = 0;
+  const modelEnter = () => {
+    if (modelJobs++ === 0) modelSince = performance.now();
+    tl.enter("gpu");
+  };
+  const modelLeave = () => {
+    tl.leave("gpu");
+    if (--modelJobs === 0) timer.add("model", performance.now() - modelSince);
+  };
+  const modelMs = () =>
+    (timer.ms.model ?? 0) + (modelJobs ? performance.now() - modelSince : 0);
   const drainScoring = async () => {
     await scoring;
     scoringJobs.length = 0;
@@ -1145,28 +1167,25 @@ export async function runTwigCapture(
         queuedPatches += patches.length;
         waitingPatches += patches.length;
         tl.setQueue(waitingPatches);
+        // Handed to the model now, not when the earlier regions' scores have
+        // been applied: it scores in the order asked, so the scores are the
+        // same, and it goes from one region's patches to the next without
+        // waiting for the page.
+        firstPatchAt ??= performance.now();
+        modelEnter();
+        const scored = model.scorePacked(patches, signal).finally(modelLeave);
+        scored.catch(() => {}); // surfaced in turn, below
         scoring = scoring.then(async () => {
           try {
             check();
             prog.phase = `level ${hop}: scoring on ${model.backend === "webgpu" ? "GPU" : "CPU"}`;
             report();
-            // Expanded to the model's floats 16 at a time, just before
-            // scoring: the same values the floats held (unpackPatch).
-            const p = await timer.time("model", () =>
-              tl.around("gpu", async () => {
-                const out = new Float32Array(patches.length);
-                for (let k = 0; k < patches.length; k += 16) {
-                  const part = patches.slice(k, k + 16).map(unpackPatch);
-                  out.set(await model.scorePatches(part), k);
-                }
-                return out;
-              }),
-            );
+            const p = await scored;
             waitingPatches -= scoreIdx.length;
             tl.setQueue(waitingPatches);
             patches.length = 0;
             prog.patches += scoreIdx.length;
-            prog.msPerPatch = +(timer.ms.model / prog.patches).toFixed(1);
+            prog.msPerPatch = +(modelMs() / prog.patches).toFixed(1);
             scoreIdx.forEach((i, k) =>
               applySite(
                 built[i],
@@ -1360,6 +1379,12 @@ export async function runTwigCapture(
 
   // 10. Result JSON, schema of run_twigcapture_v2.py.
   const candidates = buildCandidates();
+  longTasks?.disconnect();
+  const totalMs = performance.now() - t0;
+  const gpuPassMs =
+    model.gpu?.timestamps === true
+      ? model.gpu.stats.gpuMs - (gpuBefore.gpuMs ?? 0)
+      : undefined;
   const now = new Date();
   return {
     name: runName,
@@ -1407,8 +1432,9 @@ export async function runTwigCapture(
     rejected_candidates: rejectLog,
     candidate_count: candidates.length,
     candidates,
+    ...(opts.recordScores ? { site_scores: siteScores } : {}),
     benchmark: {
-      total_seconds: +((performance.now() - t0) / 1000).toFixed(1),
+      total_seconds: +(totalMs / 1000).toFixed(1),
       patches_scored: prog.patches,
       // Busy seconds per phase (see PhaseTimer); "sites" is the CPU work of
       // a region between its cutouts: roots -> labels, contacts, masks.
@@ -1421,6 +1447,31 @@ export async function runTwigCapture(
       coverage_regions: coverageRegions,
       early_stop_skipped_sites: skippedSites,
       timeline: tl.summary(hostStats, hostsBefore),
+      // The GPU's own time in the model's passes (timestamp queries; null
+      // where the browser has none), and the page's time uploading patches.
+      gpu_pass_seconds:
+        gpuPassMs === undefined ? null : +(gpuPassMs / 1000).toFixed(2),
+      // The share of the run the GPU was computing (`timeline.gpu_busy_s`
+      // is the time patches were with the model, which is longer).
+      gpu_busy_pct:
+        gpuPassMs === undefined
+          ? null
+          : +((100 * gpuPassMs) / totalMs).toFixed(1),
+      // From the start to the first patch handed to the model.
+      first_patch_seconds:
+        firstPatchAt === undefined
+          ? null
+          : +((firstPatchAt - t0) / 1000).toFixed(1),
+      // Main-thread tasks over 50 ms, summed (null if not reported).
+      main_thread_long_task_seconds: longTasks
+        ? +(longTaskMs / 1000).toFixed(1)
+        : null,
+      gpu_submit_seconds: model.gpu
+        ? +(
+            (model.gpu.stats.submitMs - (gpuBefore.submitMs ?? 0)) /
+            1000
+          ).toFixed(2)
+        : null,
       coverage_errors: coverageErrors,
       device: model.backend,
     },

@@ -42,6 +42,7 @@ import { readOnnx } from "#src/layer/segmentation/twig_inference/gpu/onnx_proto.
 import { R3dNetwork } from "#src/layer/segmentation/twig_inference/gpu/r3d_network.js";
 import { r3dPlan } from "#src/layer/segmentation/twig_inference/gpu/r3d_plan.js";
 import type {
+  ByteInput,
   Precision,
   Tile,
 } from "#src/layer/segmentation/twig_inference/gpu/r3d_shaders.js";
@@ -124,6 +125,38 @@ export async function putLocalModel(file: File): Promise<string> {
   return url;
 }
 
+/**
+ * The EM byte as the model's float, in the arithmetic the pipeline always
+ * used: (b / 255) * 2 - 1, rounded to float32 when stored.
+ */
+export const EM_LUT = Float32Array.from(
+  { length: 256 },
+  (_, b) => (b / 255) * 2 - 1,
+);
+/** A patch as bytes: one EM channel through EM_LUT, then the masks. */
+export const PATCH_BYTES: ByteInput = { lutChannels: 1, lut: EM_LUT };
+
+/** A patch as bytes: EM (0-255) then the two masks (0 or 1) of `x`. */
+export function packPatch(em: Uint8Array, x: Float32Array): Uint8Array {
+  const v = PATCH_VOXELS;
+  const out = new Uint8Array(3 * v);
+  out.set(em, 0);
+  for (let k = v; k < 3 * v; ++k) out[k] = x[k];
+  return out;
+}
+
+/** The model's floats for a packed patch. */
+export function unpackPatch(b: Uint8Array): Float32Array {
+  const v = PATCH_VOXELS;
+  const x = new Float32Array(3 * v);
+  for (let k = 0; k < v; ++k) x[k] = EM_LUT[b[k]];
+  for (let k = v; k < 3 * v; ++k) x[k] = b[k];
+  return x;
+}
+
+/** Packed patches expanded at once off the GPU network (memory: 3.5 MB each). */
+const UNPACK_AT_ONCE = 16;
+
 /** n patches packed in x, as views. */
 function split(x: Float32Array, n: number): Float32Array[] {
   const per = 3 * PATCH_VOXELS;
@@ -175,6 +208,21 @@ export function parityPatches(): Float32Array {
   return x;
 }
 
+/** A deterministic packed patch: every EM byte value, and both masks. */
+export function bytePatch(): Uint8Array {
+  const v = PATCH_VOXELS;
+  const b = new Uint8Array(3 * v);
+  let seed = 2463534242;
+  for (let i = 0; i < v; ++i) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    b[i] = i < 256 ? i : seed >>> 24;
+    const xx = i % 128;
+    b[v + i] = +(xx < 60);
+    b[2 * v + i] = +(xx >= 62);
+  }
+  return b;
+}
+
 export class MergeModel {
   private constructor(
     private ort: any,
@@ -185,6 +233,9 @@ export class MergeModel {
     /** The CPU worker, when ONNX Runtime runs there. */
     private worker?: CpuWorker,
   ) {}
+
+  /** Calls to `scorePacked` off the GPU network, one after another. */
+  private chain: Promise<unknown> = Promise.resolve();
 
   /** Storage precision of what scores the patches ("f32" off the GPU network). */
   get precision(): "f32" | "f16" {
@@ -259,6 +310,36 @@ export class MergeModel {
     if (this.gpu) return probs(await this.gpu.logitsFor(patches), n);
     if (this.worker) return probs(await this.worker.logits(patches), n);
     return probs(await ortLogits(this.ort, this.session, patches), n);
+  }
+
+  /**
+   * p(merge) for each packed patch (`packPatch`), in order. Scoring starts
+   * at once, behind whatever was asked before, so a caller can hand over
+   * the next region's patches while the last one's are still being scored
+   * and the GPU never waits for a hand-over. On the WebGPU network the
+   * bytes are uploaded as they are and expanded there; elsewhere they are
+   * expanded here, a few at a time. Patches not yet started when `signal`
+   * aborts are refused with an AbortError.
+   */
+  scorePacked(
+    patches: Uint8Array[],
+    signal?: AbortSignal,
+  ): Promise<Float32Array> {
+    const n = patches.length;
+    const gpu = this.gpu;
+    if (gpu?.takesBytes)
+      return gpu.logitsFor(patches, signal).then((l) => probs(l, n));
+    const run = this.chain.then(async () => {
+      const out = new Float32Array(n);
+      for (let k = 0; k < n; k += UNPACK_AT_ONCE) {
+        if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
+        const part = patches.slice(k, k + UNPACK_AT_ONCE).map(unpackPatch);
+        out.set(await this.scorePatches(part), k);
+      }
+      return out;
+    });
+    this.chain = run.catch(() => {});
+    return run;
   }
 
   async release() {
@@ -350,6 +431,7 @@ async function openGpuNetwork(
     net = await R3dNetwork.build(r3dPlan(readOnnx(new Uint8Array(bytes))), {
       frugal,
       ...gpuOptions,
+      bytes: PATCH_BYTES,
     });
     const key =
       `gpuParity:v1:${modelUrl}:${net.adapter}` +
@@ -389,6 +471,20 @@ async function openGpuNetwork(
       );
       net.destroy();
       return undefined;
+    }
+    // Bytes in must give the floats' answer to the bit (it also compiles
+    // and warms every pipeline before the first real patch).
+    const packed = bytePatch();
+    const [viaBytes, viaFloats] = await Promise.all([
+      net.logitsFor([packed]),
+      net.logitsFor([unpackPatch(packed)]),
+    ]);
+    if (viaBytes[0] !== viaFloats[0] || viaBytes[1] !== viaFloats[1]) {
+      logEvent(
+        "warn",
+        `WebGPU network: byte input differs from float input on ${net.adapter} (${[...viaBytes]} vs ${[...viaFloats]}); uploading floats`,
+      );
+      net.bytesAgree = false;
     }
     logEvent(
       "info",

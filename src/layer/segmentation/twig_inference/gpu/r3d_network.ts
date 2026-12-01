@@ -33,7 +33,12 @@
  *
  * Coda's network.ts (Philipp Schlegel), cut down: everything is allocated
  * when the network is built and reused for every patch, so scoring a patch is
- * one 3.5 MB upload, ~30 dispatches and an 8-byte read back.
+ * one upload, ~30 dispatches and a 24-byte read back.
+ *
+ * **Bytes in.** A patch given as bytes (`ByteInput`: the EM byte and 0/1
+ * masks) is uploaded as it is, 0.9 MB instead of 3.5, and a first dispatch
+ * expands it to the network's floats through a table made on the page, so
+ * the floats are the ones the page used to make itself, to the bit.
  *
  * **Submitted in turn, read back together.** The buffers are shared between
  * patches, so patches are submitted one after another, but a patch's answer
@@ -43,10 +48,16 @@
  * buffer of its own. Up to `IN_FLIGHT` patches are outstanding, which spares
  * every patch the round trip of a wait (Firefox's is ~100 ms, Coda measured).
  * The answers are the same to the bit either way.
+ *
+ * **One stream.** `logits` may be called for any number of patches by any
+ * number of callers at once: they are submitted in the order asked, and the
+ * in-flight window slides over all of them, so the GPU has the next patches
+ * queued while it computes (it used to drain at the end of every call).
  */
 
 import type { R3dPlan } from "#src/layer/segmentation/twig_inference/gpu/r3d_plan.js";
 import type {
+  ByteInput,
   Precision,
   Tile,
 } from "#src/layer/segmentation/twig_inference/gpu/r3d_shaders.js";
@@ -63,6 +74,8 @@ import {
   toHalfBits,
   headWeights,
   reduceShader,
+  unpackGroups,
+  unpackShader,
   voxelsOf,
 } from "#src/layer/segmentation/twig_inference/gpu/r3d_shaders.js";
 
@@ -71,11 +84,18 @@ const MAP_READ = 0x1;
 const COPY_SRC = 0x4;
 const COPY_DST = 0x8;
 const STORAGE_USE = 0x80;
+const QUERY_RESOLVE = 0x200;
 const MAP_MODE_READ = 0x1;
 const STORAGE = STORAGE_USE | COPY_DST | COPY_SRC;
 
-/** Patches outstanding at once (Coda: nothing more was bought past 12). */
-export const IN_FLIGHT = 12;
+/**
+ * Patches outstanding at once. Coda found nothing was bought past 12 for
+ * the round trip of a wait; here the window is also what the GPU works
+ * through while the page's main thread is busy (a region's label and
+ * neighbour passes hold it for up to ~1.5 s, measured), so it is two
+ * seconds of work deep. A queued patch costs its upload (0.9 MB as bytes).
+ */
+export const IN_FLIGHT = 48;
 
 interface Dispatch {
   readonly name: string;
@@ -84,14 +104,30 @@ interface Dispatch {
   readonly groups: readonly [number, number, number];
 }
 
+/**
+ * What the network has done since it was built. `gpuMs` is the GPU's own
+ * time inside the compute passes, from timestamp queries (0 without the
+ * `timestamp-query` feature: see `timestamps`); `submitMs` is the page's
+ * time uploading and encoding.
+ */
+export interface NetworkStats {
+  patches: number;
+  gpuMs: number;
+  submitMs: number;
+}
+
 export interface StepTiming {
   readonly name: string;
   readonly ms: number;
 }
 
-/** A high-performance WebGPU device with the adapter's buffer limits. */
+/**
+ * A high-performance WebGPU device with the adapter's buffer limits.
+ * `optional` features are asked for where the adapter has them.
+ */
 export async function r3dDevice(
   features: string[] = [],
+  optional: string[] = [],
 ): Promise<{ device: any; adapter: string }> {
   const gpu = (navigator as any).gpu;
   if (!gpu) throw new Error("this browser offers no WebGPU");
@@ -103,7 +139,10 @@ export async function r3dDevice(
   if (missing.length)
     throw new Error(`this GPU lacks WebGPU feature(s) ${missing.join(", ")}`);
   const device = await adapter.requestDevice({
-    requiredFeatures: features,
+    requiredFeatures: [
+      ...features,
+      ...optional.filter((f) => adapter.features.has(f)),
+    ],
     requiredLimits: {
       maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
       maxBufferSize: adapter.limits.maxBufferSize,
@@ -120,16 +159,25 @@ export async function r3dDevice(
 /** A built network: GPU objects only, so nothing of the plan or the file stays reachable. */
 export class R3dNetwork {
   private queue: Promise<unknown> = Promise.resolve();
+  /** Read-backs outstanding, oldest first (at most IN_FLIGHT). */
+  private readonly flying: Promise<unknown>[] = [];
+  /** The in-flight window (IN_FLIGHT; settable for measuring). */
+  inFlight = IN_FLIGHT;
   private destroyed = false;
   private lost: string | undefined;
   private readonly spare: any[] = [];
+  /** A two-entry timestamp query set and its resolve buffer, if offered. */
+  private readonly clock: { set: any; resolved: any } | undefined;
+  readonly stats: NetworkStats = { patches: 0, gpuMs: 0, submitMs: 0 };
 
   constructor(
     private readonly device: any,
     private readonly dispatches: readonly Dispatch[],
     private readonly owned: readonly any[],
     private readonly input: any,
-    private readonly logits: any,
+    private readonly logitsBuffer: any,
+    /** The byte input and its dispatch, when built with `bytes`. */
+    private readonly packed: { buffer: any; dispatch: Dispatch } | undefined,
     /** Floats a patch holds. */
     readonly patchFloats: number,
     /** Multiply-adds x 2 per patch. */
@@ -137,6 +185,15 @@ export class R3dNetwork {
     readonly adapter: string,
   ) {
     this.bytes = owned.reduce((n, b) => n + b.size, 0);
+    if (device.features.has("timestamp-query")) {
+      this.clock = {
+        set: device.createQuerySet({ type: "timestamp", count: 2 }),
+        resolved: device.createBuffer({
+          size: 16,
+          usage: QUERY_RESOLVE | COPY_SRC,
+        }),
+      };
+    }
     void device.lost.then((info: any) => {
       this.lost = info.message || info.reason || "device lost";
     });
@@ -144,6 +201,10 @@ export class R3dNetwork {
 
   /** GPU memory held, in bytes: weights and every intermediate. */
   readonly bytes: number;
+  /** Whether `stats.gpuMs` is measured (the device has timestamp queries). */
+  get timestamps(): boolean {
+    return this.clock !== undefined;
+  }
   /** Built in the Firefox form (`frugalShaders`). */
   frugal = false;
   precision: Precision = F32;
@@ -160,11 +221,15 @@ export class R3dNetwork {
       frugal?: boolean;
       precision?: Precision;
       tile?: Tile;
+      /** Also take input as bytes (see `ByteInput`). */
+      bytes?: ByteInput;
     } = {},
   ) {
     const precision = opts.precision ?? F32;
     const f16 = precision.store === "f16" || precision.math === "f16";
-    const { device, adapter } = await r3dDevice(f16 ? ["shader-f16"] : []);
+    const { device, adapter } = await r3dDevice(f16 ? ["shader-f16"] : [], [
+      "timestamp-query",
+    ]);
     const owned: any[] = [];
     const frugal = opts.frugal ?? frugalShaders();
     try {
@@ -177,6 +242,7 @@ export class R3dNetwork {
         frugal,
         precision,
         opts.tile ?? DEFAULT_TILE,
+        opts.bytes,
       );
       net.frugal = frugal;
       net.precision = precision;
@@ -189,24 +255,49 @@ export class R3dNetwork {
     }
   }
 
+  /** Cleared if byte input was found to differ from float input here. */
+  bytesAgree = true;
+  /** Whether input can be given as bytes. */
+  get takesBytes(): boolean {
+    return this.packed !== undefined && this.bytesAgree;
+  }
+
   /**
-   * Logits (2 per patch) for these patches, each [3, 18, 128, 128] float32,
-   * with up to IN_FLIGHT outstanding.
+   * The two logits of one patch: the network's floats, or (if built with
+   * `bytes`) its bytes. Patches are submitted in the order asked, with up to
+   * IN_FLIGHT on the GPU at once, whoever asked. A patch not yet submitted
+   * when `signal` aborts is refused with an AbortError.
    */
-  async logitsFor(patches: Float32Array[]): Promise<Float32Array> {
+  logits(
+    patch: Float32Array | Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<[number, number]> {
+    const sent = this.serial(async () => {
+      while (this.flying.length >= this.inFlight) await this.flying.shift();
+      if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
+      const read = this.read(this.submit(patch));
+      this.flying.push(read.catch(() => {}));
+      // Wrapped, so the next patch is submitted without waiting for this
+      // one's answer.
+      return { read };
+    });
+    return sent.then((s) => s.read);
+  }
+
+  /** Logits (2 per patch) for these patches, in their order. */
+  async logitsFor(
+    patches: (Float32Array | Uint8Array)[],
+    signal?: AbortSignal,
+  ): Promise<Float32Array> {
     const out = new Float32Array(2 * patches.length);
-    const pending: Promise<void>[] = [];
-    for (let i = 0; i < patches.length; ++i) {
-      if (pending.length >= IN_FLIGHT) await pending.shift();
-      const rb = await this.serial(async () => this.submit(patches[i]));
-      pending.push(
-        this.read(rb).then((v) => {
+    await Promise.all(
+      patches.map((p, i) =>
+        this.logits(p, signal).then((v) => {
           out[2 * i] = v[0];
           out[2 * i + 1] = v[1];
         }),
-      );
-    }
-    await Promise.all(pending);
+      ),
+    );
     return out;
   }
 
@@ -216,33 +307,75 @@ export class R3dNetwork {
     return run;
   }
 
-  private submit(patch: Float32Array): any {
+  private submit(patch: Float32Array | Uint8Array): any {
     if (this.destroyed) throw new Error("the WebGPU network has been closed");
     if (this.lost) throw new Error(`the GPU went away: ${this.lost}`);
     if (patch.length !== this.patchFloats)
       throw new Error(
-        `a patch is ${this.patchFloats} floats, got ${patch.length}`,
+        `a patch is ${this.patchFloats} values, got ${patch.length}`,
       );
-    this.device.queue.writeBuffer(
-      this.input,
-      0,
-      patch.buffer,
-      patch.byteOffset,
-      patch.byteLength,
-    );
+    const bytes = patch instanceof Uint8Array;
+    if (bytes && !this.packed)
+      throw new Error("this network was not built to take bytes");
+    if (!bytes && !(patch instanceof Float32Array))
+      throw new Error("a patch is float32 or bytes");
+    const t = performance.now();
+    if (bytes) {
+      // writeBuffer takes whole words: a last partial word is padded.
+      let b: Uint8Array = patch;
+      if (b.byteLength % 4) {
+        b = new Uint8Array(Math.ceil(b.byteLength / 4) * 4);
+        b.set(patch);
+      }
+      this.device.queue.writeBuffer(
+        this.packed!.buffer,
+        0,
+        b.buffer,
+        b.byteOffset,
+        b.byteLength,
+      );
+    } else {
+      this.device.queue.writeBuffer(
+        this.input,
+        0,
+        patch.buffer,
+        patch.byteOffset,
+        patch.byteLength,
+      );
+    }
+    // 8 bytes of logits, then the pass's begin and end times (ns, u64).
     const rb =
       this.spare.pop() ??
-      this.device.createBuffer({ size: 8, usage: MAP_READ | COPY_DST });
+      this.device.createBuffer({ size: 24, usage: MAP_READ | COPY_DST });
     const enc = this.device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    for (const d of this.dispatches) {
+    const clock = this.clock;
+    const pass = enc.beginComputePass(
+      clock
+        ? {
+            timestampWrites: {
+              querySet: clock.set,
+              beginningOfPassWriteIndex: 0,
+              endOfPassWriteIndex: 1,
+            },
+          }
+        : undefined,
+    );
+    for (const d of bytes
+      ? [this.packed!.dispatch, ...this.dispatches]
+      : this.dispatches) {
       pass.setPipeline(d.pipeline);
       pass.setBindGroup(0, d.group);
       pass.dispatchWorkgroups(...d.groups);
     }
     pass.end();
-    enc.copyBufferToBuffer(this.logits, 0, rb, 0, 8);
+    enc.copyBufferToBuffer(this.logitsBuffer, 0, rb, 0, 8);
+    if (clock) {
+      // In the same command buffer, so the next patch cannot overwrite them.
+      enc.resolveQuerySet(clock.set, 0, 2, clock.resolved, 0);
+      enc.copyBufferToBuffer(clock.resolved, 0, rb, 8, 16);
+    }
     this.device.queue.submit([enc.finish()]);
+    this.stats.submitMs += performance.now() - t;
     return rb;
   }
 
@@ -250,7 +383,14 @@ export class R3dNetwork {
     // Unmapped whatever happens: a buffer left mapped refuses later mapAsync.
     try {
       await rb.mapAsync(MAP_MODE_READ);
-      const v = new Float32Array(rb.getMappedRange());
+      const range = rb.getMappedRange();
+      const v = new Float32Array(range, 0, 2);
+      this.stats.patches++;
+      if (this.clock) {
+        const ns = new BigUint64Array(range, 8, 2);
+        // A clock that went backwards (allowed by the spec) counts nothing.
+        if (ns[1] > ns[0]) this.stats.gpuMs += Number(ns[1] - ns[0]) / 1e6;
+      }
       return [v[0], v[1]];
     } finally {
       rb.unmap();
@@ -301,6 +441,8 @@ export class R3dNetwork {
       .then(() => {
         for (const b of this.owned) b.destroy();
         for (const b of this.spare.splice(0)) b.destroy();
+        this.clock?.set.destroy();
+        this.clock?.resolved.destroy();
         this.device.destroy();
       });
   }
@@ -315,6 +457,7 @@ async function assemble(
   frugal = false,
   precision: Precision = F32,
   tile: Tile = DEFAULT_TILE,
+  bytes?: ByteInput,
 ): Promise<R3dNetwork> {
   /** Bytes per stored activation or weight. */
   const SB = precision.store === "f16" ? 2 : 4;
@@ -467,12 +610,34 @@ async function assemble(
     group: bind(hp, [headIn, upload(headWeights(head)), logits]),
     groups: [1, 1, 1],
   });
+  let packed: { buffer: any; dispatch: Dispatch } | undefined;
+  if (bytes) {
+    if (bytes.lut.length !== 256 || bytes.lutChannels > plan.input[0])
+      throw new Error("byte input: a 256-entry table and a channel count");
+    const up = await pipeline(
+      unpackShader(
+        patchFloats,
+        bytes.lutChannels * (patchFloats / plan.input[0]),
+      ),
+    );
+    const src = buffer(Math.ceil(patchFloats / 4) * 4);
+    packed = {
+      buffer: src,
+      dispatch: {
+        name: "bytes to floats",
+        pipeline: up,
+        group: bind(up, [src, upload(bytes.lut), input]),
+        groups: unpackGroups(patchFloats),
+      },
+    };
+  }
   return new R3dNetwork(
     device,
     dispatches,
     owned,
     input,
     logits,
+    packed,
     patchFloats,
     plan.flops,
     adapter,

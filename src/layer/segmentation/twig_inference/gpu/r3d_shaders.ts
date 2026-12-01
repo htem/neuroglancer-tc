@@ -500,6 +500,58 @@ fn main(@builtin(local_invocation_index) li: u32) {
 }`;
 }
 
+/**
+ * Input given as bytes: the first `lutChannels` channels go through a
+ * 256-entry table (the EM's normalisation), the others are used as they are
+ * (masks, 0 or 1). The table is made on the page with the arithmetic the
+ * floats were always made with, so the network sees the same floats to the
+ * bit, and a patch crosses to the GPU as a quarter of the bytes.
+ */
+export interface ByteInput {
+  readonly lutChannels: number;
+  readonly lut: Float32Array;
+}
+
+/**
+ * Bytes to the network's float input. Bindings: 0 the bytes (as u32 words,
+ * little-endian, which every WebGPU platform is), 1 the table, 2 the input.
+ * A thread per word; `lutFloats` is where the table's channels end.
+ */
+export function unpackShader(floats: number, lutFloats: number): string {
+  const words = Math.ceil(floats / 4);
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read> lut: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(${FLAT})
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let w = id.y * ${u(UNPACK_ROW)} + id.x;
+  if (id.x >= ${u(UNPACK_ROW)} || w >= ${u(words)}) { return; }
+  let word = src[w];
+  for (var k = 0u; k < 4u; k++) {
+    let e = w * 4u + k;
+    if (e < ${u(floats)}) {
+      let b = (word >> (8u * k)) & 255u;
+      if (e < ${u(lutFloats)}) { dst[e] = lut[b]; } else { dst[e] = f32(b); }
+    }
+  }
+}`;
+}
+
+/** Words a row of `unpackShader` workgroups covers (a dispatch is 2-D). */
+export const UNPACK_ROW = FLAT * 1024;
+
+/** Workgroups to dispatch for `unpackShader` over this many floats. */
+export function unpackGroups(floats: number): [number, number, number] {
+  const words = Math.ceil(floats / 4);
+  return [
+    Math.min(1024, Math.ceil(words / FLAT)),
+    Math.ceil(words / UNPACK_ROW),
+    1,
+  ];
+}
+
 /** The head's weights in `headShader`'s packed order. */
 export function headWeights(head: HeadStep): Float32Array {
   const out = new Float32Array(
