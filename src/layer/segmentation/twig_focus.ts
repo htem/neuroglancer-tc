@@ -29,13 +29,17 @@
  * So: a dropdown or checkbox lets go as soon as its value changes, and a
  * text box lets go on Enter (the commit gesture in these panels). Typing
  * itself is untouched.
+ *
+ * Letting go has a cost of its own, which guardEnterAfterRelease pays.
  */
 export function releaseFocusAfterUse(element: HTMLElement) {
   const release = (target: EventTarget | null) => {
     if (!(target instanceof HTMLElement)) return;
     // After the control's own handlers, which may read or re-render it.
     setTimeout(() => {
-      if (document.activeElement === target) target.blur();
+      if (document.activeElement !== target) return;
+      target.blur();
+      guardEnterAfterRelease();
     }, 0);
   };
   element.addEventListener("change", (event) => {
@@ -55,4 +59,62 @@ export function releaseFocusAfterUse(element: HTMLElement) {
       release(event.target);
     }
   });
+}
+
+/** How long after a control let go an Enter still counts as its leftover. */
+export const ENTER_GUARD_MS = 1000;
+
+let stopEnterGuard: (() => void) | undefined;
+
+/**
+ * Swallow the Enter that follows a control letting go of the keyboard.
+ *
+ * Once a Twig control has blurred itself, the viewer focuses a data panel
+ * again, and there ENTER SUBMITS whatever graph tool is open: a multicut, a
+ * merge. An Enter that was meant for the control (pressed out of habit after
+ * pasting a root id, or still held down and repeating after committing a
+ * text box) would then make a real edit nobody asked for.
+ *
+ * So for a moment after a programmatic blur, Enter goes nowhere. The guard
+ * ends at the first of: about a second, any other key, any press of the
+ * mouse, or an Enter aimed at a form control (the reviewer has moved on to
+ * that control). A key held down keeps it alive until it is let go.
+ *
+ * Call it right after any blur() a Twig pane does on the user's behalf.
+ */
+export function guardEnterAfterRelease(ms = ENTER_GUARD_MS) {
+  stopEnterGuard?.();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("pointerdown", stop, true);
+    window.removeEventListener("mousedown", stop, true);
+    if (stopEnterGuard === stop) stopEnterGuard = undefined;
+  };
+  const onKey = (event: KeyboardEvent) => {
+    const { target } = event;
+    if (
+      event.key !== "Enter" ||
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      target instanceof HTMLButtonElement
+    ) {
+      stop();
+      return;
+    }
+    // Capture phase on window: nothing else has seen it yet.
+    event.stopImmediatePropagation();
+    event.preventDefault();
+    if (event.repeat) {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(stop, ms);
+    }
+  };
+  window.addEventListener("keydown", onKey, true);
+  window.addEventListener("pointerdown", stop, true);
+  window.addEventListener("mousedown", stop, true);
+  timer = setTimeout(stop, ms);
+  stopEnterGuard = stop;
 }

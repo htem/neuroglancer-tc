@@ -101,7 +101,10 @@ import {
   scrubNonFinite,
   storeCatalogUrl as storeUrl,
 } from "#src/layer/segmentation/twig_catalog.js";
-import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
+import {
+  guardEnterAfterRelease,
+  releaseFocusAfterUse,
+} from "#src/layer/segmentation/twig_focus.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   LARGE_MERGE_L2,
@@ -1116,6 +1119,9 @@ export class TwigCaptureTab extends Tab {
       if (value && this.catalog.some((e) => e.root_id === value)) {
         open();
         this.rootInput.blur();
+        // The viewer has the keyboard again, and there Enter submits an
+        // open graph tool: an Enter meant for this box must not reach it.
+        guardEnterAfterRelease();
       }
       // Emptying the box is "no root id selected": every neuron.
       else if (value === "" && this.active !== undefined) this.showAll();
