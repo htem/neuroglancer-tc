@@ -57,6 +57,7 @@ import {
   PYCG_APP_VERSION,
   getHttpSource,
 } from "#src/datasource/graphene/base.js";
+import { parseEditResponse } from "#src/datasource/graphene/edit_response.js";
 import type {
   DataSource,
   DataSourceLookupResult,
@@ -197,7 +198,7 @@ import {
 import { MouseEventBinder } from "#src/util/mouse_bindings.js";
 import type { ProgressOptions } from "#src/util/progress_listener.js";
 import { ProgressSpan } from "#src/util/progress_listener.js";
-import { NullarySignal } from "#src/util/signal.js";
+import { NullarySignal, Signal } from "#src/util/signal.js";
 import type { Trackable } from "#src/util/trackable.js";
 import { DateTimeInputWidget } from "#src/widget/datetime.js";
 import { makeDeleteButton } from "#src/widget/delete_button.js";
@@ -861,10 +862,33 @@ const TARGET_JSON_KEY = "target";
 const CENTROIDS_JSON_KEY = "centroids";
 const PRECISION_MODE_JSON_KEY = "precision";
 
+/**
+ * What a finished multicut did. Dispatched on GrapheneState.multicutCompleted
+ * once the server has made the cut and the layer shows the new roots.
+ *
+ * The points are copies taken before the multicut state was cleared, in the
+ * graph layer's coordinates, as the state held them.
+ */
+export interface MulticutCompletion {
+  oldRoot: bigint;
+  newRoots: bigint[];
+  /** The chunkedgraph operation id; undefined if the server sent none. */
+  operationId: string | undefined;
+  sinks: SegmentSelection[];
+  sources: SegmentSelection[];
+}
+
 class GrapheneState extends RefCounted implements Trackable {
   changed = new NullarySignal();
 
   public multicutState = new MulticutState();
+  /**
+   * A multicut was submitted and succeeded. The only way to tell that from
+   * the tool's Clear button, which leaves the same empty multicut state.
+   */
+  public multicutCompleted = new Signal<
+    (completion: MulticutCompletion) => void
+  >();
   public mergeState = new MergeState();
   public findPathState = new FindPathState();
 
@@ -1688,6 +1712,19 @@ class GraphConnection extends SegmentationGraphSourceConnection {
     }
   }
 
+  /**
+   * Scale from the graph source's coordinates to nanometres, per axis: what
+   * a multicut point's position is multiplied by at submit. One place for
+   * it, so that anything pre-filling points divides by the same numbers.
+   */
+  annotationToNanometers(): Float64Array | undefined {
+    const loadedSubsource = getGraphLoadedSubsource(this.layer);
+    if (loadedSubsource === undefined) return undefined;
+    return loadedSubsource.loadedDataSource.transform.inputSpace.value.scales.map(
+      (x) => x / 1e-9,
+    );
+  }
+
   async submitMulticut(annotationToNanometers: Float64Array): Promise<boolean> {
     const {
       state: { multicutState },
@@ -1700,12 +1737,23 @@ class GraphConnection extends SegmentationGraphSourceConnection {
       );
       return false;
     } else {
-      const splitRoots = await this.graph.graphServer.splitSegments(
-        [...sinks].map((x) => selectionInNanometers(x, annotationToNanometers)),
-        [...sources].map((x) =>
-          selectionInNanometers(x, annotationToNanometers),
-        ),
-      );
+      // Copies for multicutCompleted: reset() below empties both sets.
+      const copy = ({ segmentId, rootId, position }: SegmentSelection) => ({
+        segmentId,
+        rootId,
+        position: Float32Array.from(position),
+      });
+      const submittedSinks = [...sinks].map(copy);
+      const submittedSources = [...sources].map(copy);
+      const { newRoots: splitRoots, operationId } =
+        await this.graph.graphServer.splitSegmentsWithOperation(
+          [...sinks].map((x) =>
+            selectionInNanometers(x, annotationToNanometers),
+          ),
+          [...sources].map((x) =>
+            selectionInNanometers(x, annotationToNanometers),
+          ),
+        );
       if (splitRoots.length === 0) {
         StatusMessage.showTemporaryMessage(`No split found.`, 3000);
         return false;
@@ -1725,6 +1773,13 @@ class GraphConnection extends SegmentationGraphSourceConnection {
         const newValues = new Uint64Set();
         newValues.add(splitRoots);
         this.state.replaceSegments(oldValues, newValues);
+        this.state.multicutCompleted.dispatch({
+          oldRoot: focusSegment,
+          newRoots: splitRoots,
+          operationId,
+          sinks: submittedSinks,
+          sources: submittedSources,
+        });
         return true;
       }
     }
@@ -2066,6 +2121,20 @@ class GrapheneGraphServerInterface {
     first: SegmentSelection[],
     second: SegmentSelection[],
   ): Promise<bigint[]> {
+    return (await this.splitSegmentsWithOperation(first, second)).newRoots;
+  }
+
+  /**
+   * As splitSegments, but also returns the operation id.
+   *
+   * The /split response carries `operation_id` beside `new_root_ids`, as
+   * /merge does (see mergeSegmentsWithOperation); a caller that records the
+   * edit needs it, and it cannot be recovered afterwards.
+   */
+  async splitSegmentsWithOperation(
+    first: SegmentSelection[],
+    second: SegmentSelection[],
+  ): Promise<{ newRoots: bigint[]; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
     const promise = fetchOkImpl(`${baseUrl}/split?int64_as_str=1`, {
       method: "POST",
@@ -2078,12 +2147,7 @@ class GrapheneGraphServerInterface {
       initialMessage: `Splitting ${first.length} sources from ${second.length} sinks`,
       errorPrefix: "Split failed: ",
     });
-    const jsonResp = await response.json();
-    const final: bigint[] = new Array(jsonResp.new_root_ids.length);
-    for (let i = 0; i < final.length; ++i) {
-      final[i] = parseUint64(jsonResp.new_root_ids[i]);
-    }
-    return final;
+    return parseEditResponse(await response.json());
   }
 
   async filterLatestRoots(
@@ -2816,17 +2880,20 @@ class MulticutSegmentsTool extends LayerTool<SegmentationUserLayer> {
     );
     const submitAction = async () => {
       submitIcon.classList.toggle("disabled", true);
-      const loadedSubsource = getGraphLoadedSubsource(this.layer)!;
-      const annotationToNanometers =
-        loadedSubsource.loadedDataSource.transform.inputSpace.value.scales.map(
-          (x) => x / 1e-9,
+      try {
+        const annotationToNanometers = graphConnection.annotationToNanometers();
+        if (annotationToNanometers === undefined) return;
+        const success = await graphConnection.submitMulticut(
+          annotationToNanometers,
         );
-      graphConnection.submitMulticut(annotationToNanometers).then((success) => {
-        submitIcon.classList.toggle("disabled", false);
         if (success) {
           activation.cancel();
         }
-      });
+      } finally {
+        // Also after a failed split: the icon used to stay disabled until
+        // the tool was reopened.
+        submitIcon.classList.toggle("disabled", false);
+      }
     };
     const submitIcon = makeIcon({
       text: "Submit",
