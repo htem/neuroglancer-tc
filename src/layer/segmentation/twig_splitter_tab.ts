@@ -89,9 +89,11 @@ import { Tab } from "#src/widget/tab_view.js";
  * v0.1 (2026-11-30): first version. Catalog of split results, site list
  * with filters, pre-fill of the multicut tool, verdicts in CAVE.
  * v0.2 (2026-11-30): "Record split" on a site found already separated.
+ * v0.3 (2026-12-01): an undone cut can be judged again; a cut whose sides
+ * could not be looked up keeps its operation id; quiet root lookups.
  */
-const TWIG_SPLITTER_VERSION = "v0.2";
-const TWIG_SPLITTER_DATE = "20261130";
+const TWIG_SPLITTER_VERSION = "v0.3";
+const TWIG_SPLITTER_DATE = "20261201";
 
 /**
  * The remembered split catalog, per browser and per dataset. Its own key, so
