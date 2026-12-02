@@ -198,9 +198,15 @@ export function touchingLabelsCenter(
 ): {
   keep: Map<number, NeighbourStats>;
   rejects: Map<number, [RejectReason, number, number]>;
+  /**
+   * Labels that really touch (one voxel), before any filter; empty at gap 0.
+   * Whether a pair touches does not depend on whether this region scored it.
+   */
+  touched: Set<number>;
 } {
   const keep = new Map<number, NeighbourStats>();
   const rejects = new Map<number, [RejectReason, number, number]>();
+  const touched = new Set<number>();
   const [sx, sy, sz] = s;
   const xb = Math.min(opts.border, sx >> 1);
   const yb = Math.min(opts.border, sy >> 1);
@@ -218,7 +224,7 @@ export function touchingLabelsCenter(
           any = true;
         }
       }
-  if (!any) return { keep, rejects };
+  if (!any) return { keep, rejects, touched };
   const gap = opts.gap ?? 0;
   const dil = dilate26Times(maskCentre, s, 1 + gap);
   // Which neighbours really touch (one-voxel dilation), to flag the rest.
@@ -234,6 +240,7 @@ export function touchingLabelsCenter(
           if (touch1[i] && !maskCentre[i]) {
             const l = lab[i];
             really.add(l);
+            if (l !== 0 && l !== target) touched.add(l);
             contact1.set(l, (contact1.get(l) ?? 0) + 1);
           }
         }
@@ -248,7 +255,7 @@ export function touchingLabelsCenter(
         if (l === 0 || l === target) continue;
         contact.set(l, (contact.get(l) ?? 0) + 1);
       }
-  if (contact.size === 0) return { keep, rejects };
+  if (contact.size === 0) return { keep, rejects, touched };
   if (really && opts.gapMode === "nontouching")
     for (const l of contact.keys())
       if (really.has(l)) contact.set(l, contact1.get(l)!);
@@ -271,7 +278,7 @@ export function touchingLabelsCenter(
         gap_contact: really !== undefined && !really.has(l),
       });
   }
-  return { keep, rejects };
+  return { keep, rejects, touched };
 }
 
 /** A label's bounding box in a cutout: inclusive [lo, hi] per axis. */
