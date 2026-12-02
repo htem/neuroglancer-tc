@@ -6,6 +6,7 @@ import {
   BLANK,
   fieldOptions,
   hasNeuronFilters,
+  LMB_DATASETS,
   lmbUrl,
   neuronLabel,
   parseNeuronMeta,
@@ -118,6 +119,7 @@ describe("helpers", () => {
 });
 
 describe("parseSegmentProperties", () => {
+  const AEDES = LMB_DATASETS.wclee_aedes_brain;
   // The shape the LMB's transform-service actually returns, cut to 3 ids.
   const PROPS = {
     "@type": "neuroglancer_segment_properties",
@@ -144,7 +146,7 @@ describe("parseSegmentProperties", () => {
   };
 
   it("splits the label template into fields and reads the tag", () => {
-    const meta = parseSegmentProperties(PROPS, "aedes");
+    const meta = parseSegmentProperties(PROPS, AEDES);
     expect(meta.neurons.get("648518347606497160")).toEqual({
       super_class: "cb_intrinsic",
       cell_class: "ALPN",
@@ -162,7 +164,7 @@ describe("parseSegmentProperties", () => {
   });
 
   it("offers a filter only for a field some neuron fills", () => {
-    const meta = parseSegmentProperties(PROPS, "aedes");
+    const meta = parseSegmentProperties(PROPS, AEDES);
     // flow is not asked for; status is, and one neuron has it.
     expect(meta.fields).toEqual([
       "super_class",
@@ -172,25 +174,83 @@ describe("parseSegmentProperties", () => {
     ]);
     const bare = parseSegmentProperties(
       { inline: { ids: ["1"], properties: [] } },
-      "aedes",
+      AEDES,
     );
     expect(bare.fields).toEqual([]);
     expect(bare.neurons.get("1")).toEqual({});
   });
 
   it("names where it came from, and rejects anything else", () => {
-    const meta = parseSegmentProperties(PROPS, "aedes");
+    const meta = parseSegmentProperties(PROPS, AEDES);
     expect(meta.source).toBe("SeaTable (aedes)");
     expect(meta.origin).toBe("flyem.mrc-lmb.cam.ac.uk");
-    expect(() => parseSegmentProperties({ inline: {} }, "aedes")).toThrow();
-    expect(() => parseSegmentProperties(null, "aedes")).toThrow();
+    expect(() => parseSegmentProperties({ inline: {} }, AEDES)).toThrow();
+    expect(() => parseSegmentProperties(null, AEDES)).toThrow();
   });
 
   it("builds the templated url the service expects", () => {
-    expect(lmbUrl("aedes")).toBe(
+    expect(lmbUrl(AEDES)).toBe(
       "https://flyem.mrc-lmb.cam.ac.uk/transform-service/" +
         "segmentation_annotations/aedes/live/" +
         "%7Bsuperclass%7D%7C%7Bclass%7D%7C%7Btype%7D/status/info",
     );
+  });
+});
+
+describe("the LMB's per-project differences", () => {
+  const BANC = LMB_DATASETS.brain_and_nerve_cord;
+
+  it("asks each project for its own status column", () => {
+    expect(lmbUrl(LMB_DATASETS.wclee_aedes_brain)).toContain("/status/info");
+    expect(lmbUrl(BANC)).toContain("/banc_status/info");
+    // The alias column rides along in the label template: one request.
+    expect(lmbUrl(BANC)).toContain("%7C%7Broot_888%7D");
+  });
+
+  it("splits a status cell that holds a set of flags", () => {
+    const meta = parseSegmentProperties(
+      {
+        inline: {
+          ids: ["720575941652939029"],
+          properties: [
+            {
+              type: "label",
+              values: ["central_brain_intrinsic|<NA>|PLP191|0"],
+            },
+            {
+              type: "tags",
+              tags: ["CANNOT_TRACE,TOO_SMALL,UNROOTED"],
+              values: [[0]],
+            },
+          ],
+        },
+      },
+      BANC,
+    );
+    expect(meta.neurons.get("720575941652939029")).toEqual({
+      super_class: "central_brain_intrinsic",
+      cell_type: "PLP191",
+      status: ["CANNOT_TRACE", "TOO_SMALL", "UNROOTED"],
+    });
+  });
+
+  it("indexes the older root too, without shadowing a live one", () => {
+    const meta = parseSegmentProperties(
+      {
+        inline: {
+          ids: ["100", "200"],
+          properties: [
+            // 200's alias is 100, which is already a live id of its own.
+            { type: "label", values: ["sc_a|c_a|t_a|900", "sc_b|c_b|t_b|100"] },
+          ],
+        },
+      },
+      BANC,
+    );
+    expect(meta.neurons.get("900")).toEqual(meta.neurons.get("100"));
+    expect(meta.neurons.get("900")?.cell_type).toBe("t_a");
+    // 100 keeps ITS OWN annotation, not 200's.
+    expect(meta.neurons.get("100")?.cell_type).toBe("t_a");
+    expect(meta.neurons.size).toBe(3);
   });
 });

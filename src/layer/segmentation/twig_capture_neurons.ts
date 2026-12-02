@@ -118,41 +118,75 @@ export function parseNeuronMeta(obj: unknown): NeuronMeta {
  *
  * Partial by nature, in two ways that look alike from here: a neuron may not
  * be annotated yet, and the service keys by the roots of TODAY while a
- * catalog's roots are frozen at its inference run. Measured on the Aedes
- * v1.0 catalog, about three in five roots match. Both cases simply get no
- * annotation, which is how an absent neurons.json entry already behaves.
+ * catalog's roots are frozen at its inference run. Measured against the
+ * catalogs in use: Aedes 56% of roots, BANC 95%.
  */
 export const LMB_ANNOTATIONS =
   "https://flyem.mrc-lmb.cam.ac.uk/transform-service/segmentation_annotations";
 
-/**
- * Datastack -> the service's name for it. The service also offers flywire,
- * fanc, banc and zhengCA3; only projects whose table is known to hold the
- * same annotations the tab expects belong here.
- */
-export const LMB_DATASETS: Record<string, string> = {
-  wclee_aedes_brain: "aedes",
-};
+/** What to ask the service for, and how to read the answer. */
+export interface LmbDataset {
+  /** The service's name for the project. */
+  dataset: string;
+  /**
+   * Columns joined into the label template, and the field each becomes. The
+   * service builds the label from a template, so one request carries several
+   * columns; it has no way to ask for several label columns separately.
+   */
+  label: [string, Exclude<NeuronField, "status">][];
+  /** The column served as tags, if any. Its name differs per project. */
+  tag?: string;
+  /**
+   * A column holding each neuron's root at an older materialisation, indexed
+   * as a second key for the same annotation. A catalog's roots are frozen at
+   * its inference run, so they are often that older root rather than today's:
+   * on the BANC v1.0 catalog, matching on the live root alone finds 92% of
+   * the neurons and adding root_888 finds 95%. An alias never displaces a
+   * live id, so a collision cannot hide a neuron's own annotation.
+   */
+  alias?: string;
+}
 
 /**
- * The service builds the label from a template, so one request can carry
- * several columns joined by a separator. A second column comes back as tags.
+ * Datastack -> what to ask for. The service also offers flywire, fanc and
+ * zhengCA3; only projects whose table is known to hold the annotations the
+ * tab expects belong here. Schemas differ: Aedes names its status column
+ * `status`, BANC names it `banc_status`.
  */
-const LMB_LABEL_FIELDS: [string, Exclude<NeuronField, "status">][] = [
-  ["superclass", "super_class"],
-  ["class", "cell_class"],
-  ["type", "cell_type"],
-];
-const LMB_TAG_FIELD = "status";
+export const LMB_DATASETS: Record<string, LmbDataset> = {
+  wclee_aedes_brain: {
+    dataset: "aedes",
+    label: [
+      ["superclass", "super_class"],
+      ["class", "cell_class"],
+      ["type", "cell_type"],
+    ],
+    tag: "status",
+  },
+  brain_and_nerve_cord: {
+    dataset: "banc",
+    label: [
+      ["superclass", "super_class"],
+      ["class", "cell_class"],
+      ["type", "cell_type"],
+    ],
+    tag: "banc_status",
+    alias: "root_888",
+  },
+};
+
 const LMB_SEP = "|";
 /** The service's empty cell, and its empty tag. */
 const LMB_NA = "<NA>";
 
-export function lmbUrl(dataset: string): string {
-  const label = LMB_LABEL_FIELDS.map(([column]) => `{${column}}`).join(LMB_SEP);
+export function lmbUrl(cfg: LmbDataset): string {
+  const columns = cfg.label.map(([column]) => column);
+  if (cfg.alias !== undefined) columns.push(cfg.alias);
+  const template = columns.map((column) => `{${column}}`).join(LMB_SEP);
   return (
-    `${LMB_ANNOTATIONS}/${dataset}/live/` +
-    `${encodeURIComponent(label)}/${LMB_TAG_FIELD}/info`
+    `${LMB_ANNOTATIONS}/${cfg.dataset}/live/${encodeURIComponent(template)}/` +
+    (cfg.tag === undefined ? "" : `${cfg.tag}/`) +
+    "info"
   );
 }
 
@@ -164,23 +198,35 @@ export async function fetchLmbNeuronMeta(
   datastack: string | undefined,
   force = false,
 ): Promise<NeuronMeta | undefined> {
-  const dataset = datastack === undefined ? undefined : LMB_DATASETS[datastack];
-  if (dataset === undefined) return undefined;
-  const url = lmbUrl(dataset);
-  const response = await fetch(url, force ? { cache: "reload" } : {});
+  const cfg = datastack === undefined ? undefined : LMB_DATASETS[datastack];
+  if (cfg === undefined) return undefined;
+  const response = await fetch(lmbUrl(cfg), force ? { cache: "reload" } : {});
   if (response.status === 404) return undefined;
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return parseSegmentProperties(await response.json(), dataset);
+  return parseSegmentProperties(await response.json(), cfg);
+}
+
+/**
+ * One SeaTable status cell, as the service tags it. BANC records a SET of
+ * flags in one cell and the service tags the whole joined string, so its
+ * 72,975 neurons carry 2,040 distinct tags built from 110 values: splitting
+ * them is what makes a filter on one of those values possible at all.
+ */
+function statusValues(tag: string): string[] {
+  return tag
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s !== "" && s !== LMB_NA);
 }
 
 /**
  * A Neuroglancer segment property map as the LMB serves it: ids, one label
- * column holding LMB_LABEL_FIELDS joined by LMB_SEP, and one tags column.
- * Exported for tests.
+ * column holding cfg.label (and cfg.alias) joined by LMB_SEP, and one tags
+ * column. Exported for tests.
  */
 export function parseSegmentProperties(
   obj: unknown,
-  dataset: string,
+  cfg: LmbDataset,
 ): NeuronMeta {
   const inline = (obj as { inline?: { [k: string]: unknown } } | null)?.inline;
   const ids = inline?.ids;
@@ -200,29 +246,39 @@ export function parseSegmentProperties(
   // Only offer a filter for a column some neuron actually fills: a select
   // whose every choice is "any" is worse than no select.
   const seen = new Set<NeuronField>();
+  const aliases: [string, NeuronAnnotation][] = [];
   for (let i = 0; i < ids.length; i++) {
     const rec: NeuronAnnotation = {};
     const parts = String(
       (Array.isArray(labels) ? labels[i] : undefined) ?? "",
     ).split(LMB_SEP);
-    LMB_LABEL_FIELDS.forEach(([, field], j) => {
+    cfg.label.forEach(([, field], j) => {
       const value = (parts[j] ?? "").trim();
       if (value === "" || value === LMB_NA) return;
       rec[field] = value;
       seen.add(field);
     });
     const mine = Array.isArray(tagValues) ? tagValues[i] : undefined;
-    const status = (Array.isArray(mine) ? mine : [])
-      .map((k: unknown) => tags[Number(k)] ?? "")
-      .filter((s: string) => s !== "" && s !== LMB_NA);
+    const status = (Array.isArray(mine) ? mine : []).flatMap((k: unknown) =>
+      statusValues(tags[Number(k)] ?? ""),
+    );
     if (status.length > 0) {
       rec.status = status;
       seen.add("status");
     }
     neurons.set(String(ids[i]), rec);
+    if (cfg.alias !== undefined) {
+      const old = (parts[cfg.label.length] ?? "").trim();
+      if (old !== "" && old !== LMB_NA) aliases.push([old, rec]);
+    }
+  }
+  // After every live id, so an alias can only fill a gap, never shadow a
+  // neuron's own annotation.
+  for (const [old, rec] of aliases) {
+    if (!neurons.has(old)) neurons.set(old, rec);
   }
   return {
-    source: `SeaTable (${dataset})`,
+    source: `SeaTable (${cfg.dataset})`,
     origin: new URL(LMB_ANNOTATIONS).host,
     fields: NEURON_FIELDS.filter((f) => seen.has(f)),
     neurons,
