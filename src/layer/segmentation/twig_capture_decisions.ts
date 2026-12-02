@@ -536,34 +536,65 @@ export class DecisionStore {
       if (/does not exist/i.test(detail)) return new Map();
       throw new Error(`CAVE query failed (${response.status}): ${detail}`);
     }
-    const rows = await response.json();
-    const out = new Map<string, DecisionRow>();
-    for (const r of rows as any[]) {
-      const tag2 = String(r.tag2 ?? "");
-      const cand = candOf(tag2);
-      if (cand === "") continue;
-      const row: DecisionRow = {
-        id: Number(r.id),
-        tag: String(r.tag ?? ""),
-        cand,
-        tag2,
-        created: Number(r.created ?? 0),
-      };
-      // LATEST WINS, and the tie-break is `id`, not row order.
-      //
-      // `created` is the SERVER's millisecond clock, so it is comparable
-      // across reviewers -- a skewed browser clock cannot win a race. But two
-      // rows can share a millisecond (a double click, or two reviewers at
-      // once), and the order rows come back in is not guaranteed, so
-      // comparing on `created` alone would resolve those nondeterministically.
-      // `id` is server-assigned and monotonic.
-      //
-      // WHOEVER BUILDS GROUND TRUTH FROM THIS TABLE MUST APPLY THE SAME RULE.
-      // A candidate reviewed twice has two rows, and taking both yields
-      // contradictory labels.
-      // new_neuron rows are folded in beside the pair verdict, not over it.
-      out.set(cand, foldDecision(out.get(cand), row));
-    }
-    return out;
+    // Ids quoted before parsing: root ids exceed 2^53 (see liveQuery).
+    const text = await response.text();
+    const rows = JSON.parse(text.replace(/(:\s*)(\d{16,})/g, '$1"$2"'));
+    return foldRows(rows as any[]);
   }
+}
+
+/**
+ * Decision rows as a map from candidate id to the verdict that stands.
+ *
+ * A row is found under `cand=`, the candidate's root WHEN REVIEWED, and also
+ * under the candidate's root TODAY (`pt2_root_id`, which the live query
+ * resolves from the bound point). A root is a version: once the candidate is
+ * edited, a later run of the model (Twig Selector, or a newer cluster file)
+ * lists it under a new id, and a "not a merge" recorded against the old id
+ * would otherwise come back as a fresh suggestion. The alias is left out
+ * when the candidate has since been joined to the neuron (both points on one
+ * root), and never replaces a row recorded against that id itself.
+ */
+export function foldRows(rows: readonly any[]): Map<string, DecisionRow> {
+  const out = new Map<string, DecisionRow>();
+  const today = new Map<string, string>();
+  for (const r of rows) {
+    const tag2 = String(r.tag2 ?? "");
+    const cand = candOf(tag2);
+    if (cand === "") continue;
+    const now = r.pt2_root_id == null ? "" : String(r.pt2_root_id);
+    if (
+      /^\d{16,}$/.test(now) &&
+      now !== cand &&
+      now !== String(r.pt_root_id ?? "")
+    ) {
+      today.set(cand, now);
+    }
+    const row: DecisionRow = {
+      id: Number(r.id),
+      tag: String(r.tag ?? ""),
+      cand,
+      tag2,
+      created: Number(r.created ?? 0),
+    };
+    // LATEST WINS, and the tie-break is `id`, not row order.
+    //
+    // `created` is the SERVER's millisecond clock, so it is comparable
+    // across reviewers -- a skewed browser clock cannot win a race. But two
+    // rows can share a millisecond (a double click, or two reviewers at
+    // once), and the order rows come back in is not guaranteed, so
+    // comparing on `created` alone would resolve those nondeterministically.
+    // `id` is server-assigned and monotonic.
+    //
+    // WHOEVER BUILDS GROUND TRUTH FROM THIS TABLE MUST APPLY THE SAME RULE.
+    // A candidate reviewed twice has two rows, and taking both yields
+    // contradictory labels.
+    // new_neuron rows are folded in beside the pair verdict, not over it.
+    out.set(cand, foldDecision(out.get(cand), row));
+  }
+  for (const [cand, now] of today) {
+    const row = out.get(cand);
+    if (row !== undefined && !out.has(now)) out.set(now, row);
+  }
+  return out;
 }

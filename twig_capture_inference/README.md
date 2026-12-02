@@ -1,45 +1,24 @@
 # Twig Capture: merge suggestions in the browser
 
-![Twig Selector demo on Aedes: a small neuron is predicted in the browser, a large-merge suggestion is unticked, and 16 large fragments are staged](docs/twig_selector_aedes_small_neuron.gif)
+![Twig Capture tutorial on BANC: a neuron is queued in the Twig Selector, merges are predicted in the browser, the suggestions at p ≥ 0.75 are staged, one large merge is unticked, and the 3D view is rotated](docs/twig_capture_banc_tutorial.gif)
 
-*Aedes `648518347598210451`, a small neuron (166 L2 nodes). Merge candidates
-are predicted on this laptop's GPU at level 1: 107 regions in about 20
-minutes, 266 suggestions. The GIF is a time-lapse while the model runs. The
-17 at p ≥ 0.75 are staged with **Stage all**. One, tagged **large merge**,
-is a whole other neuron with its own soma, so it is unticked. The other 16
-add large pieces of the neuron's terminal arbor. The cursor rests on
-**Merge staged** without clicking it.*
+*BANC IN08A007 `720575941596303909` (316 L2 nodes), start to finish in the
+[BANC viewer](https://radagast.hms.harvard.edu/twigcapture_banc/):*
 
-![Twig Selector demo on CRANTb: a small neuron is predicted in the browser, a large-merge suggestion is unticked, and 84 fragments are staged](docs/twig_selector_crantb_small_neuron.gif)
-
-*CRANTb `576460752752552273` (177 L2 nodes), the same flow on the ant
-dataset: 120 regions in about 70 minutes, 958 suggestions. The 85 at
-p ≥ 0.75 are staged. One, tagged **large merge** (2,453 synapses), is a
-bushy mass that is not part of this neuron and is unticked. The other 84
-(3,872 synapses) fill in branches all along the neuron. The cursor rests on
-**Merge staged** without clicking it.*
-
-**BANC.** Every BANC neuron with cluster results is large, so these two
-show the review tab on those results (model `banc_v2.0`) rather than a
-prediction in the browser. Neither neuron has been edited since its run.
-
-![Twig Capture on BANC: an FB2B_b neuron's cluster suggestions are filtered and 37 fragments are staged](docs/twig_capture_banc_fb2b.gif)
-
-*BANC FB2B_b `720575941536769512` (226 L2 nodes searched, 448
-suggestions). The **mito** filter is set to **hide mito**, and the 37
-remaining suggestions at p ≥ 0.75 (173 synapses, 9 with 5 or more L2
-nodes) are staged with **Stage all**. The view then zooms in on the
-dendrites, where most of them sit. The cursor rests on **Merge staged**
-without clicking it.*
-
-![Twig Capture on BANC: a Delta7 neuron with 1,030 cluster suggestions, 83 fragments staged](docs/twig_capture_banc_delta7.gif)
-
-*BANC Delta7 `720575941535847139` (403 L2 nodes searched, 1,030
-suggestions, 204 of them at p ≥ 0.75). With mito hidden, the 83 at
-p ≥ 0.8 are staged (240 synapses, up to 20 L2 nodes each). The list shows
-at most 100 rows, so a higher threshold keeps the whole set in one stage.
-The view zooms in on the arbour, where a large fragment (light blue) and
-many smaller ones are added. Nothing is merged.*
+1. *In **Twig Selector**, the root id is typed and **Add**ed. The queue
+   shows its size (177 regions) and a time estimate.*
+2. ***Run** predicts merges on this laptop's GPU (WebGPU, the `joint_ft`
+   model): 191 regions with the coverage pass, 18,885 patches, 1,552
+   suggestions. The GIF is a time-lapse of about 100 minutes; CAVE was under
+   load, and the model itself took 72 ms per patch.*
+3. ***Open in Twig Capture** lists the suggestions. A click on a row jumps
+   to it, with the neuron in lime and the candidate in magenta.*
+4. ***Stage all** stages the 163 at p ≥ 0.75. Staging edits nothing.*
+5. *One staged row is tagged **large merge**: a backbone-proofread neuron
+   of 1,470 L2 nodes and 21,379 synapses, which is not part of this one. It
+   is unticked, leaving 162 (1,873 synapses).*
+6. *The 3D view is rotated to check the staged pieces along the arbour.
+   **Merge staged** is not clicked.*
 
 ## Links
 
@@ -187,8 +166,14 @@ on an Apple M1 Max, against 81 ms with ONNX Runtime. EM for the next
 regions is fetched and cut out while the GPU scores the current one. Aedes
 `648518347555976042` (36 regions, 2,477 patches) went from 512 s to about
 150 s, with identical suggestions. Expect about 7 s per region, so a few minutes for a small
-neuron and longer for a big one. On the CPU, expect about 3 s per patch.
-There, set sites/pair to 1 and cap max regions. The **device** setting can
+neuron and longer for a big one. On the CPU, expect about 3 s per patch
+per core. The model runs on up to four cores at once (one is left for the
+page; a 4-core machine uses three), each in its own worker with its own
+copy of the model: measured on an M1 Max in headless Chromium, 8 patches
+took 25.2 s on one worker, 12.9 s on two and 6.6 s on four, with identical
+outputs. To measure a machine, run
+`await twigCaptureCheck.cpuSpeed("<model url>", [1, 3])` in the console.
+On the CPU, set sites/pair to 1 and cap max regions. The **device** setting can
 also pick **GPU (ONNX Runtime)**, the previous GPU path.
 
 *Round 5 (2026-11-30), Apple M1 Max, Chrome.* Timestamp queries showed
@@ -245,6 +230,11 @@ in [SPLITTER.md](SPLITTER.md). The python side is the `splitter` branch of
 twigcapture.
 
 ## Something went wrong?
+
+If CAVE stops answering (it replies with a 5xx, or the browser reports
+"HTTP error 0: Network or CORS error"), a queued neuron waits and asks
+again for about five minutes before it is marked failed. The failure then
+says CAVE is not answering: run the neuron again later.
 
 Press **Copy diagnostics**, or **Copy report** next to a failed neuron, and
 paste the text into a message to us. It holds your browser and OS, GPU

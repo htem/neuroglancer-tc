@@ -1,15 +1,16 @@
 ## Twig Capture (this fork)
 
-![Twig Capture: a small CRANTb neuron is queued in the Twig Selector, merge candidates are predicted in the browser, and 84 fragments are staged for review](twig_capture_inference/docs/twig_selector_crantb_small_neuron.gif)
+![Twig Capture tutorial on BANC: a neuron is queued in the Twig Selector, merges are predicted in the browser, the suggestions at p ≥ 0.75 are staged, one large merge is unticked, and the 3D view is rotated](twig_capture_inference/docs/twig_capture_banc_tutorial.gif)
 
 _Merge suggestions for undertraced neurons, predicted in your browser and
-reviewed in neuroglancer. Above, CRANTb `576460752752552273` is a small
-neuron (177 L2 nodes). Merges are predicted on this laptop's GPU (the GIF is
-a time-lapse of about 70 min). The 85 candidates at p ≥ 0.75 are staged in
-**Twig Capture**; one tagged **large merge** is not part of the neuron and
-is unticked, and the other 84 fill in branches all along it, ready for
-**Merge staged**. Aedes and BANC examples are in
-[`twig_capture_inference/README.md`](twig_capture_inference/README.md)._
+reviewed in neuroglancer. Above, BANC IN08A007 `720575941596303909` (316 L2
+nodes) is queued in **Twig Selector** and merges are predicted on this
+laptop's GPU (the GIF is a time-lapse of about 100 min, with CAVE under
+load). **Open in Twig Capture** lists the 1,552 suggestions. A click on a
+row shows the neuron in lime and the candidate in magenta. **Stage all**
+stages the 163 at p ≥ 0.75. One, tagged **large merge**, is another
+proofread neuron and is unticked. The other 162 (1,873 synapses) fill in
+the arbour, ready for **Merge staged**. Nothing is merged in the GIF._
 
 | dataset | viewer                                               |
 | ------- | ---------------------------------------------------- |

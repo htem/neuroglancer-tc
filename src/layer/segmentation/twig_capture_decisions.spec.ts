@@ -4,6 +4,7 @@ import {
   alignedVolume,
   decisionsAllowed,
   foldDecision,
+  foldRows,
   isNotAMerge,
 } from "#src/layer/segmentation/twig_capture_decisions.js";
 
@@ -71,5 +72,53 @@ describe("foldDecision: new_neuron is a note beside the pair verdict", () => {
   it("only no_merge says do not join", () => {
     expect(isNotAMerge("no_merge")).toBe(true);
     expect(isNotAMerge("new_neuron")).toBe(false);
+  });
+});
+
+describe("foldRows", () => {
+  const row = (o: Record<string, unknown>) => ({
+    id: 1,
+    tag: "no_merge",
+    created: 1,
+    pt_root_id: "720575941596303909",
+    pt2_root_id: "720575941598574213",
+    tag2: "src=f;cand=720575941598574213;ctr=1,2,3",
+    ...o,
+  });
+  it("finds a verdict under the candidate's root today as well", () => {
+    const m = foldRows([row({ pt2_root_id: "720575941700000001" })]);
+    expect(m.get("720575941598574213")?.tag).toBe("no_merge");
+    expect(m.get("720575941700000001")?.tag).toBe("no_merge");
+  });
+  it("adds no alias when the root is unchanged or unknown", () => {
+    expect(foldRows([row({})]).size).toBe(1);
+    expect(foldRows([row({ pt2_root_id: null })]).size).toBe(1);
+    expect(foldRows([row({ pt2_root_id: "0" })]).size).toBe(1);
+  });
+  it("adds no alias when the candidate was joined to the neuron", () => {
+    const m = foldRows([
+      row({ tag: "merge", pt2_root_id: "720575941596303909" }),
+    ]);
+    expect(m.size).toBe(1);
+  });
+  it("keeps a row recorded against the new id itself", () => {
+    const m = foldRows([
+      row({ pt2_root_id: "720575941700000001" }),
+      row({
+        id: 2,
+        tag: "merge",
+        tag2: "src=g;cand=720575941700000001;ctr=1,2,3",
+        pt2_root_id: "720575941700000001",
+      }),
+    ]);
+    expect(m.get("720575941700000001")?.tag).toBe("merge");
+    expect(m.get("720575941598574213")?.tag).toBe("no_merge");
+  });
+  it("still lets the latest row for one candidate win", () => {
+    const m = foldRows([
+      row({ id: 5, created: 9, tag: "unsure" }),
+      row({ id: 2, created: 3 }),
+    ]);
+    expect(m.get("720575941598574213")?.tag).toBe("unsure");
   });
 });
