@@ -62,6 +62,7 @@ import type {
 import {
   DecisionStore,
   decisionsAllowed,
+  findDecision,
   foldDecision,
   isNotAMerge,
 } from "#src/layer/segmentation/twig_capture_decisions.js";
@@ -1582,9 +1583,11 @@ export class TwigCaptureTab extends Tab {
 
   /** The recorded verdict for a row, from whichever view it is listed in. */
   private decisionFor(c: TwigCandidate): DecisionRow | undefined {
-    return c._lite
-      ? this.allDecisions.get(c.target_segment_id)
-      : this.decisions.get(c.target_segment_id);
+    return findDecision(
+      c._lite ? this.allDecisions : this.decisions,
+      c._root ?? this.active?.root_id,
+      c.target_segment_id,
+    );
   }
 
   /** A result file, fetched once and cached; the active file if it is that. */
@@ -2676,7 +2679,8 @@ export class TwigCaptureTab extends Tab {
           const own = await this.resultForFile(file);
           if (own === undefined) continue;
           const root = await this.currentNeuronRoot(own);
-          for (const [k, v] of await store.fetchForNeuron(root)) all.set(k, v);
+          for (const [k, v] of await store.fetchForNeuron(root, own.root_id))
+            all.set(k, v);
           if (this.active !== result) return;
         }
         this.decisions = all;
@@ -2692,7 +2696,7 @@ export class TwigCaptureTab extends Tab {
     try {
       const root = await this.currentNeuronRoot(result);
       if (this.active !== result) return;
-      const found = await store.fetchForNeuron(root);
+      const found = await store.fetchForNeuron(root, result.root_id);
       if (this.active !== result) return;
       this.decisions = found;
       this.render();
@@ -4583,7 +4587,11 @@ export class TwigCaptureTab extends Tab {
     const seen = new Set<string>();
     while (cur !== undefined && !seen.has(cur)) {
       seen.add(cur);
-      const d = this.decisions.get(cur);
+      const d = findDecision(
+        this.decisions,
+        candidate._root ?? this.active?.root_id,
+        cur,
+      );
       if (d && d.tag === "no_merge") return cur;
       cur = parents.get(cur);
     }
