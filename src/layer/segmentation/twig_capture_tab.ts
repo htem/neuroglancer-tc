@@ -71,6 +71,7 @@ import type {
   NeuronMeta,
 } from "#src/layer/segmentation/twig_capture_neurons.js";
 import {
+  fetchLmbNeuronMeta,
   fetchNeuronMeta,
   fieldOptions,
   hasNeuronFilters,
@@ -536,6 +537,8 @@ interface GrapheneLike {
 interface CatalogEntry {
   file: string;
   root_id: string;
+  /** The datastack the run was against; the same for every entry. */
+  dataset?: string;
   timestamp?: string;
   candidate_count?: number;
   n_review?: number;
@@ -1404,14 +1407,25 @@ export class TwigCaptureTab extends Tab {
     if (!force && this.neuronMetaFor === base) return;
     this.neuronMetaFor = base;
     this.neuronMeta = undefined;
+    // listDataset() reads the open result or the all-neurons table, neither
+    // of which exists yet; the catalog's entries carry it.
+    const datastack = this.catalog.find((e) => e.dataset)?.dataset;
     try {
-      const meta = await fetchNeuronMeta(base, force);
+      // The catalog's own file wins: it is generated for exactly these roots,
+      // by this project, and does not depend on anyone else's uptime. Only
+      // when there is none does the public service stand in.
+      const meta =
+        (await fetchNeuronMeta(base, force)) ??
+        (await fetchLmbNeuronMeta(datastack, force));
       if (this.neuronMetaFor !== base) return; // catalog switched meanwhile
       this.neuronMeta = meta;
     } catch (e) {
       if (this.neuronMetaFor !== base) return;
-      // Optional: without it the tab simply has no neuron filters.
-      console.warn(`[twig-capture] could not read ${NEURON_META_FILE}: ${e}`);
+      // Optional: without it the tab simply has no neuron filters. Forget
+      // the attempt, so a blip is retried on the next listing rather than
+      // leaving the tab without filters until Refresh.
+      this.neuronMetaFor = "";
+      console.warn(`[twig-capture] could not read neuron annotations: ${e}`);
     }
     this.renderNeuronFilters();
     this.rebuildRootList();
@@ -1460,7 +1474,8 @@ export class TwigCaptureTab extends Tab {
     head.textContent = `neuron ${open ? "\u25be" : "\u25b8"}`;
     head.title =
       `Filter neurons by their ${meta.source ?? "SeaTable"} annotations ` +
-      `(${NEURON_META_FILE}${meta.generated ? `, ${meta.generated.slice(0, 16)}` : ""}). ` +
+      `(${meta.origin ?? NEURON_META_FILE}` +
+      `${meta.generated ? `, ${meta.generated.slice(0, 16)}` : ""}). ` +
       "Narrows the all-neurons list and the root-id picker. " +
       `Click to ${open ? "hide" : "show"} them.`;
     head.addEventListener("click", () => {

@@ -6,8 +6,10 @@ import {
   BLANK,
   fieldOptions,
   hasNeuronFilters,
+  lmbUrl,
   neuronLabel,
   parseNeuronMeta,
+  parseSegmentProperties,
   passesNeuronFilters,
 } from "#src/layer/segmentation/twig_capture_neurons.js";
 
@@ -112,5 +114,83 @@ describe("helpers", () => {
     expect(hasNeuronFilters({})).toBe(false);
     expect(hasNeuronFilters({ flow: "" })).toBe(false);
     expect(hasNeuronFilters({ flow: "efferent" })).toBe(true);
+  });
+});
+
+describe("parseSegmentProperties", () => {
+  // The shape the LMB's transform-service actually returns, cut to 3 ids.
+  const PROPS = {
+    "@type": "neuroglancer_segment_properties",
+    inline: {
+      ids: ["648518347606497160", "648518347673977668", "648518347485777673"],
+      properties: [
+        {
+          id: "labels",
+          type: "label",
+          values: [
+            "cb_intrinsic|ALPN|ALIC_adPN",
+            "<NA>|<NA>|<NA>",
+            "cb_sensory|ORN|<NA>",
+          ],
+        },
+        {
+          id: "tags",
+          type: "tags",
+          tags: ["<NA>", "proofread", "fragment"],
+          values: [[1], [0], []],
+        },
+      ],
+    },
+  };
+
+  it("splits the label template into fields and reads the tag", () => {
+    const meta = parseSegmentProperties(PROPS, "aedes");
+    expect(meta.neurons.get("648518347606497160")).toEqual({
+      super_class: "cb_intrinsic",
+      cell_class: "ALPN",
+      cell_type: "ALIC_adPN",
+      status: ["proofread"],
+    });
+    // A column the service has no value for is absent, not "<NA>".
+    expect(meta.neurons.get("648518347485777673")).toEqual({
+      super_class: "cb_sensory",
+      cell_class: "ORN",
+    });
+    // Every id is present, even one annotated with nothing at all.
+    expect(meta.neurons.get("648518347673977668")).toEqual({});
+    expect(meta.neurons.size).toBe(3);
+  });
+
+  it("offers a filter only for a field some neuron fills", () => {
+    const meta = parseSegmentProperties(PROPS, "aedes");
+    // flow is not asked for; status is, and one neuron has it.
+    expect(meta.fields).toEqual([
+      "super_class",
+      "cell_class",
+      "cell_type",
+      "status",
+    ]);
+    const bare = parseSegmentProperties(
+      { inline: { ids: ["1"], properties: [] } },
+      "aedes",
+    );
+    expect(bare.fields).toEqual([]);
+    expect(bare.neurons.get("1")).toEqual({});
+  });
+
+  it("names where it came from, and rejects anything else", () => {
+    const meta = parseSegmentProperties(PROPS, "aedes");
+    expect(meta.source).toBe("SeaTable (aedes)");
+    expect(meta.origin).toBe("flyem.mrc-lmb.cam.ac.uk");
+    expect(() => parseSegmentProperties({ inline: {} }, "aedes")).toThrow();
+    expect(() => parseSegmentProperties(null, "aedes")).toThrow();
+  });
+
+  it("builds the templated url the service expects", () => {
+    expect(lmbUrl("aedes")).toBe(
+      "https://flyem.mrc-lmb.cam.ac.uk/transform-service/" +
+        "segmentation_annotations/aedes/live/" +
+        "%7Bsuperclass%7D%7C%7Bclass%7D%7C%7Btype%7D/status/info",
+    );
   });
 });
