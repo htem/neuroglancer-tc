@@ -567,3 +567,35 @@
 .neuroglancer-twig-capture-neuron-chip {
   cursor: pointer;
 }
+
+/* Twig Selector: merge is blue and split is red, on the model's address, its
+   buttons, its status and the button that opens its results. */
+.neuroglancer-twig-selector-merge {
+  --twig-selector-text: #8bf;
+  --twig-selector-fill: #1b4a80;
+}
+.neuroglancer-twig-selector-split {
+  --twig-selector-text: #f88;
+  --twig-selector-fill: #7a2222;
+}
+label.neuroglancer-twig-selector-merge,
+label.neuroglancer-twig-selector-split,
+.neuroglancer-twig-capture-tag.neuroglancer-twig-selector-merge,
+.neuroglancer-twig-capture-tag.neuroglancer-twig-selector-split {
+  color: var(--twig-selector-text);
+  border-color: var(--twig-selector-fill);
+}
+button.neuroglancer-twig-selector-merge,
+button.neuroglancer-twig-selector-split,
+.neuroglancer-twig-selector-merge > button,
+.neuroglancer-twig-selector-split > button {
+  background: var(--twig-selector-fill);
+  border-color: var(--twig-selector-text);
+}
+button.neuroglancer-twig-selector-merge:hover:not(:disabled),
+button.neuroglancer-twig-selector-split:hover:not(:disabled),
+.neuroglancer-twig-selector-merge > button:hover:not(:disabled),
+.neuroglancer-twig-selector-split > button:hover:not(:disabled) {
+  background: var(--twig-selector-fill);
+  filter: brightness(1.25);
+}

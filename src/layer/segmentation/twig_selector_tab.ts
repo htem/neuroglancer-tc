@@ -1335,6 +1335,7 @@ export class TwigSelectorTab extends Tab {
     wrap.appendChild(document.createTextNode(label + " "));
     wrap.appendChild(el);
     row.appendChild(wrap);
+    return wrap;
   }
 
   /** "Run merge model" / "Run split model" and the re-run beside it. */
@@ -1343,6 +1344,7 @@ export class TwigSelectorTab extends Tab {
     const row = document.createElement("div");
     row.classList.add("neuroglancer-twig-capture-controls");
     const run = this.runButtons[model];
+    row.classList.add(`neuroglancer-twig-selector-${model}`);
     run.classList.add("neuroglancer-twig-capture-merge");
     run.title = title;
     run.addEventListener("click", () => void state.run(model));
@@ -1383,7 +1385,7 @@ export class TwigSelectorTab extends Tab {
       "merge model",
       model,
       "URL of the ONNX model. Downloaded once and cached in this browser.",
-    );
+    ).classList.add("neuroglancer-twig-selector-merge");
     const file = document.createElement("input");
     file.type = "file";
     file.accept = ".onnx";
@@ -1434,7 +1436,7 @@ export class TwigSelectorTab extends Tab {
       url,
       "URL of the split model's ONNX file. The files stage_a.json and " +
         "fusion.json are read from the same folder.",
-    );
+    ).classList.add("neuroglancer-twig-selector-split");
     box.appendChild(row);
     const scan = document.createElement("div");
     scan.classList.add("neuroglancer-twig-capture-filters");
@@ -1755,6 +1757,7 @@ export class TwigSelectorTab extends Tab {
     const state = this.layer.twigSelector;
     const tag = document.createElement("span");
     tag.classList.add("neuroglancer-twig-capture-tag");
+    tag.classList.add("neuroglancer-twig-selector-split");
     const p = item.split.progress;
     const result = state.splitToOpen(item);
     if (item.split.status === "running" && p) {
@@ -1860,6 +1863,7 @@ export class TwigSelectorTab extends Tab {
       const cached = state.cached(item.root) ?? state.cachedAnyLevel(item.root);
       const status = document.createElement("span");
       status.classList.add("neuroglancer-twig-capture-tag");
+      if (cached) status.classList.add("neuroglancer-twig-selector-merge");
       const p = item.progress;
       if (item.status === "running" && p) {
         status.textContent =
@@ -1933,6 +1937,7 @@ export class TwigSelectorTab extends Tab {
       if (splitResult !== undefined) {
         const open = document.createElement("button");
         open.classList.add("neuroglancer-twig-capture-merge");
+        open.classList.add("neuroglancer-twig-selector-split");
         open.textContent = splitResult.partial
           ? "Open splits so far"
           : "Open in Twig Splitter";
@@ -1942,6 +1947,7 @@ export class TwigSelectorTab extends Tab {
       if (cached) {
         const open = document.createElement("button");
         open.classList.add("neuroglancer-twig-capture-merge");
+        open.classList.add("neuroglancer-twig-selector-merge");
         open.textContent = "Open in Twig Capture";
         open.addEventListener("click", () => state.open(item.root));
         actions.appendChild(open);
@@ -1951,6 +1957,7 @@ export class TwigSelectorTab extends Tab {
         // rest as it comes.
         const open = document.createElement("button");
         open.classList.add("neuroglancer-twig-capture-merge");
+        open.classList.add("neuroglancer-twig-selector-merge");
         open.textContent = "Open so far";
         open.title =
           "Open the suggestions found so far in Twig Capture. Press Refresh " +
