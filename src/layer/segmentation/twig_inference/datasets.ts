@@ -81,10 +81,10 @@ export const DEFAULT_MODEL_URL =
 
 /**
  * The split model: a fused splitter2_hard (ep 10). Its directory also holds
- * stage_a.json and fusion.json (scripts/build_split_model.sh). Empty until it
- * is served somewhere: the Twig Selector then asks for a URL.
+ * stage_a.json and fusion.json (scripts/build_split_model.sh).
  */
-export const DEFAULT_SPLIT_MODEL_URL = "";
+export const DEFAULT_SPLIT_MODEL_URL =
+  "https://radagast.hms.harvard.edu/twigcapture_dev/models/splitter2_hard_ep10/split_fp32c2d.onnx";
 
 export const TWIG_DATASETS: TwigDataset[] = [
   {
