@@ -30,6 +30,7 @@
   },
   {
    "type": "segmentation",
+   "selectedAlpha": 0.3,
    "source": "graphene://middleauth+https://data.proofreading.zetta.ai/segmentation/table/kronauer_ant_x1",
    "toolBindings": {
     "M": "grapheneMergeSegments",
@@ -47,5 +48,6 @@
   "visible": true,
   "layer": "seg"
  },
+ "showSlices": false,
  "layout": "xy-3d"
 }

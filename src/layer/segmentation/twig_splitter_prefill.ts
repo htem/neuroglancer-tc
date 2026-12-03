@@ -86,6 +86,14 @@ export interface GrapheneStateLike {
 /** graphene's GrapheneGraphSource, as far as the splitter touches it. */
 export interface SplitterGraph {
   getRoot?(id: bigint): Promise<bigint>;
+  /** getRoot without its status messages: see GrapheneGraphSource. */
+  getRootQuiet?(id: bigint): Promise<bigint>;
+  graphServer?: {
+    undoOperation(
+      operationId: string,
+      signal?: AbortSignal,
+    ): Promise<{ newRoots: bigint[]; operationId: string | undefined }>;
+  };
   state?: GrapheneStateLike;
 }
 
@@ -94,6 +102,12 @@ export interface SplitterConnection {
   state?: GrapheneStateLike;
   segmentsState?: { timestamp?: { value: number | undefined } };
   annotationToNanometers?(): ArrayLike<number> | undefined;
+  /** Submits the points in the multicut tool; true when a cut was made. */
+  submitMulticut?(
+    annotationToNanometers: ArrayLike<number>,
+    signal?: AbortSignal,
+    silent?: boolean,
+  ): Promise<boolean>;
 }
 
 /** The site whose points this session put into the multicut tool. */
@@ -206,6 +220,50 @@ export function planPrefill(
   return { kind: "prefill", root: rootA, sinks, sources, dropped };
 }
 
+/** Every supervoxel the file lists for a side, the points' own included. */
+export function listedSupervoxels(side: SplitSite["side_a"]): string[] {
+  return [
+    ...new Set([
+      side.point.supervoxel_id,
+      ...side.extra_points.map((p) => p.supervoxel_id),
+      ...side.supervoxel_ids,
+    ]),
+  ];
+}
+
+/**
+ * The plan with every listed supervoxel of both sides labelled.
+ *
+ * The server refuses a cut whose piece holds labelled supervoxels only, unless
+ * all their neighbours are labelled too (PyChunkedGraph, IsolatingCutException).
+ * With a few points a side that is what a small fragment comes to, although
+ * the cut is the one suggested. A listed supervoxel has no position of its own
+ * in the file; its side's point stands in, which the server uses for the
+ * bounding box only.
+ */
+export function widenPlan(
+  site: SplitSite,
+  roots: ReadonlyMap<string, bigint>,
+  plan: Extract<PrefillPlan, { kind: "prefill" }>,
+): Extract<PrefillPlan, { kind: "prefill" }> {
+  const taken = new Set([...plan.sinks, ...plan.sources].map((p) => p.sv));
+  const widen = (side: SplitSite["side_a"], points: PlannedPoint[]) => {
+    const out = [...points];
+    for (const id of listedSupervoxels(side)) {
+      const sv = BigInt(id);
+      if (roots.get(id) !== plan.root || taken.has(sv)) continue;
+      taken.add(sv);
+      out.push({ sv, position: Float32Array.from(points[0].position) });
+    }
+    return out;
+  };
+  return {
+    ...plan,
+    sinks: widen(site.side_a, plan.sinks),
+    sources: widen(site.side_b, plan.sources),
+  };
+}
+
 /**
  * Put a plan into the multicut state. The order matters:
  *
@@ -261,12 +319,32 @@ export function holdsPrefill(
   return n > 0;
 }
 
-/** Does the multicut state hold anything at all? */
+/**
+ * Does the multicut state hold any point? A focus segment without points is
+ * not a cut in progress: one can be left over, or restored from a link, and
+ * shows nothing in the tool.
+ */
 export function multicutInUse(state: MulticutStateLike): boolean {
+  return state.sinks.size > 0 || state.sources.size > 0;
+}
+
+/**
+ * Is every point in the state on a supervoxel of one suggested site? Then they
+ * are a pre-fill placed before a reload: points are saved in the link, and the
+ * session that placed them is gone. A point placed by hand elsewhere makes
+ * this false.
+ */
+export function isLeftoverPrefill(
+  state: MulticutStateLike,
+  sites: readonly SplitSite[],
+): boolean {
+  const points = [...state.sinks, ...state.sources];
   return (
-    state.focusSegment.value !== undefined ||
-    state.sinks.size > 0 ||
-    state.sources.size > 0
+    points.length > 0 &&
+    sites.some((site) => {
+      const svs = new Set(siteSupervoxels(site));
+      return points.every((p) => svs.has(String(p.segmentId)));
+    })
   );
 }
 

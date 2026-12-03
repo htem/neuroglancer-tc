@@ -22,11 +22,11 @@
  * be two cells wrongly joined, each with a centre and two sides. This tab
  * lists them. Clicking a row flies there, shows the cell, puts side A (red)
  * and side B (blue) into graphene's own multicut tool and opens it. The
- * reviewer looks, and either submits the cut IN THAT TOOL or records "Not a
- * split" / "Unsure" here.
+ * reviewer looks, and either cuts or records "Not a split" / "Unsure" here.
  *
- * THIS TAB NEVER EDITS THE SEGMENTATION. The cut goes through Neuroglancer's
- * multicut code and is confirmed there (Submit, or Enter). When that cut
+ * TWO BUTTONS EDIT THE SHARED SEGMENTATION: Split submits the cut, through
+ * Neuroglancer's multicut code, and Undo cut undoes the newest one. The cut
+ * can also be submitted in the tool (Submit, or Enter). When a cut
  * separates the two sides, the session records split_executed with the
  * operation id. A site found already separated, by an edit not made here,
  * can be recorded with its own button; that row is marked found=separated
@@ -92,9 +92,15 @@ import { Tab } from "#src/widget/tab_view.js";
  * v0.1 (2026-11-30): first version. Catalog of split results, site list
  * with filters, pre-fill of the multicut tool, verdicts in CAVE.
  * v0.2 (2026-11-30): "Record split" on a site found already separated.
+ * v0.3 (2026-12-01): an undone cut can be judged again; a cut whose sides
+ * could not be looked up keeps its operation id; quiet root lookups.
+ * v0.4 (2026-12-02): Split makes the cut; Undo cut; Clear points; cell
+ * buttons; next after ruling; a cut that is not answered is checked.
+ * v0.5 (2026-12-02): a cut refused for taking off labelled points only is
+ * tried again with both sides labelled whole.
  */
-const TWIG_SPLITTER_VERSION = "v0.2";
-const TWIG_SPLITTER_DATE = "20261130";
+const TWIG_SPLITTER_VERSION = "v0.5";
+const TWIG_SPLITTER_DATE = "20261202";
 
 /**
  * The remembered split catalog, per browser and per dataset. Its own key, so
@@ -104,6 +110,16 @@ const SPLIT_CATALOG_URL_KEY = "neuroglancer-twig-splitter-catalog-url";
 
 /** Rows per page. A neuron can have hundreds of sites. */
 const PAGE = 100;
+
+/** Per browser: whether a ruling goes on to the next suggestion. */
+const NEXT_AFTER_RULING_KEY = "neuroglancer-twig-splitter-next-after-ruling";
+function readNextAfterRuling(): boolean {
+  try {
+    return localStorage.getItem(NEXT_AFTER_RULING_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 
 function fmt(x: number | null | undefined, digits = 2): string {
   return x === null || x === undefined || Number.isNaN(x)
@@ -185,7 +201,7 @@ function siteTooltip(site: SplitSite, status: SiteStatus): string {
   if (v !== undefined) {
     lines.push(
       `recorded: ${SPLIT_VERDICT_LABELS[v.tag]}` +
-        (v.found ? ", found already separated (not cut from this pane)" : "") +
+        (v.found ? ", found already separated" : "") +
         (v.cell ? `, cell ${v.cell}` : "") +
         (v.op ? `, operation ${v.op}` : ""),
     );
@@ -198,6 +214,13 @@ export class TwigSplitterTab extends Tab {
   private state: TwigSplitterState;
 
   private catalogUrl = "";
+  private cellNav = document.createElement("div");
+  private cellCount = document.createElement("span");
+  private prevCell: HTMLButtonElement | undefined;
+  private nextCell: HTMLButtonElement | undefined;
+  private undoButton: HTMLButtonElement | undefined;
+  private clearButton: HTMLButtonElement | undefined;
+  private nextAfterRuling = readNextAfterRuling();
   private catalog: SplitCatalogEntry[] = [];
   /** The newest run of each root in the catalog; built once per load. */
   private newest = new Map<string, SplitCatalogEntry>();
@@ -207,6 +230,12 @@ export class TwigSplitterTab extends Tab {
   private result: SplitResult | undefined;
   /** Bumped per file open; an older fetch that returns late is dropped. */
   private fileLoad = 0;
+  /**
+   * The file being fetched, "" when none is. One pick of a root reaches
+   * openFile two or three times (`input`, the `change` its blur fires,
+   * Enter): the file is downloaded once.
+   */
+  private fetching = "";
   private page = 0;
   /** Results of this browser opened together, for the run select. */
   private localNames: string[] = [];
@@ -243,11 +272,13 @@ export class TwigSplitterTab extends Tab {
   /** Supervoxels a finished sweep has asked about, per file and roots epoch. */
   private swept = { key: "", svs: new Set<string>() };
   /**
-   * The file and roots epoch of a sweep that stopped short for a reason of
-   * the session's (it was disposed, the graph went away). Not tried again
-   * until the epoch changes: see maybeSweep.
+   * The file, roots epoch and page of a sweep that stopped short: a lookup
+   * failed, or for a reason of the session's (it was disposed, the graph
+   * went away). Not tried again until the epoch changes: see maybeSweep.
    */
   private sweepStalled = "";
+  /** The page (as sweepStalled) the "could not be looked up" line is for. */
+  private sweepNote = "";
 
   constructor(public layer: SegmentationUserLayer) {
     super();
@@ -277,9 +308,7 @@ export class TwigSplitterTab extends Tab {
     const footer = document.createElement("div");
     footer.classList.add("neuroglancer-twig-capture-version");
     footer.textContent = `Twig Splitter ${TWIG_SPLITTER_VERSION} · ${TWIG_SPLITTER_DATE}`;
-    footer.title =
-      "Quote this when reporting anything odd. A cut is made in the " +
-      "multicut tool, goes to the chunkedgraph and is attributed to you.";
+    footer.title = "Quote this version when reporting a problem.";
     element.appendChild(footer);
 
     this.registerDisposer(
@@ -428,9 +457,8 @@ export class TwigSplitterTab extends Tab {
     urlInput.classList.add("neuroglancer-twig-capture-url");
     urlInput.placeholder = "split results directory URL";
     urlInput.title =
-      "A directory of split_<root>_<date>_<time>.json files served over " +
-      "HTTP, with an index.json. Not the merge results directory. " +
-      "Remembered in this browser.";
+      "URL of a served directory of split_<root>_<date>_<time>.json files, " +
+      "with an index.json.";
     // A link's catalog wins over this browser's remembered one.
     urlInput.value = this.catalogUrl =
       this.state.catalogUrl ||
@@ -465,8 +493,8 @@ export class TwigSplitterTab extends Tab {
     row.appendChild(
       this.button(
         "↻",
-        "Re-read index.json, the recorded verdicts and today's roots. New " +
-          "results and other reviewers' verdicts do not appear on their own.",
+        "Re-read index.json, the recorded verdicts and today's roots, to " +
+          "pick up new results and other reviewers' verdicts.",
         () => this.reload(),
       ),
     );
@@ -517,12 +545,59 @@ export class TwigSplitterTab extends Tab {
     search.appendChild(this.runSelect);
     row.appendChild(search);
 
+    // Through the catalog, in its own order.
+    this.cellNav.classList.add("neuroglancer-twig-capture-controls");
+    this.prevCell = this.button("‹ Cell", "The cell before this one.", () =>
+      this.stepCell(-1),
+    );
+    this.nextCell = this.button("Cell ›", "The next cell of the list.", () =>
+      this.stepCell(1),
+    );
+    this.cellCount.classList.add("neuroglancer-twig-capture-status");
+    this.undoButton = this.button("Undo cut", "", () => void this.undoCut());
+    const nextLabel = document.createElement("label");
+    nextLabel.classList.add("neuroglancer-twig-capture-next-option");
+    nextLabel.title =
+      "After Split, Not a split or Unsure, go to the next suggestion of this " +
+      "cell.";
+    const nextBox = document.createElement("input");
+    nextBox.type = "checkbox";
+    nextBox.checked = this.nextAfterRuling;
+    nextBox.addEventListener("change", () => {
+      this.nextAfterRuling = nextBox.checked;
+      try {
+        localStorage.setItem(
+          NEXT_AFTER_RULING_KEY,
+          nextBox.checked ? "1" : "0",
+        );
+      } catch {
+        // kept for this page only
+      }
+    });
+    nextLabel.append(nextBox, " next after ruling");
+    this.clearButton = this.button(
+      "Clear points",
+      "Empty the multicut tool, including points left from before a reload.",
+      () => this.session.clearPoints(),
+    );
+    this.cellNav.append(
+      this.prevCell,
+      this.nextCell,
+      this.cellCount,
+      this.undoButton,
+      this.clearButton,
+      nextLabel,
+    );
+    row.appendChild(this.cellNav);
+    this.updateCellNav();
+
     if (this.catalogUrl) void this.loadCatalog(false);
     return row;
   }
 
   private reload() {
     this.session.forgetRoots();
+    this.session.retryProofread();
     this.swept = { key: "", svs: new Set() };
     void this.session.loadDecisions(true);
     if (this.catalogUrl) void this.loadCatalog(true);
@@ -589,6 +664,65 @@ export class TwigSplitterTab extends Tab {
       options.appendChild(option);
     }
     this.rootList.appendChild(options);
+    this.updateCellNav();
+  }
+
+  /** Where the open cell stands in the catalog; -1 when it is not in it. */
+  private cellIndex(): number {
+    const root = this.result?.root_id;
+    return root === undefined ? -1 : [...this.newest.keys()].indexOf(root);
+  }
+
+  private stepCell(delta: number) {
+    const roots = [...this.newest.keys()];
+    const i = this.cellIndex();
+    // From nothing open, either button starts at the first cell.
+    const root = roots[i < 0 ? 0 : i + delta];
+    if (root !== undefined) void this.openCell(root);
+  }
+
+  /** Open a cell and go to its first suggestion still to be judged. */
+  private async openCell(root: string) {
+    const entry = this.newest.get(root);
+    if (entry === undefined) return;
+    await this.openFile(entry.file);
+    const result = this.result;
+    if (result === undefined || result.name !== entry.file) return;
+    await this.session.loadDecisions();
+    // Not if the reviewer has opened something else or clicked a row.
+    if (this.result !== result || this.state.site || this.wasDisposed) return;
+    const first = this.filtered(result)[0];
+    if (first !== undefined) void this.goTo(result, first, false);
+  }
+
+  /** Undo the last cut made here and go back to its suggestion. */
+  private async undoCut() {
+    const site = this.session.lastCut?.site;
+    if (!(await this.session.undoLastCut()) || site === undefined) return;
+    if (this.result?.sites.some((s) => s.id === site.id)) {
+      this.state.site = site.id;
+      this.publish();
+      flyToNm(this.layer, site.center_nm);
+    }
+    this.render();
+  }
+
+  private updateCellNav() {
+    if (this.undoButton) {
+      const last = this.session.lastCut;
+      this.undoButton.disabled = last === undefined;
+      this.undoButton.title =
+        last === undefined
+          ? "No cut made from this pane since it was opened."
+          : `Undo operation ${last.op}, the last cut made here, as a new ` +
+            "edit under your name.";
+    }
+    const total = this.newest.size;
+    const i = this.cellIndex();
+    this.cellCount.textContent =
+      total === 0 ? "" : i < 0 ? `${total} cells` : `cell ${i + 1} of ${total}`;
+    if (this.prevCell) this.prevCell.disabled = i <= 0;
+    if (this.nextCell) this.nextCell.disabled = total === 0 || i === total - 1;
   }
 
   /** The newest run of a root. */
@@ -600,6 +734,7 @@ export class TwigSplitterTab extends Tab {
       return;
     }
     // Both `input` and `change` reach here for one pick; once is enough.
+    // (While the file is still on its way, openFile is what says so.)
     if (this.result?.name === entry.file) return;
     void this.openFile(entry.file);
   }
@@ -664,12 +799,20 @@ export class TwigSplitterTab extends Tab {
       this.message(`"${name}" is not a split result file name.`, 5000);
       return;
     }
+    // Already on its way: the same pick, heard a second time.
+    if (name === this.fetching) return;
     // Another file is about to replace the one shown. The site armed from
     // the old file goes NOW, not when the fetch returns: the control that
     // asked for this has just handed the keyboard back to the viewer, where
-    // Enter submits whatever the multicut tool holds.
-    if (name !== this.result?.name) this.session.clearPrefill();
+    // Enter submits whatever the multicut tool holds. So does a row click
+    // still looking its roots up: left alone it would place its points
+    // while the new file is being fetched.
+    if (name !== this.result?.name) {
+      this.session.clearPrefill();
+      this.session.cancelPendingArm();
+    }
     const load = ++this.fileLoad;
+    this.fetching = name;
     const url = this.base() + name;
     try {
       const response = await fetch(url);
@@ -680,6 +823,8 @@ export class TwigSplitterTab extends Tab {
     } catch (e) {
       if (load !== this.fileLoad || this.wasDisposed) return;
       this.message(`could not open ${url}: ${e}`, 6000);
+    } finally {
+      if (load === this.fileLoad) this.fetching = "";
     }
   }
 
@@ -719,6 +864,7 @@ export class TwigSplitterTab extends Tab {
   private closeResult() {
     if (this.result === undefined && !this.state.file) return;
     this.fileLoad++;
+    this.fetching = "";
     this.result = undefined;
     this.page = 0;
     this.state.file = "";
@@ -753,9 +899,8 @@ export class TwigSplitterTab extends Tab {
     const scoreWrap = document.createElement("label");
     scoreWrap.textContent = "score ≥";
     scoreWrap.title =
-      "Keep sites whose score is at least this. The score is the " +
-      "probability that the two sides should be separate. Sites with no " +
-      "score are shown only at 0.";
+      "Show sites with at least this probability that the two sides should " +
+      "be separate. Unscored sites show only at 0.";
     this.scoreInput.type = "number";
     this.scoreInput.step = "0.05";
     this.scoreInput.min = "0";
@@ -799,7 +944,7 @@ export class TwigSplitterTab extends Tab {
     };
     facet(
       "review",
-      "Filter on the latest verdict recorded in CAVE for each site.",
+      "Filter by each site's latest verdict in CAVE.",
       this.reviewSelect,
       [
         ["none", "not reviewed"],
@@ -861,6 +1006,7 @@ export class TwigSplitterTab extends Tab {
 
   private render() {
     const result = this.result;
+    this.updateCellNav();
     const rows = result === undefined ? [] : this.filtered(result);
     this.seekMarked(rows);
     // Keep the scroll position across a rebuild of the SAME list: every
@@ -990,16 +1136,16 @@ export class TwigSplitterTab extends Tab {
           ? "The root this file was written for. It may have been edited since."
           : today !== result.root_id
             ? `The neuron's root today. The file was written for ${result.root_id}; ` +
-              "its sites are anchored on supervoxels and are still valid."
+              "its sites, anchored on supervoxels, still apply."
             : "The neuron's root today.",
       );
     }
-    if (today !== undefined) {
+    if (today !== undefined && !this.state.hideProofread) {
       const mark = this.session.proofreadMark(today);
       if (mark !== undefined) {
         chip(
           proofreadText(mark, this.session.layerDatastack()),
-          "From the dataset's proofreading tables in CAVE, read now.",
+          "Proofreading status, read now from the dataset's tables in CAVE.",
           "neuroglancer-twig-capture-tag-proofread",
           ...(isKnownCell(mark)
             ? ["neuroglancer-twig-capture-tag-proofread-yes"]
@@ -1032,9 +1178,8 @@ export class TwigSplitterTab extends Tab {
     if (foreign !== undefined) {
       chip(
         result.dataset === undefined ? "no dataset" : "another dataset",
-        `${foreign[0].toUpperCase()}${foreign.slice(1)}. Rows only ` +
-          "navigate: nothing is looked up, placed in the multicut tool or " +
-          "recorded.",
+        `${foreign[0].toUpperCase()}${foreign.slice(1)}. Rows here only ` +
+          "move the view.",
         "neuroglancer-twig-capture-tag-warn",
       );
     }
@@ -1066,7 +1211,19 @@ export class TwigSplitterTab extends Tab {
       }
     }
     const executed = status.verdict?.tag === "split_executed";
-    const cut = status.separated !== undefined || status.unrecorded || executed;
+    // A split was recorded AND the two sides are one cell today: the cut
+    // was undone, or merged back. The site is uncut and can be judged, and
+    // cut, again.
+    const rejoined = executed && status.joined;
+    // Cut, as far as the row can tell: what the graph says today, a cut
+    // made here still to be recorded, or a recorded split whose sides have
+    // not been looked up yet (the sweep is on its way, or failed; a click
+    // on the row looks them up). The session decides again, from fresh
+    // lookups, whatever is drawn here.
+    const cut =
+      status.separated !== undefined ||
+      status.unrecorded ||
+      (executed && !status.joined);
     if (status.verdict !== undefined) {
       row.classList.add("neuroglancer-twig-capture-row-done");
     }
@@ -1092,7 +1249,7 @@ export class TwigSplitterTab extends Tab {
       if (value === null) continue;
       add(
         stage.toUpperCase(),
-        `Stage ${stage.toUpperCase()} score ${fmt(value, 3)} (high = more likely a false merge).`,
+        `Stage ${stage.toUpperCase()} score ${fmt(value, 3)}; higher means more likely a false merge.`,
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-stage",
       );
@@ -1123,28 +1280,38 @@ export class TwigSplitterTab extends Tab {
     } else if (status.verdict !== undefined) {
       add(
         SPLIT_VERDICT_LABELS[status.verdict.tag],
-        status.verdict.found
-          ? "The latest verdict recorded in CAVE: the site was found " +
-              "already separated, not cut from this pane."
-          : "The latest verdict recorded in CAVE.",
+        rejoined
+          ? "The latest verdict in CAVE. The two sides are one cell again " +
+              "today, so the site can be judged or cut again."
+          : status.verdict.found
+            ? "The latest verdict in CAVE, for a site found already separated."
+            : "The latest verdict recorded in CAVE.",
         "neuroglancer-twig-capture-tag",
         `neuroglancer-twig-splitter-verdict-${status.verdict.tag}`,
       );
     } else if (status.separated !== undefined) {
       add(
         "already separated",
-        "The two sides are different cells today, by an edit not made " +
-          "from this pane. Nothing is recorded for it unless you press " +
-          "Record split.",
+        "The two sides are separate cells today, from an edit made outside " +
+          "this pane. Press Record split to record it.",
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-verdict-split_executed",
+      );
+    }
+    if (rejoined && !status.posting && !status.unrecorded) {
+      add(
+        "one cell again",
+        "A split is recorded here, but the two sides are one cell today: " +
+          "the cut was undone or merged back.",
+        "neuroglancer-twig-capture-tag",
+        "neuroglancer-twig-capture-tag-warn",
       );
     }
     if (status.armed) {
       add(
         "in multicut",
         "This site's points are in the multicut tool: red is side A, blue " +
-          "side B. Submit the cut there.",
+          "side B. Press Split, or Submit in the tool.",
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-armed",
       );
@@ -1153,6 +1320,7 @@ export class TwigSplitterTab extends Tab {
 
     const metaline = document.createElement("div");
     metaline.classList.add("neuroglancer-twig-capture-metaline");
+    metaline.classList.add("neuroglancer-twig-splitter-metaline");
     const meta = document.createElement("span");
     meta.classList.add("neuroglancer-twig-capture-meta");
     const size = smallerSideText(site);
@@ -1185,40 +1353,37 @@ export class TwigSplitterTab extends Tab {
       const split = this.button(
         status.posting ? "…" : record || found ? "Record split" : "Split",
         record
-          ? "Record in CAVE the cut you made here, with its operation id. " +
-              "Nothing in the segmentation changes."
+          ? "Record in CAVE the cut you made here, with its operation id."
           : found
-            ? "The two sides are already separate cells, by an edit not " +
-              "made from this pane. Record that in CAVE as a split found " +
-              "already separated (no operation id), attributed to you. " +
-              "Nothing in the segmentation changes."
-            : executed
+            ? "Record in CAVE a split found already separated, without an " +
+              "operation id."
+            : executed && !rejoined
               ? "This split is already recorded."
               : status.separated !== undefined
-                ? "The two sides are already separate cells and a split " +
-                  "was recorded for this site before, so there is nothing " +
-                  "to cut or record. Click the row to see them."
-                : "Go there and put the two sides into the multicut tool. " +
-                  "Nothing is cut until you submit it there; a cut that " +
-                  "separates the two sides is then recorded as a split.",
+                ? "The two sides are already separate and a split is " +
+                  "recorded. Click the row to see them."
+                : "Cut the two sides apart in the shared segmentation and " +
+                  "record the split. Click the row first to see them.",
         found
           ? () => void this.session.recordFound(result, site)
-          : () => void this.goTo(result, site, true),
+          : () => void this.splitAndAdvance(result, site),
       );
       split.disabled = status.posting || (cut && !record && !found);
       actions.appendChild(split);
       for (const [verdict, label, help] of [
-        ["split_rejected", "Not a split", "Record that this is one cell here."],
-        ["split_unsure", "Unsure", "Record that this needs a second opinion."],
+        ["split_rejected", "Not a split", "this is one cell here."],
+        ["split_unsure", "Unsure", "this needs a second opinion."],
       ] as const) {
         const b = this.button(
           status.posting ? "…" : label,
           cut
-            ? "This site is already cut, so there is no split decision " +
-                "left to record."
-            : `${help} Writes a row to twig_capture_decisions in CAVE, ` +
-                "attributed to you. It does not change the segmentation.",
-          () => void this.session.recordVerdict(result, site, verdict),
+            ? "Already cut, so there is no decision left to record."
+            : `Record in twig_capture_decisions that ${help}`,
+          () => {
+            // Taken before the verdict, which may filter this row out.
+            const next = this.siteAfter(result, site);
+            void this.ruleAndAdvance(result, site, verdict, next);
+          },
         );
         b.disabled = status.posting || cut;
         actions.appendChild(b);
@@ -1231,6 +1396,59 @@ export class TwigSplitterTab extends Tab {
   }
 
   // ---- acting on a row -------------------------------------------------------
+
+  /** The next site of the list still to be judged, if there is one. */
+  private siteAfter(
+    result: SplitResult,
+    site: SplitSite,
+  ): SplitSite | undefined {
+    const rows = this.filtered(result);
+    const i = rows.findIndex((s) => s.id === site.id);
+    return rows.slice(i + 1).find((s) => {
+      const status = this.session.status(result, s);
+      return (
+        status.verdict === undefined &&
+        !status.posting &&
+        !status.unrecorded &&
+        status.separated === undefined
+      );
+    });
+  }
+
+  private advanceTo(result: SplitResult, next: SplitSite | undefined) {
+    // Not from a tab hidden while the server worked: it would move the view.
+    if (this.wasDisposed) return;
+    if (!this.nextAfterRuling || this.result !== result) return;
+    if (next === undefined) {
+      this.message("that was this cell's last suggestion to judge.", 3000);
+      return;
+    }
+    void this.goTo(result, next, false);
+  }
+
+  /** Record, then move on; a ruling that was not saved stays on screen. */
+  private async ruleAndAdvance(
+    result: SplitResult,
+    site: SplitSite,
+    verdict: "split_rejected" | "split_unsure",
+    next: SplitSite | undefined,
+  ) {
+    const marked = this.state.site;
+    if (!(await this.session.recordVerdict(result, site, verdict))) return;
+    // The reviewer may have gone to another row meanwhile.
+    if (this.state.site === marked) this.advanceTo(result, next);
+  }
+
+  /** Cut, then move on; unless this very cut was made, stay. */
+  private async splitAndAdvance(result: SplitResult, site: SplitSite) {
+    const next = this.siteAfter(result, site);
+    const outcome = await this.goTo(result, site, true);
+    // The reviewer may have gone to another row while the server worked.
+    if (this.state.site !== site.id) return;
+    if (outcome === "submitted" || outcome === "recorded") {
+      this.advanceTo(result, next);
+    }
+  }
 
   /**
    * Go to a site and arm it. From a row click, or the Split button, which
@@ -1251,8 +1469,9 @@ export class TwigSplitterTab extends Tab {
     }
     // The session resolves today's roots, fills the multicut tool and opens
     // it; it reports through StatusMessage and its `changed` re-renders.
-    if (viaButton) await this.session.split(result, site);
-    else await this.session.arm(result, site);
+    return viaButton
+      ? await this.session.split(result, site)
+      : await this.session.arm(result, site);
   }
 
   // ---- today's roots for the rows on screen ----------------------------------
@@ -1262,8 +1481,19 @@ export class TwigSplitterTab extends Tab {
    * supervoxels of the rows on this page, at most 200 lookups, eight at a
    * time. Each supervoxel is asked once per file and roots epoch. Progress
    * is patched into one line; the list is rebuilt once, at the end.
+   *
+   * A sweep that meets a failing lookup stops there, and this page is not
+   * swept again until the roots epoch changes (the reload button, a cut):
+   * the lookups are made unasked, and a server that is down is not to be
+   * asked a hundred times a page. One line under the list says so.
    */
   private async maybeSweep(result: SplitResult, shown: readonly SplitSite[]) {
+    const stallKey = `${result.name}|${this.session.rootsEpoch}|${this.page}`;
+    // The line about a failed sweep is about one page of one file.
+    if (!this.sweeping && this.sweepNote && this.sweepNote !== stallKey) {
+      this.sweepNote = "";
+      this.checkEl.textContent = "";
+    }
     if (
       this.sweeping ||
       this.session.wasDisposed ||
@@ -1273,7 +1503,7 @@ export class TwigSplitterTab extends Tab {
       return;
     }
     const key = `${result.name}|${this.session.rootsEpoch}`;
-    if (this.sweepStalled === key) return;
+    if (this.sweepStalled === stallKey) return;
     if (this.swept.key !== key) this.swept = { key, svs: new Set() };
     const swept = this.swept;
     const todo = shown.filter(
@@ -1291,8 +1521,9 @@ export class TwigSplitterTab extends Tab {
       this.swept === swept;
     this.sweeping = true;
     let finished = false;
+    let failed = false;
     try {
-      finished = await this.session.sweep(
+      const outcome = await this.session.sweep(
         result,
         todo,
         current,
@@ -1301,6 +1532,8 @@ export class TwigSplitterTab extends Tab {
           this.checkEl.textContent = `checking roots ${done}/${total}`;
         },
       );
+      finished = outcome === "done";
+      failed = outcome === "failed";
       if (finished) {
         for (const s of todo) {
           swept.svs.add(s.side_a.point.supervoxel_id);
@@ -1316,12 +1549,21 @@ export class TwigSplitterTab extends Tab {
           // meanwhile this also starts the sweep for the rows now showing.
           this.render();
         } else {
-          // It stopped short and nothing here changed: the reason is the
-          // session's (disposed with its layer, or the graph went away) and
-          // will be the same next time. Rendering would start the same
-          // sweep again, without end and without a pause; wait for the
-          // roots epoch to change (a reload, a cut) instead.
-          this.sweepStalled = key;
+          // It stopped short and nothing here changed: a lookup failed, or
+          // the reason is the session's (disposed with its layer, or the
+          // graph went away), and it will be the same next time. Rendering
+          // would start the same sweep again, without end and without a
+          // pause; wait for the roots epoch to change (a reload, a cut)
+          // instead.
+          this.sweepStalled = stallKey;
+          if (failed) {
+            this.sweepNote = stallKey;
+            this.checkEl.textContent =
+              "today's roots could not be looked up for every row here; " +
+              "↻ tries again";
+            // With the roots that did arrive.
+            this.render();
+          }
         }
       }
     }

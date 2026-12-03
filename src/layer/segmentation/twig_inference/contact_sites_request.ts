@@ -21,6 +21,10 @@
  */
 
 import { asyncComputation } from "#src/async_computation/index.js";
+import type {
+  organelleFeatures,
+  touchingLabelsCenter,
+} from "#src/layer/segmentation/twig_inference/volume_ops.js";
 
 export type ContactSites = Array<[number, [number, number, number]]>;
 
@@ -32,6 +36,45 @@ export interface ContactSearch {
    */
   touches: boolean;
 }
+
+/**
+ * `touchingLabelsCenter` on a worker: three dilations of a whole cutout,
+ * ~0.8 s that used to hold the page's main thread once a region.
+ */
+export const twigTouching =
+  asyncComputation<
+    (
+      lab: Uint32Array<ArrayBuffer>,
+      shape: [number, number, number],
+      target: number,
+      opts: Parameters<typeof touchingLabelsCenter>[3],
+    ) => ReturnType<typeof touchingLabelsCenter>
+  >("twigTouching");
+
+/** What `twigPatchChecks` says of one patch. */
+export interface PatchChecks {
+  /** EM voxels that are 0. */
+  zeros: number;
+  /** `organelleFeatures`, unless the patch is refused for its zeros. */
+  features?: ReturnType<typeof organelleFeatures>;
+  /** The patch handed in, with the EM written as its first channel. */
+  patch: Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * A patch's EM checks on a worker: the zero count, and unless more than
+ * `maxZeroFrac` of it is zero, the organelle features (an erosion and a
+ * dilation of the patch) and the EM copied in as the patch's first channel.
+ * `patch` is 3 * PATCH_VOXELS bytes with the two masks already written.
+ */
+export const twigPatchChecks =
+  asyncComputation<
+    (
+      em: Uint8Array<ArrayBuffer>,
+      patch: Uint8Array<ArrayBuffer>,
+      maxZeroFrac: number,
+    ) => PatchChecks
+  >("twigPatchChecks");
 
 export const twigContactSites = asyncComputation<
   (

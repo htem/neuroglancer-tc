@@ -22,12 +22,22 @@ import type {
   SplitSite,
 } from "#src/layer/segmentation/twig_splitter_result.js";
 import { parseSplitResult } from "#src/layer/segmentation/twig_splitter_result.js";
-import type { SiteStatus } from "#src/layer/segmentation/twig_splitter_session.js";
+import type {
+  SiteStatus,
+  SweepOutcome,
+} from "#src/layer/segmentation/twig_splitter_session.js";
 import { TwigSplitterState } from "#src/layer/segmentation/twig_splitter_state.js";
 import { TwigSplitterTab } from "#src/layer/segmentation/twig_splitter_tab.js";
 import { NullarySignal } from "#src/util/signal.js";
 
 const CATALOG = "https://example.org/twigcapture_banc/split/";
+/** The "next after ruling" box. */
+function nextBox(t: { tab: TwigSplitterTab }): HTMLInputElement {
+  return t.tab.element.querySelector<HTMLInputElement>(
+    ".neuroglancer-twig-capture-next-option input",
+  )!;
+}
+
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function setup(options: { refusal?: string; state?: object } = {}) {
@@ -39,6 +49,8 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     rootsEpoch: 0,
     wasDisposed: false,
     clearPrefill: vi.fn(),
+    cancelPendingArm: vi.fn(),
+    retryProofread: vi.fn(),
     fileOpened: vi.fn((r: SplitResult) => {
       session.opened = r;
     }),
@@ -53,7 +65,7 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     hasGraph: vi.fn(() => false),
     foreign: vi.fn(() => false),
     foreignReason: vi.fn((): string | undefined => undefined),
-    sweep: vi.fn(async () => true),
+    sweep: vi.fn(async (): Promise<SweepOutcome> => "done"),
     neuronRoot: vi.fn((): string | undefined => undefined),
     proofreadMark: vi.fn(() => undefined),
     verdict: vi.fn((_src: string, site: string) => verdicts.get(site)),
@@ -63,15 +75,17 @@ function setup(options: { refusal?: string; state?: object } = {}) {
         splitRecorded: verdicts.get(site.id)?.tag === "split_executed",
         posting: false,
         separated: undefined,
+        joined: false,
         unrecorded: false,
         armed: false,
         ...statuses.get(site.id),
       }),
     ),
     arm: vi.fn(async () => "armed" as const),
-    split: vi.fn(async () => "armed" as const),
+    split: vi.fn(async (): Promise<string> => "armed"),
     recordVerdict: vi.fn(async () => true),
     recordFound: vi.fn(async () => "recorded" as const),
+    clearPoints: vi.fn(),
   };
   const state = new TwigSplitterState();
   state.restoreState({ catalogUrl: CATALOG, ...options.state });
@@ -269,8 +283,9 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
-  it("a verdict button records and does not also arm or navigate", async () => {
+  it("a verdict button records and, without next after ruling, stays", async () => {
     const t = setup();
+    nextBox(t).click();
     const res = fixture();
     t.tab.openResult(res);
     const [split, notASplit, unsure] = t.buttons(t.rows()[1]);
@@ -292,7 +307,48 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
-  it("the Split button goes through the session, which never cuts", async () => {
+  it("Cell opens the first cell of the list at its first suggestion", async () => {
+    const t = setup();
+    for (let i = 0; i < 5; ++i) await tick(); // the catalog
+    const next = Array.from(
+      t.tab.element.querySelectorAll<HTMLButtonElement>("button"),
+    ).find((b) => b.textContent === "Cell ›")!;
+    next.click();
+    for (let i = 0; i < 5; ++i) await tick();
+    expect(t.session.arm).toHaveBeenCalledTimes(1);
+    expect(t.session.split).not.toHaveBeenCalled();
+    expect(t.tab.element.textContent).toContain("cell 1 of ");
+    t.tab.dispose();
+  });
+
+  it("a verdict goes on to the next suggestion to judge", async () => {
+    const t = setup();
+    const res = fixture();
+    t.tab.openResult(res);
+    t.buttons(t.rows()[0])[1].click();
+    await tick();
+    expect(t.session.recordVerdict).toHaveBeenCalledTimes(1);
+    expect(t.session.arm).toHaveBeenCalledWith(res, res.sites[1]);
+    expect(t.session.split).not.toHaveBeenCalled();
+    t.tab.dispose();
+  });
+
+  it("a cut goes on only when it was made", async () => {
+    const t = setup();
+    const res = fixture();
+    t.tab.openResult(res);
+    t.session.split.mockResolvedValueOnce("not-submitted");
+    t.buttons(t.rows()[0])[0].click();
+    await tick();
+    expect(t.session.arm).not.toHaveBeenCalled();
+    t.session.split.mockResolvedValueOnce("submitted");
+    t.buttons(t.rows()[0])[0].click();
+    await tick();
+    expect(t.session.arm).toHaveBeenCalledWith(res, res.sites[1]);
+    t.tab.dispose();
+  });
+
+  it("the Split button goes through the session", async () => {
     const t = setup();
     const res = fixture();
     t.tab.openResult(res);
@@ -312,12 +368,13 @@ describe("TwigSplitterTab", () => {
       ...t.buttons(t.rows()[0]),
       ...Array.from(
         t.tab.element.querySelectorAll<HTMLButtonElement>(
-          ".neuroglancer-twig-capture-controls button",
+          ".neuroglancer-twig-capture-controls button:not(:disabled)",
         ),
       ),
     ];
     const count = all().length;
-    expect(count).toBe(5); // Split, Not a split, Unsure, Connect, reload
+    // Split, Not a split, Unsure, Connect, reload, Clear points
+    expect(count).toBe(6);
     for (let i = 0; i < count; ++i) {
       const button = all()[i];
       button.focus();
@@ -407,6 +464,42 @@ describe("TwigSplitterTab", () => {
     expect(first()[0].textContent).toBe("Split");
     expect(first().map((b) => b.disabled)).toEqual([true, true, true]);
     expect(t.session.recordFound).not.toHaveBeenCalled();
+    t.tab.dispose();
+  });
+
+  it("lets a recorded split whose sides are one cell again be judged and cut again", () => {
+    const t = setup({ state: { review: "any" } });
+    const res = fixture();
+    const first = () => t.buttons(t.rows()[0]);
+    t.verdicts.set(res.sites[0].id, {
+      id: 1,
+      tag: "split_executed",
+      src: res.src,
+      site: res.sites[0].id,
+      cell: "5",
+      op: "812345",
+      tag2: "",
+      created: 1,
+    });
+    // Recorded as split, sides not looked up yet: nothing is offered.
+    t.tab.openResult(res);
+    expect(first().map((b) => b.disabled)).toEqual([true, true, true]);
+    // Looked up, and on one root: the cut was undone.
+    t.statuses.set(res.sites[0].id, { joined: true });
+    t.tab.openResult(res);
+    expect(first().map((b) => b.textContent)).toEqual([
+      "Split",
+      "Not a split",
+      "Unsure",
+    ]);
+    expect(first().map((b) => b.disabled)).toEqual([false, false, false]);
+    expect(t.rows()[0].textContent).toContain("one cell again");
+    first()[1].click();
+    expect(t.session.recordVerdict).toHaveBeenCalledWith(
+      expect.anything(),
+      res.sites[0],
+      "split_rejected",
+    );
     t.tab.dispose();
   });
 
@@ -636,7 +729,7 @@ describe("TwigSplitterTab", () => {
     let calls = 0;
     t.session.sweep.mockImplementation(async () => {
       if (++calls >= 200) t.tab.dispose(); // the old behaviour, cut short
-      return false;
+      return "stopped";
     });
     t.tab.openResult(fixture());
     for (let i = 0; i < 4; ++i) await tick();
@@ -650,6 +743,42 @@ describe("TwigSplitterTab", () => {
     t.session.changed.dispatch();
     for (let i = 0; i < 4; ++i) await tick();
     expect(calls).toBe(2);
+    t.tab.dispose();
+  });
+
+  it("stops asking after a lookup fails, per page, and says so in one line", async () => {
+    const t = setup();
+    t.session.hasGraph.mockReturnValue(true);
+    t.session.sweep.mockResolvedValue("failed");
+    const res = many(150);
+    t.tab.openResult(res);
+    for (let i = 0; i < 4; ++i) await tick();
+    expect(t.session.sweep).toHaveBeenCalledTimes(1);
+    expect(t.tab.element.textContent).toContain("could not be looked up");
+    // Not again on later renders of this page...
+    t.session.changed.dispatch();
+    for (let i = 0; i < 4; ++i) await tick();
+    expect(t.session.sweep).toHaveBeenCalledTimes(1);
+    // ...but the next page is asked (it stops at ITS first failure), and
+    // the line about the first page goes.
+    t.session.sweep.mockResolvedValue("done");
+    Array.from(t.tab.element.querySelectorAll("button"))
+      .find((b) => b.textContent === "Next ›")!
+      .click();
+    for (let i = 0; i < 4; ++i) await tick();
+    expect(t.session.sweep).toHaveBeenCalledTimes(2);
+    expect(t.tab.element.textContent).not.toContain("could not be looked up");
+    t.tab.dispose();
+  });
+
+  it("the reload button asks for the proofread marks again", async () => {
+    const t = setup();
+    for (let i = 0; i < 4; ++i) await tick();
+    t.tab.element
+      .querySelector<HTMLButtonElement>('button[title^="Re-read"]')!
+      .click();
+    expect(t.session.retryProofread).toHaveBeenCalledTimes(1);
+    expect(t.session.forgetRoots).toHaveBeenCalledTimes(1);
     t.tab.dispose();
   });
 
@@ -696,6 +825,9 @@ describe("TwigSplitterTab", () => {
     // Synchronously: before the file has even been asked for, the multicut
     // tool no longer holds the old site's points, and the box has let go.
     expect(t.session.clearPrefill).toHaveBeenCalledTimes(1);
+    // And a row click still looking its roots up will place nothing: it
+    // is stopped now, not when the file arrives.
+    expect(t.session.cancelPendingArm).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(t.session.fileOpened).toHaveBeenCalledTimes(1); // the first file only
     expect(document.activeElement).not.toBe(input);
@@ -704,6 +836,14 @@ describe("TwigSplitterTab", () => {
     panel.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     enter(); // after looking and clicking, Enter is the reviewer's again
     expect(submits).toEqual(["Enter"]);
+    // The browser tells of one pick up to three times: the blur fires
+    // `change`, and an Enter may follow. The file is asked for once.
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(t.session.clearPrefill).toHaveBeenCalledTimes(1);
     t.tab.dispose();
   });
 

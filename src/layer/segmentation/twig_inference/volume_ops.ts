@@ -198,9 +198,15 @@ export function touchingLabelsCenter(
 ): {
   keep: Map<number, NeighbourStats>;
   rejects: Map<number, [RejectReason, number, number]>;
+  /**
+   * Labels that really touch (one voxel), before any filter; empty at gap 0.
+   * Whether a pair touches does not depend on whether this region scored it.
+   */
+  touched: Set<number>;
 } {
   const keep = new Map<number, NeighbourStats>();
   const rejects = new Map<number, [RejectReason, number, number]>();
+  const touched = new Set<number>();
   const [sx, sy, sz] = s;
   const xb = Math.min(opts.border, sx >> 1);
   const yb = Math.min(opts.border, sy >> 1);
@@ -218,7 +224,7 @@ export function touchingLabelsCenter(
           any = true;
         }
       }
-  if (!any) return { keep, rejects };
+  if (!any) return { keep, rejects, touched };
   const gap = opts.gap ?? 0;
   const dil = dilate26Times(maskCentre, s, 1 + gap);
   // Which neighbours really touch (one-voxel dilation), to flag the rest.
@@ -234,6 +240,7 @@ export function touchingLabelsCenter(
           if (touch1[i] && !maskCentre[i]) {
             const l = lab[i];
             really.add(l);
+            if (l !== 0 && l !== target) touched.add(l);
             contact1.set(l, (contact1.get(l) ?? 0) + 1);
           }
         }
@@ -248,7 +255,7 @@ export function touchingLabelsCenter(
         if (l === 0 || l === target) continue;
         contact.set(l, (contact.get(l) ?? 0) + 1);
       }
-  if (contact.size === 0) return { keep, rejects };
+  if (contact.size === 0) return { keep, rejects, touched };
   if (really && opts.gapMode === "nontouching")
     for (const l of contact.keys())
       if (really.has(l)) contact.set(l, contact1.get(l)!);
@@ -271,7 +278,7 @@ export function touchingLabelsCenter(
         gap_contact: really !== undefined && !really.has(l),
       });
   }
-  return { keep, rejects };
+  return { keep, rejects, touched };
 }
 
 /** A label's bounding box in a cutout: inclusive [lo, hi] per axis. */
@@ -445,8 +452,8 @@ export const PATCH_XY = 128;
 export const PATCH_VOXELS = PATCH_Z * PATCH_XY * PATCH_XY;
 
 /**
- * Writes the two mask channels of one patch into `out` (float32, length
- * 2*PATCH_VOXELS, (z, y, x) order) from the 32x32x18 crop of `lab` at
+ * Writes the two mask channels of one patch into `out` (float32 or bytes,
+ * 2*PATCH_VOXELS values from `offset`, (z, y, x) order) from the 32x32x18 crop of `lab` at
  * centroid c: 1 where the label is `a` (neuron), the second where it is `b`.
  * Returns false if the crop leaves the cutout (local_overflow).
  */
@@ -456,7 +463,7 @@ export function writeMasks(
   c: readonly number[],
   a: number,
   b: number,
-  out: Float32Array,
+  out: Float32Array | Uint8Array,
   offset: number,
 ): boolean {
   const x0 = c[0] - 16;
@@ -493,8 +500,8 @@ export function writeMasks(
  */
 export function organelleFeatures(
   em: Uint8Array,
-  maskTarget: Float32Array,
-  maskCand: Float32Array,
+  maskTarget: Float32Array | Uint8Array,
+  maskCand: Float32Array | Uint8Array,
 ): {
   enclosure: number | null;
   cand_em_mean: number | null;
@@ -535,4 +542,27 @@ export function organelleFeatures(
     cand_em_mean: mean,
     likely_mito: enc > 0.6 && mean !== null && mean < 100,
   };
+}
+
+/** A patch's em_zero_frac, as the result reports it (4 decimals). */
+export function emZeroFrac(zeros: number, voxels: number): number {
+  return +(zeros / voxels).toFixed(4);
+}
+
+/**
+ * The non-zero labels in `lab`, each once, in order of first appearance
+ * (what iterating a Set of them gave), for label indices below `labels`.
+ */
+export function presentLabels(lab: Uint32Array, labels: number): number[] {
+  const seen = new Uint8Array(labels);
+  seen[0] = 1;
+  const out: number[] = [];
+  for (let i = 0; i < lab.length; ++i) {
+    const l = lab[i];
+    if (!seen[l]) {
+      seen[l] = 1;
+      out.push(l);
+    }
+  }
+  return out;
 }

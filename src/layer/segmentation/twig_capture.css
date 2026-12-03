@@ -486,3 +486,84 @@
   justify-content: center;
   padding: 6px 0;
 }
+
+/* "next after merge": a small per-browser option beside the list count. */
+.neuroglancer-twig-capture-next-option {
+  white-space: nowrap;
+  opacity: 0.85;
+  margin-left: 6px;
+}
+
+/* Splitter rows: the size of the cut decides whether it matters, so it gets a
+   line of its own instead of being cut off by the buttons. */
+.neuroglancer-twig-splitter-metaline {
+  flex-wrap: wrap;
+}
+
+.neuroglancer-twig-splitter-metaline .neuroglancer-twig-capture-meta {
+  flex: 1 0 100%;
+  box-sizing: border-box;
+  white-space: normal;
+}
+
+/* The per-row overflow ("..."). Merge / Not a merge / Split needed stay on
+   the row; Unsure, undo/redo and open-neuron hide here, so the row keeps a
+   constant width however many of them apply.
+
+   NOT `-more`: that class is already the all-neurons next-page button.
+
+   It expands inline rather than floating: the list is `overflow-y: auto`, so
+   an absolutely positioned menu is clipped for any row near the bottom.
+   Right-aligned so it opens directly under the buttons that revealed it,
+   rather than across the row under the metadata text. */
+.neuroglancer-twig-capture-overflow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 0 2px 3px 0;
+}
+.neuroglancer-twig-capture-overflow-toggle {
+  /* A glyph, not a word: it must not grow the row it is meant to shorten. */
+  min-width: 1.8em;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+.neuroglancer-twig-capture-overflow-open {
+  background: #4a4a4a;
+}
+
+/* The candidate's id and its proofreading tag, as one flex item.
+   `.neuroglancer-twig-capture-id` is `flex: 1` so the chips after it sit at
+   the right edge; the tag belongs WITH the id, so the growing moves here and
+   the id shrinks to its text. `min-width: 0` keeps the id's ellipsis working
+   inside a flex child. */
+.neuroglancer-twig-capture-idbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.neuroglancer-twig-capture-idbox .neuroglancer-twig-capture-id {
+  flex: 0 1 auto;
+}
+/* Already spaced by the flex gap. */
+.neuroglancer-twig-capture-idbox .neuroglancer-twig-capture-tag-proofread {
+  margin-right: 0;
+}
+
+/* v1.3: the neuron filter row collapses -- five selects is a lot of row for
+   something most reviews never touch. The head is the toggle; while closed,
+   any filter in force is named as a chip so it cannot act unseen. */
+.neuroglancer-twig-capture-neuron-toggle {
+  cursor: pointer;
+  user-select: none;
+}
+.neuroglancer-twig-capture-neuron-toggle:hover {
+  opacity: 1;
+}
+.neuroglancer-twig-capture-neuron-chip {
+  cursor: pointer;
+}

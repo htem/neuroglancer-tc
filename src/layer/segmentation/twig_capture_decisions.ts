@@ -139,6 +139,9 @@ export function decisionsAllowed(urls: readonly string[]): boolean {
   return false;
 }
 
+/** How long a decision POST may wait for CAVE before it is given up. */
+const POST_TIMEOUT_MS = 60000;
+
 export type Verdict =
   | "merge"
   | "no_merge"
@@ -388,11 +391,24 @@ export class DecisionStore {
     const url =
       `${this.server}/annotation/api/v2/aligned_volume/${alignedVolume(this.datastack)}` +
       `/table/${TABLE}/annotations`;
-    const response = await fetch(url, {
-      method: "POST",
-      headers: await this.headers(),
-      body: JSON.stringify(body),
-    });
+    // Bounded: a POST the server never answers would otherwise leave the
+    // row's buttons on "..." for good.
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: await this.headers(),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+      });
+    } catch (e) {
+      if (e instanceof Error && e.name === "TimeoutError") {
+        throw new Error(
+          `CAVE did not answer within ${POST_TIMEOUT_MS / 1000} s; try again`,
+        );
+      }
+      throw e;
+    }
     if (!response.ok) {
       throw new Error(
         `CAVE refused the decision (${response.status}): ` +
@@ -415,11 +431,15 @@ export class DecisionStore {
    * When a candidate has been reviewed more than once the LATEST row wins;
    * new_neuron rows are kept beside it (foldDecision).
    */
-  async fetchForNeuron(rootId: string): Promise<Map<string, DecisionRow>> {
+  async fetchForNeuron(
+    rootId: string,
+    recordedRoot?: string,
+  ): Promise<Map<string, DecisionRow>> {
     // Built by hand, not JSON.stringify: rootId is above 2^53 and would be
     // rounded if it ever became a JS number.
     return this.fetchRows(
       `,"filter_equal_dict":{"${TABLE}":{"pt_root_id":${rootId}}}`,
+      recordedRoot,
     );
   }
 
@@ -490,7 +510,10 @@ export class DecisionStore {
     return JSON.parse(text.replace(/(:\s*)(\d{16,})/g, '$1"$2"'));
   }
 
-  private async fetchRows(filter: string): Promise<Map<string, DecisionRow>> {
+  private async fetchRows(
+    filter: string,
+    recordedRoot?: string,
+  ): Promise<Map<string, DecisionRow>> {
     const url =
       `${this.server}/materialize/api/v3/datastack/${this.datastack}/query` +
       "?return_pyarrow=false&arrow_format=false&merge_reference=false" +
@@ -520,34 +543,96 @@ export class DecisionStore {
       if (/does not exist/i.test(detail)) return new Map();
       throw new Error(`CAVE query failed (${response.status}): ${detail}`);
     }
-    const rows = await response.json();
-    const out = new Map<string, DecisionRow>();
-    for (const r of rows as any[]) {
-      const tag2 = String(r.tag2 ?? "");
-      const cand = candOf(tag2);
-      if (cand === "") continue;
-      const row: DecisionRow = {
-        id: Number(r.id),
-        tag: String(r.tag ?? ""),
-        cand,
-        tag2,
-        created: Number(r.created ?? 0),
-      };
-      // LATEST WINS, and the tie-break is `id`, not row order.
-      //
-      // `created` is the SERVER's millisecond clock, so it is comparable
-      // across reviewers -- a skewed browser clock cannot win a race. But two
-      // rows can share a millisecond (a double click, or two reviewers at
-      // once), and the order rows come back in is not guaranteed, so
-      // comparing on `created` alone would resolve those nondeterministically.
-      // `id` is server-assigned and monotonic.
-      //
-      // WHOEVER BUILDS GROUND TRUTH FROM THIS TABLE MUST APPLY THE SAME RULE.
-      // A candidate reviewed twice has two rows, and taking both yields
-      // contradictory labels.
-      // new_neuron rows are folded in beside the pair verdict, not over it.
-      out.set(cand, foldDecision(out.get(cand), row));
-    }
-    return out;
+    // Ids quoted before parsing: root ids exceed 2^53 (see liveQuery).
+    const text = await response.text();
+    const rows = JSON.parse(text.replace(/(:\s*)(\d{16,})/g, '$1"$2"'));
+    return foldRows(rows as any[], recordedRoot);
   }
+}
+
+/** Key of a verdict found under a candidate's root today, for one neuron. */
+function aliasKey(neuron: string, cand: string) {
+  return `${neuron}|${cand}`;
+}
+
+/** The neuron or seed root a row's result file is named after, if any. */
+function srcRootOf(tag2: string): string {
+  return /(?:^|;)src=(?:[a-z]+_)?(\d{16,})(?:_|;|$)/.exec(tag2)?.[1] ?? "";
+}
+
+/**
+ * The verdict on a candidate of `neuron`, from a map made by foldRows: one
+ * recorded against that id, else one that followed the candidate to it.
+ */
+export function findDecision(
+  decisions: Map<string, DecisionRow>,
+  neuron: string | undefined,
+  cand: string,
+): DecisionRow | undefined {
+  return (
+    decisions.get(cand) ??
+    (neuron ? decisions.get(aliasKey(neuron, cand)) : undefined)
+  );
+}
+
+/**
+ * Decision rows as a map from candidate id to the verdict that stands.
+ *
+ * A row is found under `cand=`, the candidate's root WHEN REVIEWED. It also
+ * follows the candidate to its root TODAY (`pt2_root_id`, which the live query
+ * resolves from the bound point): a root is a version, so once the candidate
+ * is edited a later run lists it under a new id, and a "not a merge" recorded
+ * against the old id would otherwise come back as a fresh suggestion.
+ *
+ * The root today may be a whole cell that absorbed the candidate, so that
+ * alias holds for the reviewed neuron only (see findDecision): rejecting
+ * A + X says nothing about other fragments suggested for the cell X is now in.
+ * The neuron is known by its root today, by the root its result file is named
+ * after, and by `recordedRoot` (the root the list being shown uses). Several
+ * candidates that are one root today are folded into one verdict. There is no
+ * alias when the candidate has since been joined to the neuron.
+ */
+export function foldRows(
+  rows: readonly any[],
+  recordedRoot?: string,
+): Map<string, DecisionRow> {
+  const out = new Map<string, DecisionRow>();
+  const aliases = new Map<string, DecisionRow>();
+  for (const r of rows) {
+    const tag2 = String(r.tag2 ?? "");
+    const cand = candOf(tag2);
+    if (cand === "") continue;
+    const row: DecisionRow = {
+      id: Number(r.id),
+      tag: String(r.tag ?? ""),
+      cand,
+      tag2,
+      created: Number(r.created ?? 0),
+    };
+    // LATEST WINS, and the tie-break is `id`, not row order.
+    //
+    // `created` is the SERVER's millisecond clock, so it is comparable
+    // across reviewers -- a skewed browser clock cannot win a race. But two
+    // rows can share a millisecond (a double click, or two reviewers at
+    // once), and the order rows come back in is not guaranteed, so
+    // comparing on `created` alone would resolve those nondeterministically.
+    // `id` is server-assigned and monotonic.
+    //
+    // WHOEVER BUILDS GROUND TRUTH FROM THIS TABLE MUST APPLY THE SAME RULE.
+    // A candidate reviewed twice has two rows, and taking both yields
+    // contradictory labels.
+    // new_neuron rows are folded in beside the pair verdict, not over it.
+    out.set(cand, foldDecision(out.get(cand), row));
+
+    const now = r.pt2_root_id == null ? "" : String(r.pt2_root_id);
+    const neuronNow = String(r.pt_root_id ?? "");
+    if (!/^\d{16,}$/.test(now) || now === cand || now === neuronNow) continue;
+    for (const neuron of new Set([neuronNow, srcRootOf(tag2), recordedRoot])) {
+      if (!neuron) continue;
+      const key = aliasKey(neuron, now);
+      aliases.set(key, foldDecision(aliases.get(key), row));
+    }
+  }
+  for (const [key, row] of aliases) out.set(key, row);
+  return out;
 }

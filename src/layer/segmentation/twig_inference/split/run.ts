@@ -40,7 +40,6 @@ import {
   getLeavesL2,
   pool,
   stamp,
-  unpackPatch,
 } from "#src/layer/segmentation/twig_inference/pipeline.js";
 import type { HostStats } from "#src/layer/segmentation/twig_inference/precomputed_reader.js";
 import { hostStats } from "#src/layer/segmentation/twig_inference/precomputed_reader.js";
@@ -385,11 +384,11 @@ export async function runTwigSplitter(
     check();
     const patches = batch.flatMap((e, i) =>
       [false, true].map((swapped) =>
-        unpackPatch(packedPatch(ems[i], e.cut.patch.mask, swapped)),
+        packedPatch(ems[i], e.cut.patch.mask, swapped),
       ),
     );
     const z = await timer.time("model", () =>
-      tl.around("gpu", () => model.logits(patches)),
+      tl.around("gpu", () => model.logitsPacked(patches, signal)),
     );
     prog.patches += patches.length;
     prog.msPerPatch = roundTo(timer.ms.model / prog.patches, 1);

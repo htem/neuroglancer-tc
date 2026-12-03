@@ -25,6 +25,10 @@
  * Decoded chunks are kept in an LRU so neighbouring regions share fetches.
  */
 
+import {
+  addMainThread,
+  onMainThread,
+} from "#src/layer/segmentation/twig_inference/diagnostics.js";
 import { encodeZIndexCompressed } from "#src/util/zorder.js";
 
 export interface ScaleInfo {
@@ -423,6 +427,7 @@ export class PrecomputedVolume {
           jobs.push(
             this.getChunk([cx, cy, cz], signal).then((data) => {
               if (!data) return;
+              const tCopy = performance.now();
               const cl = [cx, cy, cz].map(
                 (c, d) => voxel_offset[d] + c * cs[d],
               );
@@ -442,6 +447,7 @@ export class PrecomputedVolume {
                     shape[0] * (y - lo[1] + shape[1] * (z - lo[2]));
                   out.set(data.subarray(src, src + b[0] - a[0]) as any, dst);
                 }
+              addMainThread("cutout_copy", performance.now() - tCopy);
             }),
           );
         }
@@ -524,7 +530,9 @@ export class PrecomputedVolume {
     const n = csz[0] * csz[1] * csz[2];
     switch (this.scale.encoding) {
       case "compressed_segmentation":
-        return this.decodeCompressedSegmentation(bytes, csz);
+        return onMainThread("decode_segmentation", () =>
+          this.decodeCompressedSegmentation(bytes, csz),
+        );
       case "jpeg":
         return decodeJpegGray(bytes, csz[0], csz[1] * csz[2]);
       case "raw":
@@ -683,6 +691,7 @@ async function decodeJpegGray(
       `jpeg chunk is ${bitmap.width}x${bitmap.height}, expected ${width}x${height}`,
     );
   }
+  const tDraw = performance.now();
   const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
   ctx.drawImage(bitmap, 0, 0);
@@ -690,6 +699,7 @@ async function decodeJpegGray(
   const rgba = ctx.getImageData(0, 0, width, height).data;
   const out = new Uint8Array(width * height);
   for (let i = 0; i < out.length; ++i) out[i] = rgba[4 * i];
+  addMainThread("decode_jpeg", performance.now() - tDraw);
   return out;
 }
 

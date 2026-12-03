@@ -133,7 +133,7 @@ function world(options: { failSubgraphs?: boolean } = {}) {
     backend: "webgpu",
     precision: "f32",
     runtime: "test",
-    logits: async (p: Float32Array[]) => {
+    logitsPacked: async (p: Uint8Array[]) => {
       scored += p.length;
       // The cut between the two blocks is the split: p(keep) low.
       return Float32Array.from(p.flatMap(() => [1, 0]));
@@ -250,8 +250,8 @@ describe("runTwigSplitter", () => {
   it("stops when asked, and a model failure fails the run", async () => {
     const abort = new AbortController();
     const w = world();
-    const score = w.model.logits;
-    w.model.logits = async (p: Float32Array[]) => {
+    const score = w.model.logitsPacked;
+    w.model.logitsPacked = async (p: Uint8Array[]) => {
       abort.abort();
       return score(p);
     };
@@ -268,7 +268,7 @@ describe("runTwigSplitter", () => {
       ),
     ).rejects.toMatchObject({ name: "AbortError" });
     const v = world();
-    v.model.logits = async () => {
+    v.model.logitsPacked = async () => {
       throw new Error("device lost");
     };
     await expect(

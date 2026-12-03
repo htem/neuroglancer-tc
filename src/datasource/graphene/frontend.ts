@@ -57,7 +57,10 @@ import {
   PYCG_APP_VERSION,
   getHttpSource,
 } from "#src/datasource/graphene/base.js";
-import { parseEditResponse } from "#src/datasource/graphene/edit_response.js";
+import {
+  parseEditResponse,
+  submittedPointRoots,
+} from "#src/datasource/graphene/edit_response.js";
 import type {
   DataSource,
   DataSourceLookupResult,
@@ -1736,11 +1739,24 @@ class GraphConnection extends SegmentationGraphSourceConnection {
   /** Multicuts sent to the server and not yet answered. */
   private multicutSubmits = 0;
 
-  async submitMulticut(annotationToNanometers: Float64Array): Promise<boolean> {
+  async submitMulticut(
+    annotationToNanometers: Float64Array,
+    signal?: AbortSignal,
+    /** The caller says what went wrong; no error message that stays up. */
+    silent = false,
+  ): Promise<boolean> {
     const {
       state: { multicutState },
     } = this;
     const { sinks, sources } = multicutState;
+    // One at a time: the same points sent twice are a second edit.
+    if (this.multicutSubmits > 0) {
+      StatusMessage.showTemporaryMessage(
+        "A multicut is already being submitted.",
+        4000,
+      );
+      return false;
+    }
     if (sinks.size === 0 || sources.size === 0) {
       StatusMessage.showTemporaryMessage(
         "Must select both red and blue groups to perform a multi-cut.",
@@ -1776,6 +1792,8 @@ class GraphConnection extends SegmentationGraphSourceConnection {
             [...sources].map((x) =>
               selectionInNanometers(x, annotationToNanometers),
             ),
+            signal,
+            silent,
           );
         if (splitRoots.length === 0) {
           StatusMessage.showTemporaryMessage(`No split found.`, 3000);
@@ -1791,11 +1809,17 @@ class GraphConnection extends SegmentationGraphSourceConnection {
           const focusSegment = ((stillSubmitted
             ? multicutState.focusSegment.value
             : undefined) ?? focusAtSubmit)!;
+          // Read before the reset, which empties both sets: after it there
+          // would be nothing left to deselect.
+          const pointRoots = submittedPointRoots(
+            [...sinks, ...sources],
+            [...submittedSinks, ...submittedSources],
+          );
           multicutState.reset(); // need to clear the focus segment before deleting the multicut segment
           const { segmentsState } = this;
           segmentsState.selectedSegments.delete(focusSegment);
-          for (const segment of [...sinks, ...sources]) {
-            segmentsState.selectedSegments.delete(segment.rootId);
+          for (const root of pointRoots) {
+            segmentsState.selectedSegments.delete(root);
           }
           this.meshAddNewSegments(splitRoots);
           segmentsState.selectedSegments.add(splitRoots);
@@ -1986,6 +2010,8 @@ async function withErrorMessageHTTP<T>(
   options: {
     initialMessage?: string;
     errorPrefix: string;
+    /** Throw the error without leaving a message up. */
+    silent?: boolean;
   },
 ): Promise<T> {
   let status: StatusMessage | undefined = undefined;
@@ -2003,13 +2029,19 @@ async function withErrorMessageHTTP<T>(
     if (e instanceof HttpError && e.response) {
       const { errorPrefix = "" } = options;
       const msg = (await parseGrapheneError(e)) || "unknown error";
-      if (!status) {
-        status = new StatusMessage(true);
+      if (options.silent) {
+        dispose();
+      } else {
+        if (!status) {
+          status = new StatusMessage(true);
+        }
+        status.setErrorMessage(errorPrefix + msg);
+        status.setVisible(true);
       }
-      status.setErrorMessage(errorPrefix + msg);
-      status.setVisible(true);
       throw new Error(`[${e.response.status}] ${errorPrefix}${msg}`);
     }
+    // No reply at all (aborted, network): the caller says what that means.
+    dispose();
     throw e;
   }
 }
@@ -2038,22 +2070,27 @@ class GrapheneGraphServerInterface {
     return new Date(isoString).valueOf();
   }
 
-  async getRoot(segment: bigint, timestamp = 0) {
+  /**
+   * @param quiet no status message while the lookup runs and none left
+   *   behind when it fails; the failure is only thrown. For lookups made in
+   *   bulk or unasked, where a message per call would bury the screen.
+   */
+  async getRoot(segment: bigint, timestamp = 0, quiet = false) {
     const timestampEpoch = timestamp / 1000;
     const { fetchOkImpl, baseUrl } = this.httpSource;
 
-    const jsonResp = await withErrorMessageHTTP(
-      fetchOkImpl(
-        `${baseUrl}/node/${String(segment)}/root?int64_as_str=1${
-          timestamp > 0 ? `&timestamp=${timestampEpoch}` : ""
-        }`,
-        {},
-      ).then((response) => response.json()),
-      {
-        initialMessage: `Retrieving root for segment ${segment}`,
-        errorPrefix: "Could not fetch root: ",
-      },
-    );
+    const request = fetchOkImpl(
+      `${baseUrl}/node/${String(segment)}/root?int64_as_str=1${
+        timestamp > 0 ? `&timestamp=${timestampEpoch}` : ""
+      }`,
+      {},
+    ).then((response) => response.json());
+    const jsonResp = quiet
+      ? await request
+      : await withErrorMessageHTTP(request, {
+          initialMessage: `Retrieving root for segment ${segment}`,
+          errorPrefix: "Could not fetch root: ",
+        });
     return parseUint64(jsonResp.root_id);
   }
 
@@ -2094,9 +2131,14 @@ class GrapheneGraphServerInterface {
   async mergeSegmentsWithOperation(
     first: SegmentSelection,
     second: SegmentSelection,
+    signal?: AbortSignal,
   ): Promise<{ newRoot: bigint; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
+    // `signal` bounds the whole request INCLUDING fetchOk's silent retries:
+    // on 429 / 503 / 504 it retries up to 32 times with backoff, which with a
+    // busy server is many minutes of a caller seeing nothing at all.
     const promise = fetchOkImpl(`${baseUrl}/merge?int64_as_str=1`, {
+      signal,
       method: "POST",
       body: JSON.stringify([
         [String(first.segmentId), ...first.position],
@@ -2130,12 +2172,14 @@ class GrapheneGraphServerInterface {
    */
   async undoOperation(
     operationId: string,
+    signal?: AbortSignal,
   ): Promise<{ newRoots: bigint[]; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
     try {
       const response = await fetchOkImpl(`${baseUrl}/undo?int64_as_str=1`, {
         method: "POST",
         body: JSON.stringify({ operation_id: operationId }),
+        signal,
       });
       const jsonResp = await response.json();
       const roots = (jsonResp.new_root_ids ?? []) as string[];
@@ -2171,6 +2215,8 @@ class GrapheneGraphServerInterface {
   async splitSegmentsWithOperation(
     first: SegmentSelection[],
     second: SegmentSelection[],
+    signal?: AbortSignal,
+    silent = false,
   ): Promise<{ newRoots: bigint[]; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
     const promise = fetchOkImpl(`${baseUrl}/split?int64_as_str=1`, {
@@ -2179,10 +2225,12 @@ class GrapheneGraphServerInterface {
         sources: first.map((x) => [String(x.segmentId), ...x.position]),
         sinks: second.map((x) => [String(x.segmentId), ...x.position]),
       }),
+      signal,
     });
     const response = await withErrorMessageHTTP(promise, {
       initialMessage: `Splitting ${first.length} sources from ${second.length} sinks`,
       errorPrefix: "Split failed: ",
+      silent,
     });
     return parseEditResponse(await response.json());
   }
@@ -2304,6 +2352,15 @@ class GrapheneGraphSource extends SegmentationGraphSource {
 
   getRoot(segment: bigint, timestamp?: number) {
     return this.graphServer.getRoot(segment, timestamp);
+  }
+
+  /**
+   * Today's root of a segment, with no status message, in flight or on
+   * failure: a failed lookup only rejects. For the Twig Splitter, which
+   * looks up a page of supervoxels unasked.
+   */
+  getRootQuiet(segment: bigint) {
+    return this.graphServer.getRoot(segment, 0, true);
   }
 
   /**

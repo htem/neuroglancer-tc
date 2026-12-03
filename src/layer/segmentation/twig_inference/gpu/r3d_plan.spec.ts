@@ -19,6 +19,7 @@
 // rearrangements, and the refusals. Parity with PyTorch needs a GPU and is
 // checked in the browser (see BRIEF.md, "The model").
 
+import { createHash } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type {
@@ -27,6 +28,7 @@ import type {
   OnnxTensor,
 } from "#src/layer/segmentation/twig_inference/gpu/onnx_proto.js";
 import { readOnnx } from "#src/layer/segmentation/twig_inference/gpu/onnx_proto.js";
+import { batchLimit } from "#src/layer/segmentation/twig_inference/gpu/r3d_network.js";
 import {
   PlanError,
   r3dPlan,
@@ -40,10 +42,15 @@ import {
   frugalShaders,
   headShader,
   reduceShader,
+  unpackShader,
 } from "#src/layer/segmentation/twig_inference/gpu/r3d_shaders.js";
 
 /** A graph with our exports' Conv/Gemm nodes, weights made on demand. */
-function fakeGraph(form: "c2d" | "plain", tweak?: (i: number) => number[]) {
+function fakeGraph(
+  form: "c2d" | "plain",
+  tweak?: (i: number) => number[],
+  stemChannels = 3,
+) {
   const initializers = new Map<string, OnnxTensor>();
   const nodes: OnnxNode[] = [];
   const add = (name: string, dims: number[]) => {
@@ -54,7 +61,7 @@ function fakeGraph(form: "c2d" | "plain", tweak?: (i: number) => number[]) {
       data: () => Float32Array.from({ length: n }, (_, i) => (i % 7) * 0.01),
     });
   };
-  r3dSpecs().forEach((sp, i) => {
+  r3dSpecs(stemChannels).forEach((sp, i) => {
     const [kd, kh, kw] = sp.kernel;
     let dims =
       form === "c2d"
@@ -241,6 +248,113 @@ describe("shaders", () => {
         "Mozilla/5.0 (Windows NT 10.0; rv:160.0) Gecko/20100101 Firefox/160.0",
       ),
     ).toBe(false);
+  });
+});
+
+/** A digest of every shader of the plan, in the three forms that ship. */
+function shaderDigest(batch?: number): string {
+  const plan = r3dPlan(fakeGraph("plain"));
+  const h = createHash("sha256");
+  const f16 = { store: "f16", math: "f32" } as const;
+  for (const form of [{}, { unrolled: true }, { precision: f16 }]) {
+    for (const c of plan.convs) {
+      const L = convLayout(c);
+      h.update(convShader(c, L, form, batch));
+      if (L.splits > 1)
+        h.update(reduceShader(c, L.splits, form.precision, batch));
+    }
+    h.update(headShader(plan.head, form.precision, batch));
+  }
+  h.update(unpackShader(884736, 294912, batch));
+  return h.digest("hex");
+}
+
+describe("other inputs (the split model's stages)", () => {
+  it("plans the same weights for another cutout size", () => {
+    const plan = r3dPlan(fakeGraph("plain"), [9, 64, 64]);
+    expect(plan.input).toEqual([3, 9, 64, 64]);
+    expect(plan.convs[0].outShape).toEqual([9, 32, 32]);
+    expect(plan.convs[plan.convs.length - 1].outShape).toEqual([2, 4, 4]);
+    expect(plan.head.voxels).toBe(32);
+    // An eighth of the voxels, an eighth of the work.
+    const full = r3dPlan(fakeGraph("plain"));
+    expect(full.flops / plan.flops).toBeGreaterThan(7);
+    expect(full.flops / plan.flops).toBeLessThan(9);
+    // Every step still has a layout and a shader.
+    for (const c of plan.convs)
+      expect(convShader(c, convLayout(c), {}, 8)).toContain("fn main");
+  });
+
+  it("reads the channel count from the stem, in both exports", () => {
+    for (const form of ["c2d", "plain"] as const) {
+      const plan = r3dPlan(fakeGraph(form, undefined, 1), [18, 128, 128]);
+      expect(plan.input).toEqual([1, 18, 128, 128]);
+      expect(plan.convs[0].cin).toBe(1);
+    }
+  });
+
+  it("refuses an extent that is not whole and positive", () => {
+    expect(() => r3dPlan(fakeGraph("plain"), [0, 64, 64])).toThrow(PlanError);
+    expect(() => r3dPlan(fakeGraph("plain"), [9, 64.5, 64])).toThrow(PlanError);
+  });
+});
+
+describe("batches", () => {
+  it("fits the merge patch a few to a pass, small cutouts many", () => {
+    const merge = r3dPlan(fakeGraph("plain"));
+    // 64 channels x 18 x 64 x 64 floats is the largest activation (18.9 MB).
+    expect(batchLimit(merge)).toBe(6);
+    expect(batchLimit(merge, { memoryBudget: 64 * 1024 * 1024 })).toBe(1);
+    expect(batchLimit(merge, { memoryBudget: 4 * 1024 ** 3 })).toBe(7); // the default binding limit
+    expect(
+      batchLimit(merge, { memoryBudget: 4 * 1024 ** 3, maxBinding: 2 ** 31 }),
+    ).toBe(50); // the budget again
+    const scan = r3dPlan(fakeGraph("plain"), [9, 32, 32]);
+    // Small cutouts split their reductions more, and the partial sums are
+    // then the largest buffer: 25 fit WebGPU's default binding limit.
+    expect(batchLimit(scan)).toBe(25);
+    expect(batchLimit(scan, { maxBinding: 2 ** 31 })).toBeGreaterThan(64);
+  });
+
+  it("puts the patch in every address of a batched shader", () => {
+    const plan = r3dPlan(fakeGraph("plain"));
+    const conv = plan.convs.find((c) => c.name === "layer1.0.conv2")!;
+    const code = convShader(conv, convLayout(conv), {}, 4);
+    const vo = 18 * 64 * 64;
+    // Four patches of columns; the input and output offsets by patch.
+    expect(code).toContain(`let valid = gn < ${4 * vo}u;`);
+    expect(code).toContain(`let gv = gn % ${vo}u;`);
+    expect(code).toContain(`(gn / ${vo}u) * ${64 * vo}u`);
+    expect(code).toContain("inp[pin + (c0 + r)");
+    expect(code).toContain(`(col / ${vo}u) * ${64 * vo}u + m * ${vo}u`);
+    expect(code).toContain("res[at]");
+    // Split steps keep their splits: the partial sums are per patch.
+    const late = plan.convs.find((c) => c.name === "layer4.1.conv2")!;
+    const L = convLayout(late);
+    expect(L.splits).toBeGreaterThan(1);
+    expect(convShader(late, L, {}, 4)).toContain(
+      `outp[wg.z * ${4 * 512 * 192}u + `,
+    );
+    expect(reduceShader(late, L.splits, undefined, 4)).toContain(
+      `part[s * ${4 * 512 * 192}u + e]`,
+    );
+    expect(headShader(plan.head, undefined, 4)).toContain(
+      "outp[wg.x * 2u + o]",
+    );
+  });
+});
+
+const DIGEST =
+  "9622caac62e1106a1b2e852812379027ca7732deaec2c3070cfa4e7c2b1db15c";
+
+describe("one patch a pass", () => {
+  // The merge model's shaders, as they were checked against ONNX Runtime
+  // and PyTorch. The batch dimension must leave them as they are: if this
+  // digest has to change, the parity and end-to-end checks are due again
+  // (README, "Checking a change").
+  it("leaves the single-patch shaders unchanged", () => {
+    expect(shaderDigest()).toBe(DIGEST);
+    expect(shaderDigest(1)).toBe(DIGEST);
   });
 });
 

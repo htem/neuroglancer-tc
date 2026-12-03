@@ -30,7 +30,14 @@
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 import { DecisionStore } from "#src/layer/segmentation/twig_capture_decisions.js";
+import {
+  caveOutageText,
+  isCaveOutage,
+  retryThroughCaveOutage,
+} from "#src/layer/segmentation/twig_cave_retry.js";
 import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
+import { cpuWorkerCount } from "#src/layer/segmentation/twig_inference/cpu_worker.js";
+import "#src/layer/segmentation/twig_inference/compare_results.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   DEFAULT_MODEL_URL,
@@ -56,6 +63,7 @@ import {
 import type {
   GraphAccess,
   Progress,
+  RunOptions,
 } from "#src/layer/segmentation/twig_inference/pipeline.js";
 import {
   DatasetContext,
@@ -74,6 +82,7 @@ import {
 } from "#src/layer/segmentation/twig_inference/split/plan.js";
 import { runTwigSplitter } from "#src/layer/segmentation/twig_inference/split/run.js";
 import { addSynapseCounts } from "#src/layer/segmentation/twig_inference/synapses.js";
+import type { LocalResultJson } from "#src/layer/segmentation/twig_local_results.js";
 import { StatusMessage } from "#src/status.js";
 import { removeChildren } from "#src/util/dom.js";
 import { NullarySignal } from "#src/util/signal.js";
@@ -201,14 +210,22 @@ const AUTO_REGIONS_GPU = 300;
 const AUTO_REGIONS_CPU = 3;
 /** Measured on an Apple M-series laptop (BRIEF.md): seconds per region. */
 const SEC_PER_REGION_GPU = 25;
-const SEC_PER_REGION_CPU = 600;
+/** With one CPU worker; the workers share the patches evenly. */
+const SEC_PER_REGION_ONE_CPU = 600;
+const SEC_PER_REGION_CPU =
+  SEC_PER_REGION_ONE_CPU /
+  cpuWorkerCount(
+    globalThis.navigator?.hardwareConcurrency,
+    (globalThis.navigator as any)?.deviceMemory,
+  );
 
 /**
  * Options from the neuron's size. Partners are never size-limited: those
  * above LARGE_MERGE_L2 are tagged "large merge" in Twig Capture instead,
  * because the model was trained on smaller ones. Every region is
  * searched up to a budget, above which regions are spread over the neuron.
- * On CPU the budget and sites/pair are cut hard: ~10 min per region.
+ * On CPU the budget and sites/pair are cut hard: ~10 min per region on
+ * one core.
  */
 export function autoPlan(
   size: { l2: number; regions: number },
@@ -609,28 +626,53 @@ export class TwigSelectorState {
     }
     if (item.status !== "queued" && !force) return;
     // This neuron's options: from its size (auto), else the fields.
-    let plan: RunPlan;
+    let plan: RunPlan | undefined;
     try {
-      // Always run on the neuron as it is NOW.
-      await this.updateRoot(item);
-      // Dropped as a duplicate of another queued neuron.
-      if (!this.items.includes(item)) return;
-      if (this.settings.auto) {
-        const ds = this.dataset()!;
-        item.size ??= await neuronSize(
-          graph,
-          item.root,
-          ds.supervoxelResolution,
-        );
-        const gpu = await this.willUseGpu();
-        this.gpuKnown = gpu;
-        plan = autoPlan(item.size, gpu);
-      } else {
-        plan = this.planFor(item)!;
-      }
+      // CAVE being down says nothing about the neuron: wait and ask again.
+      plan = await retryThroughCaveOutage(
+        async () => {
+          // Always run on the neuron as it is NOW.
+          await this.updateRoot(item);
+          // Dropped as a duplicate of another queued neuron.
+          if (!this.items.includes(item)) return undefined;
+          if (!this.settings.auto) return this.planFor(item)!;
+          const ds = this.dataset()!;
+          item.size ??= await neuronSize(
+            graph,
+            item.root,
+            ds.supervoxelResolution,
+          );
+          const gpu = await this.willUseGpu();
+          this.gpuKnown = gpu;
+          return autoPlan(item.size, gpu);
+        },
+        {
+          signal,
+          onWait: (seconds, attempt, of, e) => {
+            item.status = "running";
+            item.progress = {
+              phase: `CAVE is not answering; trying again in ${seconds} s (${attempt}/${of})`,
+              done: 0,
+              total: 0,
+              patches: 0,
+              found: 0,
+            };
+            logEvent("warn", `root ${item.root}: CAVE not answering`, e);
+            this.changed.dispatch();
+          },
+        },
+      );
+      if (plan === undefined) return;
     } catch (e) {
+      if ((e as any)?.name === "AbortError") {
+        item.status = "cancelled";
+        this.changed.dispatch();
+        return;
+      }
       item.status = "failed";
-      item.error = `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
+      item.error = isCaveOutage(e)
+        ? caveOutageText(e)
+        : `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
       item.errorDetail = errorText(e);
       logEvent("error", `root ${item.root}: sizing failed`, e);
       this.changed.dispatch();
@@ -727,7 +769,9 @@ export class TwigSelectorState {
         item.status = "cancelled";
       } else {
         item.status = "failed";
-        item.error = String((e as any)?.message ?? e);
+        item.error = isCaveOutage(e)
+          ? caveOutageText(e)
+          : String((e as any)?.message ?? e);
         item.errorDetail = errorText(e);
         logEvent("error", `root ${item.root} failed`, e);
       }
@@ -748,18 +792,46 @@ export class TwigSelectorState {
     const st = this.settings;
     try {
       this.gpuKnown = await this.willUseGpu();
-      await this.updateRoot(item);
-      if (!this.items.includes(item)) return;
-      item.size ??= await neuronSize(
-        graph,
-        item.root,
-        dataset.supervoxelResolution,
+      await retryThroughCaveOutage(
+        async () => {
+          // Always run on the neuron as it is NOW.
+          await this.updateRoot(item);
+          if (!this.items.includes(item)) return;
+          item.size ??= await neuronSize(
+            graph,
+            item.root,
+            dataset.supervoxelResolution,
+          );
+        },
+        {
+          signal,
+          onWait: (seconds, attempt, of, e) => {
+            split.status = "running";
+            split.progress = {
+              phase: `CAVE is not answering; trying again in ${seconds} s (${attempt}/${of})`,
+              done: 0,
+              total: 0,
+              patches: 0,
+              found: 0,
+            };
+            logEvent("warn", `root ${item.root}: CAVE not answering`, e);
+            this.changed.dispatch();
+          },
+        },
       );
+      // Dropped as a duplicate of another queued neuron.
+      if (!this.items.includes(item)) return;
     } catch (e) {
-      split.status = "failed";
-      split.error = `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
-      split.errorDetail = errorText(e);
-      logEvent("error", `root ${item.root}: sizing failed (split)`, e);
+      if ((e as any)?.name === "AbortError") {
+        split.status = "cancelled";
+      } else {
+        split.status = "failed";
+        split.error = isCaveOutage(e)
+          ? caveOutageText(e)
+          : `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
+        split.errorDetail = errorText(e);
+        logEvent("error", `root ${item.root}: sizing failed (split)`, e);
+      }
       this.changed.dispatch();
       return;
     }
@@ -833,7 +905,9 @@ export class TwigSelectorState {
         split.status = "cancelled";
       } else {
         split.status = "failed";
-        split.error = String((e as any)?.message ?? e);
+        split.error = isCaveOutage(e)
+          ? caveOutageText(e)
+          : String((e as any)?.message ?? e);
         split.errorDetail = errorText(e);
         logEvent("error", `root ${item.root} failed (split)`, e);
       }
@@ -886,6 +960,69 @@ export class TwigSelectorState {
       this.running = false;
       this.abort = undefined;
       this.changed.dispatch();
+    }
+  }
+
+  /**
+   * For measuring and for checking a change (README, "Checking a change"):
+   * run one root with the current settings and return its result with every
+   * site's unrounded p (`site_scores`). Nothing is saved or shown, no
+   * decision is written, and the root is used as given. From the console:
+   * `await viewer.layerManager.getLayerByName("seg").layer.twigSelector.checkRun("<root>")`,
+   * then `twigCaptureCheck.compare(before, after)`.
+   */
+  async checkRun(
+    root: string,
+    over: Partial<
+      Pick<RunOptions, "maxRegions" | "maxSites" | "level" | "contactGap">
+    > & { signal?: AbortSignal } = {},
+  ): Promise<LocalResultJson> {
+    const dataset = this.dataset();
+    const graph = this.graph();
+    if (!dataset || !graph) throw new Error("not a Twig Capture dataset");
+    if (this.running) throw new Error("a run is going on");
+    this.running = true;
+    try {
+      const st = this.settings;
+      const key = `${st.modelUrl}|${st.backend}|${st.gpuPrecision}`;
+      if (this.model?.key !== key) {
+        await this.model?.model.release();
+        this.model = undefined;
+        const model = await MergeModel.create(
+          st.modelUrl,
+          st.backend,
+          undefined,
+          undefined,
+          st.gpuPrecision === "f16" ? { precision: F16_STORAGE } : {},
+        );
+        this.model = { key, model };
+      }
+      let ctx = contexts.get(dataset.key);
+      if (!ctx) {
+        ctx = new DatasetContext(dataset);
+        contexts.set(dataset.key, ctx);
+      }
+      return await runTwigCapture(
+        root,
+        graph,
+        ctx,
+        this.model.model,
+        {
+          level: over.level ?? st.level,
+          chainThreshold: st.chainThreshold,
+          maxRegions: over.maxRegions ?? AUTO_REGIONS_GPU,
+          maxSites: over.maxSites ?? 8,
+          maxCandidateL2: NO_L2_LIMIT,
+          contactGap: over.contactGap ?? st.contactGap,
+          earlyStopP: st.earlyStop ? EARLY_STOP_P : undefined,
+          modelUrl: st.modelUrl,
+          recordScores: true,
+        },
+        () => {},
+        over.signal ?? new AbortController().signal,
+      );
+    } finally {
+      this.running = false;
     }
   }
 
@@ -1029,8 +1166,8 @@ export class TwigSelectorTab extends Tab {
     addVisible.classList.add("neuroglancer-twig-capture-merge");
     addVisible.textContent = "Add visible segments";
     addVisible.title =
-      "Queue every segment currently shown in this layer. Select segments " +
-      "in the 3D or slice view (double-click) or in the Seg. tab first.";
+      "Queue every segment shown in this layer. Double-click segments in the " +
+      "3D or slice view, or pick them in the Seg. tab, first.";
     addVisible.addEventListener("click", () => {
       const group = layer.displayState.segmentationGroupState.value;
       const ids = [...group.visibleSegments.keys()].map(String);
@@ -1097,8 +1234,8 @@ export class TwigSelectorTab extends Tab {
     runRow.appendChild(clear);
     this.togetherButton.classList.add("neuroglancer-twig-capture-merge");
     this.togetherButton.title =
-      "Open the ticked neurons' suggestions in Twig Capture as one list, to " +
-      "review, Stage all and Merge staged across all of them at once.";
+      "Open the ticked neurons' suggestions in Twig Capture as one list, so " +
+      "Stage all and Merge staged cover them all.";
     this.togetherButton.addEventListener("click", () =>
       state.openTogether(
         state.items.map((i) => i.root).filter((r) => state.ticked.has(r)),
@@ -1117,9 +1254,8 @@ export class TwigSelectorTab extends Tab {
     diag.classList.add("neuroglancer-twig-capture-merge");
     diag.textContent = "Copy diagnostics";
     diag.title =
-      "Copy a plain-text report of this browser's GPU/CPU support, the " +
-      "settings and the recent run log, to send to the Twig Capture team " +
-      "when something goes wrong. Contains no login tokens.";
+      "Copy a report of this browser's GPU/CPU support, the settings and " +
+      "the recent run log. It holds no login tokens.";
     diag.addEventListener("click", () => void this.copyReport("diagnostics"));
     runRow.appendChild(diag);
     element.appendChild(runRow);
@@ -1328,9 +1464,8 @@ export class TwigSelectorTab extends Tab {
     field(
       "Level",
       num(st.level, 1, 4, 1, (v) => (st.level = Math.round(v))),
-      "1: merges onto the selected object. 2: also merges onto the level-1 " +
-        "suggestions with p >= the chain threshold (treated as already " +
-        "merged), and so on.",
+      "1 suggests merges onto the selected object; 2 also onto the level-1 " +
+        "suggestions at or above chain p, and so on.",
     );
     field(
       "chain p ≥",
@@ -1345,17 +1480,14 @@ export class TwigSelectorTab extends Tab {
       "auto",
       auto,
       "Choose max regions, partner size and sites/pair for each neuron from " +
-        "its size and your device: every region up to 300 on GPU (3 on CPU), " +
-        "spread over the neuron above that; partners of any size for a " +
-        "fragment (<= 50 L2 nodes), so it can find the neuron it belongs to, " +
-        "and small twigs (<= 20 L2) for a neuron; 8 sites/pair on GPU, 1 on " +
-        "CPU. Each queued neuron shows its plan. Untick to set them by hand.",
+        "its size and your device. Each queued neuron shows its plan; untick " +
+        "to set them by hand.",
     );
     const manual: (HTMLInputElement | HTMLSelectElement)[] = [];
     const applyAuto = () => {
       for (const el of manual) {
         el.disabled = st.auto;
-        el.title = st.auto ? "Chosen per neuron (auto is on)." : "";
+        el.title = st.auto ? "Set per neuron while auto is ticked." : "";
       }
     };
     auto.addEventListener("change", () => {
@@ -1374,11 +1506,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "max regions",
       regionsEl,
-      "Per level. One region is a 6.4 x 6.4 um search window around one " +
-        "1.1 um bin of the object's L2 graph: a fragment needs a few, most " +
-        "neurons 30-200, big ones several hundred. On a laptop GPU a region " +
-        "takes ~15-50 s. 200 covers most neurons completely; above the cap, " +
-        "regions are spread evenly over the whole neuron. On CPU use 1-3.",
+      "Search windows per level, each 6.4 x 6.4 um; most neurons need " +
+        "30-200. Above the cap, regions are spread evenly over the neuron; " +
+        "on CPU use 1-3.",
     );
     field(
       "candidate L2 ≤",
@@ -1393,11 +1523,9 @@ export class TwigSelectorTab extends Tab {
         manual.push(el);
         return el;
       })(),
-      "Largest partner proposed, in L2 nodes. No limit by default " +
-        `(${NO_L2_LIMIT}). Partners above ${LARGE_MERGE_L2} L2 -- the size ` +
-        "the model was trained on -- are tagged 'large merge' in Twig " +
-        `Capture: check them before merging. Set ${LARGE_MERGE_L2} to ` +
-        "match the cluster runner.",
+      "Largest partner proposed, in L2 nodes; no limit by default " +
+        `(${NO_L2_LIMIT}). Partners above ${LARGE_MERGE_L2} L2 are tagged ` +
+        "'large merge' in Twig Capture, to check before merging.",
     );
     const sites = document.createElement("select");
     for (const [v, label] of [
@@ -1418,9 +1546,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "sites/pair",
       sites,
-      "Contact sites scored per pair (the largest first). The cluster runner " +
-        "scores up to 8 and keeps the max; 1 is several times less work, " +
-        "useful on CPU, but can miss a merge whose best site is not the largest.",
+      "Contact sites scored per pair, largest first. 1 is several times " +
+        "less work than 8, but can miss a merge whose best site is not the " +
+        "largest.",
     );
     const gapSel = document.createElement("select");
     for (const [v, label] of [
@@ -1441,11 +1569,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "contact gap",
       gapSel,
-      "Pieces up to this many supervoxel voxels apart (32 nm; FANC 34.4 nm) " +
-        "count as touching, as the cluster runner's --contact_gap. Merges " +
-        'across a thin gap become candidates; they are tagged "gap" in Twig ' +
-        "Capture, and are less reliable than touching ones. 0 is the old " +
-        "touching-only search.",
+      "Pieces up to this many voxels apart count as touching. Merges across " +
+        'a gap are tagged "gap" in Twig Capture and are less reliable than ' +
+        "touching ones.",
     );
     const early = document.createElement("input");
     early.type = "checkbox";
@@ -1458,9 +1584,7 @@ export class TwigSelectorTab extends Tab {
       "stop at first confident site",
       early,
       `Once a pair has a site with p >= ${EARLY_STOP_P}, skip its other sites. ` +
-        "Fewer patches, but such rows' p is a lower bound (the result records " +
-        "early_stop_p). Off by default: it waits for each region's scores, so " +
-        "regions overlap less.",
+        "Fewer patches, but such rows' p is a lower bound.",
     );
     const precSel = document.createElement("select");
     for (const [v, label] of [
@@ -1480,9 +1604,8 @@ export class TwigSelectorTab extends Tab {
     field(
       "GPU precision",
       precSel,
-      "f16 stores the WebGPU network's activations and weights as half floats " +
-        "(arithmetic stays f32): ~1.4x faster on an Apple M1 Max, with p within " +
-        "~1e-4 of f32. Needs a GPU with shader-f16; otherwise f32 is used.",
+      "f16 is about 1.4x faster, with p within ~1e-4 of f32. Needs a GPU " +
+        "with shader-f16; otherwise f32 is used.",
     );
     const backend = document.createElement("select");
     for (const [v, label] of [
@@ -1508,10 +1631,9 @@ export class TwigSelectorTab extends Tab {
     field(
       "device",
       backend,
-      "auto uses the GPU when the browser offers WebGPU, else the CPU. CPU " +
-        "works everywhere but is much slower. GPU runs Twig Capture's own " +
-        "WebGPU network (checked against ONNX Runtime the first time); " +
-        "GPU (ONNX Runtime) is the slower previous path.",
+      "auto uses the GPU when the browser offers WebGPU, else the CPU, " +
+        "which is much slower. GPU (ONNX Runtime) is the slower previous " +
+        "GPU path.",
     );
     const model = document.createElement("input");
     model.type = "text";
@@ -1525,8 +1647,7 @@ export class TwigSelectorTab extends Tab {
     field(
       "model",
       model,
-      "URL of the ONNX model (Conv2d rewrite, see twig_capture_inference/). " +
-        "Downloaded once and cached in this browser.",
+      "URL of the ONNX model. Downloaded once and cached in this browser.",
     );
     const file = document.createElement("input");
     file.type = "file";
@@ -1542,8 +1663,7 @@ export class TwigSelectorTab extends Tab {
     const pick = document.createElement("button");
     pick.classList.add("neuroglancer-twig-capture-merge");
     pick.textContent = "…";
-    pick.title =
-      "Use a model file from this computer (cached in this browser).";
+    pick.title = "Use an .onnx model file from this computer.";
     pick.addEventListener("click", () => file.click());
     row.appendChild(pick);
     row.appendChild(file);
@@ -1694,13 +1814,13 @@ export class TwigSelectorTab extends Tab {
           (typeof searched === "number" ? ` of ${searched}` : "") +
           " region(s) failed, so this result is incomplete. ";
         warn.title =
-          "Usually a dropped connection while reading image chunks. " +
-          "Copy report gives the details.";
+          "The commonest cause is a dropped connection while reading image " +
+          "chunks. Copy diagnostics has the details.";
         if (item.status === "done") {
           const again = document.createElement("button");
           again.textContent = "Re-run";
           again.title =
-            "Run this neuron again (queued; it replaces this result).";
+            "Queue this neuron again. The new result replaces this one.";
           again.addEventListener("click", (e) => {
             e.stopPropagation();
             item.status = "queued";
@@ -1740,7 +1860,7 @@ export class TwigSelectorTab extends Tab {
         line.title =
           (plan.maxCandidateL2 >= NO_L2_LIMIT
             ? `Partners of any size are scored; those above ${LARGE_MERGE_L2} L2 are tagged 'large merge'. `
-            : "") + "The time is a rough estimate (dense tissue is slower).";
+            : "") + "The time is a rough estimate; dense tissue takes longer.";
         row.appendChild(line);
       }
       if (
@@ -1790,8 +1910,8 @@ export class TwigSelectorTab extends Tab {
         open.classList.add("neuroglancer-twig-capture-merge");
         open.textContent = "Open so far";
         open.title =
-          "Open the suggestions found so far in Twig Capture. The run goes " +
-          "on; press Refresh there to add what it finds next.";
+          "Open the suggestions found so far in Twig Capture. Press Refresh " +
+          "there to add later ones.";
         open.addEventListener("click", () => state.open(item.root));
         actions.appendChild(open);
       }
@@ -1803,8 +1923,7 @@ export class TwigSelectorTab extends Tab {
         rep.classList.add("neuroglancer-twig-capture-merge");
         rep.textContent = "Copy report";
         rep.title =
-          "Copy the error, this machine's GPU/CPU details and the run log, " +
-          "to paste into a message to the Twig Capture team.";
+          "Copy the error, this machine's GPU/CPU details and the run log.";
         rep.addEventListener(
           "click",
           () => void this.copyReport(`root ${item.root} failed`, item),
@@ -1815,7 +1934,7 @@ export class TwigSelectorTab extends Tab {
         const rm = document.createElement("button");
         rm.classList.add("neuroglancer-twig-capture-merge");
         rm.textContent = "×";
-        rm.title = "Remove from the list (the cached result is kept).";
+        rm.title = "Remove from the list. Its cached result is kept.";
         rm.addEventListener("click", () => state.remove(item.root));
         actions.appendChild(rm);
       }

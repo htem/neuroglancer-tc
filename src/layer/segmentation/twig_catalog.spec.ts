@@ -72,6 +72,20 @@ describe("listingEntries", () => {
   });
 });
 
+describe("listingEntries, with a link it cannot decode", () => {
+  it("skips that link and keeps the rest of the catalog", () => {
+    const html = `<pre>
+      <a href="50%.txt">50%.txt</a>
+      <a href="%E0%A4%A">cut short</a>
+      <a href="${SPLIT}">${SPLIT}</a>
+      <a href="split_100_20261201_101500%2Ejson">escaped</a>
+    </pre>`;
+    expect(
+      listingEntries(html, SPLIT_RESULT_FILE_PATTERN).map((e) => e.file),
+    ).toEqual(["split_100_20261201_101500.json", SPLIT]);
+  });
+});
+
 describe("catalogResults", () => {
   it("returns the results array of an index object", () => {
     expect(catalogResults({ results: [{ file: "a" }] })).toEqual([

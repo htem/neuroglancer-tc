@@ -84,7 +84,15 @@ export function listingEntries(html: string, pattern: RegExp): ListedFile[] {
     const href = a.getAttribute("href") ?? "";
     // Take the last path component: Apache emits absolute hrefs, nginx
     // relative ones, and a query string is used for column sorting.
-    const file = decodeURIComponent(href.split("?")[0].split("/").pop() ?? "");
+    // One link at a time: a stray "%" in any href of the page (a file
+    // someone named "50%.txt") makes decodeURIComponent throw, and that
+    // must cost that link, not the catalog.
+    let file: string;
+    try {
+      file = decodeURIComponent(href.split("?")[0].split("/").pop() ?? "");
+    } catch {
+      continue;
+    }
     const entry = listedFile(file, pattern);
     if (entry === undefined || seen.has(file)) continue;
     seen.add(file);

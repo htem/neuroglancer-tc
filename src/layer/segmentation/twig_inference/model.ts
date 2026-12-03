@@ -36,12 +36,13 @@
  * so they are downloaded once per browser.
  */
 
-import { CpuWorker } from "#src/layer/segmentation/twig_inference/cpu_worker.js";
+import { CpuWorkerPool } from "#src/layer/segmentation/twig_inference/cpu_worker.js";
 import { logEvent } from "#src/layer/segmentation/twig_inference/diagnostics.js";
 import { readOnnx } from "#src/layer/segmentation/twig_inference/gpu/onnx_proto.js";
 import { R3dNetwork } from "#src/layer/segmentation/twig_inference/gpu/r3d_network.js";
 import { r3dPlan } from "#src/layer/segmentation/twig_inference/gpu/r3d_plan.js";
 import type {
+  ByteInput,
   Precision,
   Tile,
 } from "#src/layer/segmentation/twig_inference/gpu/r3d_shaders.js";
@@ -61,6 +62,11 @@ export type Backend = "auto" | "webgpu" | "webgpu-ort" | "wasm";
 export interface GpuOptions {
   precision?: Precision;
   tile?: Tile;
+  /**
+   * Patches a compute pass (default 1; R3dNetwork cuts it to what the GPU
+   * can hold). The answers are the same; see BRIEF.md, "Round 5".
+   */
+  batch?: number;
 }
 
 /** Largest |p| difference from ONNX Runtime the WebGPU network may show. */
@@ -124,6 +130,38 @@ export async function putLocalModel(file: File): Promise<string> {
   return url;
 }
 
+/**
+ * The EM byte as the model's float, in the arithmetic the pipeline always
+ * used: (b / 255) * 2 - 1, rounded to float32 when stored.
+ */
+export const EM_LUT = Float32Array.from(
+  { length: 256 },
+  (_, b) => (b / 255) * 2 - 1,
+);
+/** A patch as bytes: one EM channel through EM_LUT, then the masks. */
+export const PATCH_BYTES: ByteInput = { lutChannels: 1, lut: EM_LUT };
+
+/** A patch as bytes: EM (0-255) then the two masks (0 or 1) of `x`. */
+export function packPatch(em: Uint8Array, x: Float32Array): Uint8Array {
+  const v = PATCH_VOXELS;
+  const out = new Uint8Array(3 * v);
+  out.set(em, 0);
+  for (let k = v; k < 3 * v; ++k) out[k] = x[k];
+  return out;
+}
+
+/** The model's floats for a packed patch. */
+export function unpackPatch(b: Uint8Array): Float32Array {
+  const v = PATCH_VOXELS;
+  const x = new Float32Array(3 * v);
+  for (let k = 0; k < v; ++k) x[k] = EM_LUT[b[k]];
+  for (let k = v; k < 3 * v; ++k) x[k] = b[k];
+  return x;
+}
+
+/** Packed patches expanded at once off the GPU network (memory: 3.5 MB each). */
+const UNPACK_AT_ONCE = 16;
+
 /** n patches packed in x, as views. */
 function split(x: Float32Array, n: number): Float32Array[] {
   const per = 3 * PATCH_VOXELS;
@@ -175,6 +213,21 @@ export function parityPatches(): Float32Array {
   return x;
 }
 
+/** A deterministic packed patch: every EM byte value, and both masks. */
+export function bytePatch(): Uint8Array {
+  const v = PATCH_VOXELS;
+  const b = new Uint8Array(3 * v);
+  let seed = 2463534242;
+  for (let i = 0; i < v; ++i) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    b[i] = i < 256 ? i : seed >>> 24;
+    const xx = i % 128;
+    b[v + i] = +(xx < 60);
+    b[2 * v + i] = +(xx >= 62);
+  }
+  return b;
+}
+
 export class MergeModel {
   private constructor(
     private ort: any,
@@ -182,9 +235,12 @@ export class MergeModel {
     readonly backend: "webgpu" | "wasm",
     /** The WebGPU network, when it runs the model instead of ONNX Runtime. */
     readonly gpu?: R3dNetwork,
-    /** The CPU worker, when ONNX Runtime runs there. */
-    private worker?: CpuWorker,
+    /** The CPU workers, when ONNX Runtime runs there. */
+    private worker?: CpuWorkerPool,
   ) {}
+
+  /** Calls to `scorePacked` off the GPU network, one after another. */
+  private chain: Promise<unknown> = Promise.resolve();
 
   /** Storage precision of what scores the patches ("f32" off the GPU network). */
   get precision(): "f32" | "f16" {
@@ -195,7 +251,7 @@ export class MergeModel {
   get runtime() {
     if (this.gpu)
       return `twig-capture webgpu r3d (Coda-derived${this.gpu.frugal ? ", unrolled" : ""}${this.gpu.precision.store === "f16" ? `, ${this.gpu.precision.store} storage ${this.gpu.precision.math} math` : ""}) on ${this.gpu.adapter}`;
-    return `onnxruntime-web ${ORT_VERSION} (${this.backend}${this.worker ? ", worker" : ""})`;
+    return `onnxruntime-web ${ORT_VERSION} (${this.backend}${this.worker ? `, ${this.worker.size} worker${this.worker.size > 1 ? "s" : ""}` : ""})`;
   }
 
   static async create(
@@ -231,7 +287,7 @@ export class MergeModel {
       if (gpu) return new MergeModel(undefined, undefined, "webgpu", gpu);
     }
     if (!useGpu) {
-      const worker = await CpuWorker.open(bytes, onProgress);
+      const worker = await CpuWorkerPool.open(bytes, onProgress);
       if (worker)
         return new MergeModel(undefined, undefined, "wasm", undefined, worker);
     }
@@ -263,6 +319,43 @@ export class MergeModel {
     if (this.gpu) return this.gpu.logitsFor(patches);
     if (this.worker) return this.worker.logits(patches);
     return ortLogits(this.ort, this.session, patches);
+  }
+
+  /**
+   * p(merge) for each packed patch (`packPatch`), in order. Scoring starts
+   * at once, behind whatever was asked before, so a caller can hand over
+   * the next region's patches while the last one's are still being scored
+   * and the GPU never waits for a hand-over. On the WebGPU network the
+   * bytes are uploaded as they are and expanded there; elsewhere they are
+   * expanded here, a few at a time. Patches not yet started when `signal`
+   * aborts are refused with an AbortError.
+   */
+  async scorePacked(
+    patches: Uint8Array[],
+    signal?: AbortSignal,
+  ): Promise<Float32Array> {
+    return probs(await this.logitsPacked(patches, signal), patches.length);
+  }
+
+  /** The network's two logits per packed patch; as `scorePacked`. */
+  logitsPacked(
+    patches: Uint8Array[],
+    signal?: AbortSignal,
+  ): Promise<Float32Array> {
+    const n = patches.length;
+    const gpu = this.gpu;
+    if (gpu?.takesBytes) return gpu.logitsFor(patches, signal);
+    const run = this.chain.then(async () => {
+      const out = new Float32Array(2 * n);
+      for (let k = 0; k < n; k += UNPACK_AT_ONCE) {
+        if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
+        const part = patches.slice(k, k + UNPACK_AT_ONCE).map(unpackPatch);
+        out.set(await this.logits(part), 2 * k);
+      }
+      return out;
+    });
+    this.chain = run.catch(() => {});
+    return run;
   }
 
   async release() {
@@ -354,6 +447,7 @@ async function openGpuNetwork(
     net = await R3dNetwork.build(r3dPlan(readOnnx(new Uint8Array(bytes))), {
       frugal,
       ...gpuOptions,
+      bytes: PATCH_BYTES,
     });
     const key =
       `gpuParity:v1:${modelUrl}:${net.adapter}` +
@@ -361,7 +455,8 @@ async function openGpuNetwork(
       (gpuOptions.precision
         ? `:${gpuOptions.precision.store}${gpuOptions.precision.math}`
         : "") +
-      (gpuOptions.tile ? `:${Object.values(gpuOptions.tile).join("x")}` : "");
+      (gpuOptions.tile ? `:${Object.values(gpuOptions.tile).join("x")}` : "") +
+      (net.batch > 1 ? `:batch${net.batch}` : "");
     let verdict = await idbGet<{ ok: boolean; maxDp: number }>(CACHE, key);
     if (!verdict) {
       onProgress?.("checking the GPU model against ONNX Runtime (once)…");
@@ -394,6 +489,20 @@ async function openGpuNetwork(
       net.destroy();
       return undefined;
     }
+    // Bytes in must give the floats' answer to the bit (it also compiles
+    // and warms every pipeline before the first real patch).
+    const packed = bytePatch();
+    const [viaBytes, viaFloats] = await Promise.all([
+      net.logitsFor([packed]),
+      net.logitsFor([unpackPatch(packed)]),
+    ]);
+    if (viaBytes[0] !== viaFloats[0] || viaBytes[1] !== viaFloats[1]) {
+      logEvent(
+        "warn",
+        `WebGPU network: byte input differs from float input on ${net.adapter} (${[...viaBytes]} vs ${[...viaFloats]}); uploading floats`,
+      );
+      net.bytesAgree = false;
+    }
     logEvent(
       "info",
       `model ready on WebGPU network (${net.adapter}, ${(net.bytes / 1e6).toFixed(0)} MB GPU memory)`,
@@ -418,11 +527,71 @@ async function openGpuNetwork(
     frugal?: boolean,
     gpuOptions?: GpuOptions,
   ) => MergeModel.create(url, backend, undefined, frugal, gpuOptions),
-  /** The WebGPU network alone, with no ONNX Runtime check (measuring). */
-  network: async (url: string, opts: GpuOptions & { frugal?: boolean } = {}) =>
+  /**
+   * The WebGPU network alone, with no ONNX Runtime check (measuring, and
+   * what another model of this family, such as the split model's stages,
+   * is built with): `extent` is the input's (depth, height, width), `bytes`
+   * the byte input (default the merge patch's).
+   */
+  network: async (
+    url: string,
+    opts: GpuOptions & {
+      frugal?: boolean;
+      extent?: [number, number, number];
+      bytes?: ByteInput;
+      memoryBudget?: number;
+    } = {},
+  ) =>
     R3dNetwork.build(
-      r3dPlan(readOnnx(new Uint8Array(await getModelBytes(url)))),
-      opts,
+      r3dPlan(readOnnx(new Uint8Array(await getModelBytes(url))), opts.extent),
+      { bytes: PATCH_BYTES, ...opts },
     ),
+  bytePatch,
+  unpackPatch,
   parityPatches,
 };
+
+/**
+ * For measuring (README, "Checking a change"): score the same `n` random
+ * patches on the CPU with each worker count, and report patches per second
+ * and the largest logit difference from the first count. From the console:
+ * `await twigCaptureCheck.cpuSpeed("<model url>", [1, 3])`.
+ */
+async function cpuSpeed(modelUrl: string, counts = [1, 3], n = 12) {
+  // Downloaded afresh: a measurement should not depend on the cache.
+  const bytes = await (await fetch(modelUrl)).arrayBuffer();
+  const per = 3 * 18 * 128 * 128;
+  const patches = Array.from({ length: n }, (_, k) => {
+    const p = new Float32Array(per);
+    for (let i = 0; i < per; ++i)
+      p[i] = ((i * 2654435761 + k * 97) % 255) / 255;
+    return p;
+  });
+  const rows = [];
+  let first: Float32Array | undefined;
+  for (const count of counts) {
+    const pool = await CpuWorkerPool.open(bytes, undefined, count);
+    if (pool === undefined) throw new Error("no CPU worker");
+    try {
+      await pool.logits(patches.slice(0, pool.size)); // warm up
+      const t0 = performance.now();
+      const logits = await pool.logits(patches);
+      const seconds = (performance.now() - t0) / 1000;
+      first ??= logits;
+      let maxDiff = 0;
+      logits.forEach((v, i) => {
+        maxDiff = Math.max(maxDiff, Math.abs(v - first![i]));
+      });
+      rows.push({
+        workers: pool.size,
+        seconds: +seconds.toFixed(1),
+        patchesPerS: +(n / seconds).toFixed(3),
+        maxLogitDiff: maxDiff,
+      });
+    } finally {
+      pool.close();
+    }
+  }
+  return rows;
+}
+((globalThis as any).twigCaptureCheck ??= {}).cpuSpeed = cpuSpeed;
