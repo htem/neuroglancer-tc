@@ -77,7 +77,9 @@ export default defineConfig((env, args) => {
     plugins: [
       new ProgressPlugin(),
       new HtmlRspackPlugin({
-        title: "neuroglancer",
+        // Matches APP_TITLE in src/ui/title.ts, which takes over once the
+        // viewer binds the state's own title.
+        title: "neuroglancer - Twig Capture",
       }),
     ],
     output: {
