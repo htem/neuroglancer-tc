@@ -47,5 +47,6 @@
   "visible": true,
   "layer": "seg"
  },
+ "showSlices": false,
  "layout": "xy-3d"
 }
