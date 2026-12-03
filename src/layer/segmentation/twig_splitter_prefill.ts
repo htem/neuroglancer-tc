@@ -274,12 +274,32 @@ export function holdsPrefill(
   return n > 0;
 }
 
-/** Does the multicut state hold anything at all? */
+/**
+ * Does the multicut state hold any point? A focus segment without points is
+ * not a cut in progress: one can be left over, or restored from a link, and
+ * shows nothing in the tool.
+ */
 export function multicutInUse(state: MulticutStateLike): boolean {
+  return state.sinks.size > 0 || state.sources.size > 0;
+}
+
+/**
+ * Is every point in the state on a supervoxel of one suggested site? Then they
+ * are a pre-fill placed before a reload: points are saved in the link, and the
+ * session that placed them is gone. A point placed by hand elsewhere makes
+ * this false.
+ */
+export function isLeftoverPrefill(
+  state: MulticutStateLike,
+  sites: readonly SplitSite[],
+): boolean {
+  const points = [...state.sinks, ...state.sources];
   return (
-    state.focusSegment.value !== undefined ||
-    state.sinks.size > 0 ||
-    state.sources.size > 0
+    points.length > 0 &&
+    sites.some((site) => {
+      const svs = new Set(siteSupervoxels(site));
+      return points.every((p) => svs.has(String(p.segmentId)));
+    })
   );
 }
 

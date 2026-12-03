@@ -83,6 +83,7 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     split: vi.fn(async (): Promise<string> => "armed"),
     recordVerdict: vi.fn(async () => true),
     recordFound: vi.fn(async () => "recorded" as const),
+    clearPoints: vi.fn(),
   };
   const state = new TwigSplitterState();
   state.restoreState({ catalogUrl: CATALOG, ...options.state });
@@ -369,7 +370,8 @@ describe("TwigSplitterTab", () => {
       ),
     ];
     const count = all().length;
-    expect(count).toBe(5); // Split, Not a split, Unsure, Connect, reload
+    // Split, Not a split, Unsure, Connect, reload, Clear points
+    expect(count).toBe(6);
     for (let i = 0; i < count; ++i) {
       const button = all()[i];
       button.focus();

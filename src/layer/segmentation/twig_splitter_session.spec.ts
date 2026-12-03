@@ -394,7 +394,7 @@ describe("arming a site", () => {
     expect(w.events).toEqual([]);
     expect([...w.sinks]).toEqual([own]);
     expect(w.getRoot).not.toHaveBeenCalled();
-    expect(w.messages.join(" ")).toMatch(/already in progress/);
+    expect(w.messages.join(" ")).toMatch(/already holds points/);
   });
 
   it("stops when a point was added to its own pre-fill by hand", async () => {
@@ -829,6 +829,54 @@ describe("a finished multicut", () => {
     const w = world();
     w.session.dispose();
     expect(w.handlers.size).toBe(0);
+  });
+});
+
+describe("points left in the multicut tool", () => {
+  it("replaces a pre-fill restored from a link after a reload", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const s = w.res.sites[0];
+    const point = (sv: string) => ({
+      segmentId: BigInt(sv),
+      rootId: ROOT,
+      position: Float32Array.of(0, 0, 0),
+    });
+    // Not placed by this session: plain points on the site's supervoxels.
+    w.sinks.add(point(s.side_a.point.supervoxel_id));
+    w.sources.add(point(s.side_b.point.supervoxel_id));
+    expect(await w.session.arm(w.res, w.res.sites[0])).toBe("armed");
+  });
+
+  it("is not stopped by a focus segment without points", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    w.multicutState.focusSegment.value = 720575941599999999n;
+    expect(await w.session.arm(w.res, w.res.sites[0])).toBe("armed");
+  });
+
+  it("Clear points empties the tool, also points placed by hand", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    w.sinks.add({
+      segmentId: 5n,
+      rootId: ROOT,
+      position: Float32Array.of(0, 0, 0),
+    });
+    expect(await w.session.arm(w.res, w.res.sites[0])).toBe("busy");
+    w.session.clearPoints();
+    expect(w.sinks.size).toBe(0);
+    expect(await w.session.arm(w.res, w.res.sites[0])).toBe("armed");
+  });
+
+  it("Clear points leaves a cut being submitted alone", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    const pending = w.submit();
+    w.session.clearPoints();
+    expect(w.sinks.size).toBe(3);
+    await pending.fail();
   });
 });
 

@@ -212,6 +212,7 @@ export class TwigSplitterTab extends Tab {
   private prevCell: HTMLButtonElement | undefined;
   private nextCell: HTMLButtonElement | undefined;
   private undoButton: HTMLButtonElement | undefined;
+  private clearButton: HTMLButtonElement | undefined;
   private nextAfterRuling = readNextAfterRuling();
   private catalog: SplitCatalogEntry[] = [];
   /** The newest run of each root in the catalog; built once per load. */
@@ -517,11 +518,17 @@ export class TwigSplitterTab extends Tab {
       }
     });
     nextLabel.append(nextBox, " next after ruling");
+    this.clearButton = this.button(
+      "Clear points",
+      "Empty the multicut tool, including points left from before a reload.",
+      () => this.session.clearPoints(),
+    );
     this.cellNav.append(
       this.prevCell,
       this.nextCell,
       this.cellCount,
       this.undoButton,
+      this.clearButton,
       nextLabel,
     );
     row.appendChild(this.cellNav);

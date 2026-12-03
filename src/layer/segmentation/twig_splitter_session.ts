@@ -79,6 +79,7 @@ import {
   applyPrefill,
   completionConcerns,
   holdsPrefill,
+  isLeftoverPrefill,
   multicutInUse,
   planPrefill,
   siteSupervoxels,
@@ -741,6 +742,28 @@ export class TwigSplitterSession extends RefCounted {
     return holdsPrefill(state, this.armed?.placed);
   }
 
+  /** Does the multicut tool hold points that are not a suggestion's? */
+  private othersMulticut(result: SplitResult): boolean {
+    const state = this.multicutState();
+    return (
+      state !== undefined &&
+      multicutInUse(state) &&
+      !this.ownsPrefill(state) &&
+      !isLeftoverPrefill(state, result.sites)
+    );
+  }
+
+  /** Empty the multicut tool, whoever placed the points. */
+  clearPoints() {
+    const state = this.multicutState();
+    if (state === undefined || this.submitting()) return;
+    this.armed = undefined;
+    this.clearAfterSubmit = false;
+    state.reset();
+    this.closeMulticutTool();
+    this.changed.dispatch();
+  }
+
   /**
    * Drop the armed site, removing its points from the multicut tool if they
    * are still this session's own. Points a reviewer placed are never wiped.
@@ -795,9 +818,9 @@ export class TwigSplitterSession extends RefCounted {
       this.submitting()
         ? "a multicut is being submitted. Wait for the server's answer; " +
           "nothing was placed."
-        : multicutInUse(state) && !this.ownsPrefill(state)
-          ? "a multicut is already in progress. Clear it in the multicut " +
-            "tool first; points placed by hand are not replaced."
+        : this.othersMulticut(result)
+          ? "the multicut tool already holds points. Press Clear points " +
+            "above the list to drop them."
           : undefined;
     const busyAtClick = busy();
     if (busyAtClick !== undefined) {
