@@ -30,6 +30,9 @@
  *               must not arm a graph edit.
  *   minScore, review, sortKey
  *               which rows are shown and in what order.
+ *   hideProofread
+ *               leaves out the neuron's proofread label, for a blind review
+ *               set that mixes in proofread cells. Set by a link only.
  *
  * Deliberately absent: the armed site, the pre-filled points, and what has
  * been cut. The chunkedgraph and the decisions table are the record of
@@ -76,6 +79,7 @@ export class TwigSplitterState {
    */
   review: SplitReviewFilter = "none";
   sortKey: SplitSortKey = "score";
+  hideProofread = false;
 
   toJSON() {
     // Only what differs from a fresh tab, so an untouched layer adds nothing
@@ -87,6 +91,7 @@ export class TwigSplitterState {
     if (this.minScore !== 0) x.minScore = this.minScore;
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "score") x.sortKey = this.sortKey;
+    if (this.hideProofread) x.hideProofread = true;
     return Object.keys(x).length ? x : undefined;
   }
 
@@ -110,6 +115,7 @@ export class TwigSplitterState {
     this.sortKey = SPLIT_SORT_KEYS.includes(o.sortKey as SplitSortKey)
       ? (o.sortKey as SplitSortKey)
       : "score";
+    this.hideProofread = o.hideProofread === true;
     this.changed.dispatch();
   }
 }

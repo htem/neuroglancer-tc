@@ -935,7 +935,7 @@ export class TwigSplitterTab extends Tab {
             : "The neuron's root today.",
       );
     }
-    if (today !== undefined) {
+    if (today !== undefined && !this.state.hideProofread) {
       const mark = this.session.proofreadMark(today);
       if (mark !== undefined) {
         chip(

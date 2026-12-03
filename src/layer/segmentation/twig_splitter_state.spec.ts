@@ -58,6 +58,16 @@ describe("TwigSplitterState", () => {
     expect(restored(restored(full).toJSON()).toJSON()).toEqual(full);
   });
 
+  it("hides the proofread label only when a link says so", () => {
+    const s = new TwigSplitterState();
+    expect(s.hideProofread).toBe(false);
+    s.restoreState({ hideProofread: true });
+    expect(s.hideProofread).toBe(true);
+    expect(s.toJSON()).toEqual({ hideProofread: true });
+    s.restoreState({ hideProofread: "yes" });
+    expect(s.hideProofread).toBe(false);
+  });
+
   it("falls back to the default for an unknown review or sort", () => {
     expect(restored({ review: "merge" }).review).toBe("none");
     expect(restored({ review: 3 }).review).toBe("none");
