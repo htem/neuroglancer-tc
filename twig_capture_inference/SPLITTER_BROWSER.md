@@ -80,3 +80,34 @@ One folder per model (browsers cache by URL), built by
 | `stage_a.json` | stage A's trees |
 | `fusion.json` | the geometry head, its statistics and its two boosted classifiers |
 | `check_rows.json`, `export_check.json` | rows and results of the export check; not read by the viewer |
+
+## Agreement with suggest.py (2026-12-02)
+
+Eight held-out proofread cells, two per dataset, from the runner's scan
+cache: the chunkedgraph's and L2 cache's answers replayed, supervoxels read
+from the public buckets by `PrecomputedVolume`, `runTwigSplitter` in Node at
+30 nodes, 20 cuts, 6 tiles at 10 nodes.
+
+- **Cuts:** 7,706 of 7,706 identical (none missing, none extra), with the
+  same node, rank, candidate count, centre, points, sides, area and affinity.
+- **Scores** of about 117 cuts per cell (the 30 best and others at random)
+  against the runner's GPU scores, with the ONNX file on a CPU:
+
+| | same EM as the runner: max, median difference in p(split) | the browser's EM: max, median |
+|---|---|---|
+| Aedes | 0.0003, 0.00003 | the same EM |
+| CRANTb | 0.0002, 0.00003 | the same EM |
+| BANC | 0.0003, 0.00002 | 0.053, 0.0025 |
+| FANC | 0.0003, 0.00001 | 0.057, 0.0006 |
+
+  The runner reads another EM for BANC (the 4 nm zarr, subsampled) and FANC;
+  the mean difference is 7 to 8 grey levels. The best 10 of the scored cuts
+  were the same in 7 cells, and 9 of 10 in one BANC cell.
+- **Exports:** stage A in TypeScript against scikit-learn on 400 real rows,
+  max difference in p 1.1e-16; the head against PyTorch on 400 real cuts, max
+  logit difference 3.5e-7; the ONNX network against PyTorch on 2 synthetic
+  patches, max difference in p 6.0e-8.
+
+Not verified: a run in a browser (WebGPU scores, the JPEG EM decode of this
+path, the login, real request times, the time estimate), an edited neuron's
+root lookup, and the pane by eye.
