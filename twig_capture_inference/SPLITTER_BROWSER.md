@@ -16,7 +16,7 @@ tab like any result file. Code: `src/layer/segmentation/twig_inference/split/`.
 | which supervoxels are the neuron | `get_leaves(root, bounds)` | leaves of the neuron's L2 nodes in the chunks the window touches, once per L2 node | fetchGraph |
 | affinities inside the window | `get_subgraph(root, bounds)` | `graph_requests.ts` | fetchGraph |
 | region adjacency | `voxel_rag`, `_assemble` | `region_graph.ts` | none |
-| cuts, best 20 per window | `tree_cuts` | `cuts.ts`, `numeric.ts` (numpy's argsort) | none |
+| cuts, best 20 per window | `tree_cuts` | `cuts.ts` | none |
 | mask patch, site sides, site id | `patch`, `site_sides`, `site_key` | `sites.ts` | none (the merge masks are resampled by another rule) |
 | one row per cut (least clipped window, then earlier node) | `run_object` | `run.ts` entries | none |
 | EM, both mask orders, network | `Scorer` | `run.ts` scoreBatch | EM reader and cache, MergeModel (WebGPU or CPU worker) |
@@ -33,10 +33,9 @@ Three things follow from how the model was trained and are easy to miss:
 - The two-edge candidate family and the first-pass re-ranking are off in
   the runs that write result files, so they are not ported.
 - Ties decide cuts. Pairs without a chunkedgraph edge all get the median
-  strength, so many edges tie and numpy's unstable argsort decides which
-  enter the spanning tree. numpy's introsort is reproduced. numpy takes
-  another path on CPUs with AVX-512, so the Python run itself can differ
-  between machines there.
+  strength, so many edges tie and their order decides which enter the
+  spanning tree. scipy's `minimum_spanning_tree` sorts stably (checked with
+  scipy 1.15.3), and so does `cuts.ts`.
 
 ## Requests and permissions
 

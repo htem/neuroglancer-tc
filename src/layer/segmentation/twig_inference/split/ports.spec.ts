@@ -31,9 +31,9 @@ import {
   headLogits,
 } from "#src/layer/segmentation/twig_inference/split/fusion.js";
 import {
-  numpyArgsort,
   pairwiseSum,
   roundHalfEven,
+  stableArgsort,
 } from "#src/layer/segmentation/twig_inference/split/numeric.js";
 import type {
   GraphEdges,
@@ -78,17 +78,8 @@ describe("numpy's rounding and orders", () => {
       0, 2, 2, 0, -2, 2, 3,
     ]);
   });
-  it("orders ties as np.argsort does", () => {
-    for (const { v, order } of fixture.argsort)
-      expect([...numpyArgsort(v)]).toEqual(order);
-  });
-  it("still sorts where it must fall back to heapsort", () => {
-    // Median-of-three quicksort's bad case: an organ pipe.
-    const n = 2000;
-    const v = Array.from({ length: n }, (_, i) => Math.min(i, n - i));
-    const o = numpyArgsort(v);
-    expect(new Set(o).size).toBe(n);
-    for (let i = 1; i < n; ++i) expect(v[o[i - 1]] <= v[o[i]]).toBe(true);
+  it("keeps ties in order", () => {
+    expect([...stableArgsort([1, 0, 1, 0])]).toEqual([1, 3, 0, 2]);
   });
   it("sums every value", () => {
     const v = Array.from({ length: 1000 }, (_, i) => i);

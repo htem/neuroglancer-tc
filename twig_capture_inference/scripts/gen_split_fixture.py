@@ -1,12 +1,10 @@
 #!/usr/bin/env python
 """Fixtures for the split run's spec tests, made by the Python reference.
 
-    NPY_DISABLE_CPU_FEATURES="AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL" \\
-    python gen_split_fixture.py <splitter dir> --splitter <twigcapture>/scripts/splitter out.json
+    python gen_split_fixture.py <splitter dir> out.json --splitter <twigcapture>/scripts/splitter
 
-Windows are cached raw units of the fixed evaluation (no CAVE request). The
-AVX-512 paths are switched off because numpy's argsort orders equal values
-differently there (see numeric.ts). Ids are strings. Volumes are gzipped,
+Windows are cached raw units of the fixed evaluation (no CAVE request); ids
+are strings. Volumes are gzipped,
 base64, x fastest.
 """
 import argparse
@@ -19,6 +17,8 @@ import sys
 import numpy as np
 
 WINDOWS = [("banc", 2), ("aedes", 1), ("fanc", 1)]
+# a window whose tree depends on the order of equal weights
+TIES = ("banc", "root720575941499478946/145382994373253240_c_raw.npz")
 
 
 def b64(a):
@@ -149,15 +149,6 @@ def fusion_fixture():
         feats=F[:k].astype(float).tolist(), logits=z[:k].astype(float).tolist())
 
 
-def argsort_fixture():
-    rng = np.random.default_rng(2)
-    out = []
-    for n, k in ((5, 2), (17, 3), (40, 4), (200, 1), (500, 6), (1200, 40)):
-        v = rng.integers(0, k, n).astype(float)
-        out.append(dict(v=v.astype(int).tolist(), order=np.argsort(v).tolist()))
-    return out
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("splitter_out")
@@ -168,8 +159,7 @@ def main():
     import glob
     info = json.load(open(os.path.join(a.splitter_out, "l2scan", "fanc", "graph_info.json")))
     chunk_nm = np.array(info["chunk_size"], float) * np.array(info["base_resolution"], float)
-    doc = dict(generator="twig_capture_inference/scripts/gen_split_fixture.py", argsort=argsort_fixture(),
-               stage_a=stage_a_fixture(a.splitter_out, chunk_nm), fusion=fusion_fixture(), windows=[])
+    doc = dict(generator="twig_capture_inference/scripts/gen_split_fixture.py", stage_a=stage_a_fixture(a.splitter_out, chunk_nm), fusion=fusion_fixture(), windows=[])
     for ds, n in WINDOWS:
         got = 0
         # windows with more than a handful of cuts, and of different objects
@@ -188,6 +178,8 @@ def main():
                     got += 1
                     print(w["unit"], len(w["ids"]), w["n_pairs"], w["n_cand"], len(w["edges"]), len(json.dumps(w)))
                     break
+    ds, unit = TIES
+    doc["windows"].append(window(ds, os.path.join(a.splitter_out, "scan_cache", ds, unit), 8))
     with open(a.out, "w") as fh:
         json.dump(doc, fh, separators=(",", ":"), allow_nan=False)
     print(os.path.getsize(a.out), "bytes")

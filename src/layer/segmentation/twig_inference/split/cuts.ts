@@ -27,7 +27,6 @@
 
 import {
   nanMedian,
-  numpyArgsort,
   pairwiseSum,
   stableArgsort,
 } from "#src/layer/segmentation/twig_inference/split/numeric.js";
@@ -69,7 +68,11 @@ export interface CutOptions {
   inner: readonly [Vec3, Vec3];
 }
 
-/** scipy's Kruskal on the pairs' weights: which pairs are in the forest. */
+/**
+ * scipy's minimum_spanning_tree: Kruskal over a STABLE sort of the weights.
+ * Pairs without a chunkedgraph edge all weigh the same, so the order of ties
+ * decides the tree.
+ */
 function spanningForest(n: number, rag: RegionGraph, w: Float64Array) {
   const parent = Int32Array.from({ length: n }, (_, i) => i);
   const find = (x: number) => {
@@ -77,7 +80,7 @@ function spanningForest(n: number, rag: RegionGraph, w: Float64Array) {
     return x;
   };
   const adj: number[][] = Array.from({ length: n }, () => []);
-  for (const i of numpyArgsort(w)) {
+  for (const i of stableArgsort(w)) {
     const a = find(rag.a[i]);
     const b = find(rag.b[i]);
     if (a === b) continue;
