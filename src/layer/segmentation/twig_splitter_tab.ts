@@ -22,11 +22,11 @@
  * be two cells wrongly joined, each with a centre and two sides. This tab
  * lists them. Clicking a row flies there, shows the cell, puts side A (red)
  * and side B (blue) into graphene's own multicut tool and opens it. The
- * reviewer looks, and either submits the cut IN THAT TOOL or records "Not a
- * split" / "Unsure" here.
+ * reviewer looks, and either cuts or records "Not a split" / "Unsure" here.
  *
- * THIS TAB NEVER EDITS THE SEGMENTATION. The cut goes through Neuroglancer's
- * multicut code and is confirmed there (Submit, or Enter). When that cut
+ * TWO BUTTONS EDIT THE SHARED SEGMENTATION: Split submits the cut, through
+ * Neuroglancer's multicut code, and Undo cut undoes the newest one. The cut
+ * can also be submitted in the tool (Submit, or Enter). When a cut
  * separates the two sides, the session records split_executed with the
  * operation id. A site found already separated, by an edit not made here,
  * can be recorded with its own button; that row is marked found=separated
@@ -91,9 +91,11 @@ import { Tab } from "#src/widget/tab_view.js";
  * v0.2 (2026-11-30): "Record split" on a site found already separated.
  * v0.3 (2026-12-01): an undone cut can be judged again; a cut whose sides
  * could not be looked up keeps its operation id; quiet root lookups.
+ * v0.4 (2026-12-02): Split makes the cut; Undo cut; Clear points; cell
+ * buttons; next after ruling; a cut that is not answered is checked.
  */
-const TWIG_SPLITTER_VERSION = "v0.3";
-const TWIG_SPLITTER_DATE = "20261201";
+const TWIG_SPLITTER_VERSION = "v0.4";
+const TWIG_SPLITTER_DATE = "20261202";
 
 /**
  * The remembered split catalog, per browser and per dataset. Its own key, so
@@ -1300,8 +1302,7 @@ export class TwigSplitterTab extends Tab {
           () => {
             // Taken before the verdict, which may filter this row out.
             const next = this.siteAfter(result, site);
-            void this.session.recordVerdict(result, site, verdict);
-            this.advanceTo(result, next);
+            void this.ruleAndAdvance(result, site, verdict, next);
           },
         );
         b.disabled = status.posting || cut;
@@ -1335,6 +1336,8 @@ export class TwigSplitterTab extends Tab {
   }
 
   private advanceTo(result: SplitResult, next: SplitSite | undefined) {
+    // Not from a tab hidden while the server worked: it would move the view.
+    if (this.wasDisposed) return;
     if (!this.nextAfterRuling || this.result !== result) return;
     if (next === undefined) {
       this.message("that was this cell's last suggestion to judge.", 3000);
@@ -1343,7 +1346,20 @@ export class TwigSplitterTab extends Tab {
     void this.goTo(result, next, false);
   }
 
-  /** Cut, then move on; after a cut that did not happen, stay. */
+  /** Record, then move on; a ruling that was not saved stays on screen. */
+  private async ruleAndAdvance(
+    result: SplitResult,
+    site: SplitSite,
+    verdict: "split_rejected" | "split_unsure",
+    next: SplitSite | undefined,
+  ) {
+    const marked = this.state.site;
+    if (!(await this.session.recordVerdict(result, site, verdict))) return;
+    // The reviewer may have gone to another row meanwhile.
+    if (this.state.site === marked) this.advanceTo(result, next);
+  }
+
+  /** Cut, then move on; unless this very cut was made, stay. */
   private async splitAndAdvance(result: SplitResult, site: SplitSite) {
     const next = this.siteAfter(result, site);
     const outcome = await this.goTo(result, site, true);

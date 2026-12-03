@@ -210,11 +210,14 @@ there are no published split results yet, so its URL box starts empty.
 3. Click a row. The view flies there and shows the cell. The two sides of
    the suggested cut go into Neuroglancer's own multicut tool, side A in
    red and side B in blue, and the tool opens.
-4. Look, move or add points if you wish, and press **Submit** in the
-   multicut tool (or Enter) to cut. **The tab never cuts anything itself.**
-   When your cut separates the two sides, it is recorded as a split, with
-   its operation id.
-5. If it is not a false merge, press **Not a split**, or **Unsure**.
+4. Look, then press **Split**. **This cuts the shared segmentation at once**,
+   under your name. To move or add points first, do so and press **Submit** in
+   the multicut tool (or Enter) instead. When the cut separates the two sides,
+   it is recorded as a split, with its operation id. **Undo cut** undoes the
+   newest cut made here since the page was opened.
+5. If it is not a false merge, press **Not a split**, or **Unsure**. With
+   **next after ruling** ticked, a ruling goes on to the next suggestion;
+   **‹ Cell** and **Cell ›** step through the list of cells.
 6. A site that is already two cells (cut before, by you or anyone) says
    "already separated". **Record split** on that row records it as a split
    found already separated, without an operation id. Nothing is recorded

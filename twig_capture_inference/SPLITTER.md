@@ -28,8 +28,9 @@ Rules that hold throughout:
 - **No bare `NaN` or `Infinity`** in any file: write `null`
   (`json.dump(..., allow_nan=False)`).
 - **Coordinates are in nm.** The viewer converts once, where needed.
-- The pane **never submits a graph edit itself**. The split goes through the
-  multicut tool and the reviewer confirms it there.
+- The pane edits the graph **only on a button press**: Split submits the
+  multicut it placed, Undo cut undoes the newest cut. Opening a file, a link or
+  a row never does.
 
 ---
 

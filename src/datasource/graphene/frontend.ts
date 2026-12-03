@@ -1747,6 +1747,14 @@ class GraphConnection extends SegmentationGraphSourceConnection {
       state: { multicutState },
     } = this;
     const { sinks, sources } = multicutState;
+    // One at a time: the same points sent twice are a second edit.
+    if (this.multicutSubmits > 0) {
+      StatusMessage.showTemporaryMessage(
+        "A multicut is already being submitted.",
+        4000,
+      );
+      return false;
+    }
     if (sinks.size === 0 || sources.size === 0) {
       StatusMessage.showTemporaryMessage(
         "Must select both red and blue groups to perform a multi-cut.",
@@ -2023,6 +2031,8 @@ async function withErrorMessageHTTP<T>(
       status.setVisible(true);
       throw new Error(`[${e.response.status}] ${errorPrefix}${msg}`);
     }
+    // No reply at all (aborted, network): the caller says what that means.
+    dispose();
     throw e;
   }
 }

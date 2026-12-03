@@ -29,10 +29,11 @@
  *
  * Nothing here is in the link. See twig_capture_inference/SPLITTER.md.
  *
- * THIS SESSION NEVER SUBMITS A GRAPH EDIT. It fills the multicut tool and
- * opens it; the cut itself goes through Neuroglancer's own multicut code and
- * the reviewer confirms it there. What it does write is verdict rows in
- * CAVE, and only after the checks in splitWriteRefusal.
+ * IT EDITS THE SEGMENTATION in two places only, both on a button press: the
+ * Split button submits the points it placed through graphene's own multicut
+ * code (submitArmed), and Undo cut undoes the newest cut (undoLastCut). A row
+ * click only fills and opens the multicut tool. What it writes besides is
+ * verdict rows in CAVE, after the checks in splitWriteRefusal.
  */
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
@@ -68,6 +69,7 @@ import {
   splitWriteRefusal,
 } from "#src/layer/segmentation/twig_splitter_decisions.js";
 import type {
+  SplitOutcome,
   ArmedSite,
   MulticutCompletionLike,
   MulticutPoint,
@@ -104,6 +106,29 @@ const LOOKUPS_AT_ONCE = 8;
 const SLOW_EDIT_MS = 8000;
 /** Give up on a cut the server has not answered in this long. */
 const EDIT_TIMEOUT_MS = 90000;
+/** When to look at the graph again after a cut nobody answered. */
+const RECHECK_MS = [15000, 30000, 60000, 120000];
+const UNCERTAIN_TEXT =
+  "the server did not answer this cut, so it is not known whether it was " +
+  "made. It is checked for the next few minutes; nothing can be cut or " +
+  "recorded for this suggestion until then.";
+
+/** Did the server answer, with an error? withErrorMessageHTTP's form. */
+function answered(error: unknown): boolean {
+  return error instanceof Error && /^\[4\d\d\] /.test(error.message);
+}
+
+/** A cut made in this layer; site is the suggestion it was submitted for. */
+interface CutMade {
+  op: string | undefined;
+  result?: SplitResult;
+  site?: SplitSite;
+  /** It put the two sides of the site on different roots. */
+  separated: boolean;
+}
+
+/** What a finished multicut did to the armed site; "other": not about it. */
+export type CutOutcome = SplitOutcome["kind"] | "other";
 
 /** The verdict cache is refetched on opening a file once it is this old. */
 const DECISIONS_MAX_AGE_MS = 30_000;
@@ -172,6 +197,17 @@ export interface SiteStatus {
   armed: boolean;
 }
 
+/** What one press of Split came to. */
+export type SplitPress =
+  | ArmOutcome
+  | "recorded"
+  | "not-recorded"
+  /** The cut was made and separated the two sides. */
+  | "submitted"
+  /** A cut was made, but not this one. */
+  | "elsewhere"
+  | "not-submitted";
+
 export class TwigSplitterSession extends RefCounted {
   /** Something a row shows has changed: a verdict, a root, the armed site. */
   changed = new NullarySignal();
@@ -205,7 +241,14 @@ export class TwigSplitterSession extends RefCounted {
   private ownPosts: { at: number; row: SplitDecision }[] = [];
   private posting = new Set<string>();
   /** Cuts made from this pane in this session, oldest first: what Undo undoes. */
-  private cutsMade: { op: string; result: SplitResult; site: SplitSite }[] = [];
+  private cutsMade: CutMade[] = [];
+  /** The follow-up of the last finished multicut, for whoever submitted it. */
+  private completing: Promise<CutOutcome> | undefined;
+  /**
+   * Sites whose cut was submitted and whose result is not known yet. Nothing
+   * is submitted or recorded for them until the graph has been read again.
+   */
+  private uncertain = new Set<string>();
   private undoing = false;
   /** Sites whose "found already separated" record is being checked. */
   private recording = new Set<string>();
@@ -296,8 +339,9 @@ export class TwigSplitterSession extends RefCounted {
     const unbindCompleted = signal.add((completion) => {
       // Dispatched from inside the tool's own submit. Nothing thrown here
       // may reach it: the cut has already been made.
-      this.onCompleted(completion).catch((e) => {
+      this.completing = this.onCompleted(completion).catch((e) => {
         this.notify(`could not follow up a finished multicut: ${e}`, 7000);
+        return "unknown" as const;
       });
     });
     // The tool's Clear button empties the points without telling anyone
@@ -528,7 +572,10 @@ export class TwigSplitterSession extends RefCounted {
     return {
       verdict: this.decisions.get(key),
       splitRecorded: this.hasExecuted(key),
-      posting: this.posting.has(key) || this.recording.has(key),
+      posting:
+        this.posting.has(key) ||
+        this.recording.has(key) ||
+        this.uncertain.has(key),
       separated: this.separation(result, site),
       joined: this.joined(result, site),
       unrecorded: this.unrecorded.has(key),
@@ -951,35 +998,41 @@ export class TwigSplitterSession extends RefCounted {
 
   // ---- undo ----------------------------------------------------------------
 
-  /** The cut Undo would undo, or undefined. */
-  get lastCut(): { op: string; site: SplitSite } | undefined {
-    return this.undoing ? undefined : this.cutsMade.at(-1);
+  /** The cut Undo would undo: the newest one, if its operation is known. */
+  get lastCut(): { op: string; site: SplitSite | undefined } | undefined {
+    const last = this.cutsMade.at(-1);
+    return this.undoing || last?.op === undefined
+      ? undefined
+      : { op: last.op, site: last.site };
   }
 
   /**
-   * Undo the last cut made from this pane, by its operation id. The server
-   * makes a new edit, under the reviewer's name. The split_executed row stays
-   * in the table (it records what was done); the site then reads "one cell
-   * again" and can be ruled on again, and the latest ruling stands.
+   * Undo the last cut made in this layer, by its operation id. The server
+   * makes a new edit, under the reviewer's name. A split_executed row stays in
+   * the table (it records what was done); the site then reads "one cell again"
+   * and can be ruled on again, and the latest ruling stands.
    */
   async undoLastCut(): Promise<boolean> {
     const last = this.cutsMade.at(-1);
     const server = this.graph()?.graphServer;
-    if (last === undefined || server === undefined || this.undoing) {
+    if (last?.op === undefined || server === undefined || this.undoing) {
       return false;
     }
-    if (this.submitting()) {
-      this.notify("a cut is being submitted; undo it once it is made.", 5000);
+    if (this.submitting() || this.uncertain.size > 0) {
+      this.notify(
+        "a cut is still being submitted; undo once it is made.",
+        5000,
+      );
       return false;
     }
-    const foreign = this.foreignReason(last.result);
+    const foreign =
+      last.result === undefined ? undefined : this.foreignReason(last.result);
     if (foreign !== undefined) {
       this.notify(`${foreign}; nothing was undone.`, 6000);
       return false;
     }
     this.undoing = true;
     this.changed.dispatch();
-    const [svA, svB] = siteSupervoxels(last.site);
     try {
       let failure: unknown;
       try {
@@ -990,14 +1043,18 @@ export class TwigSplitterSession extends RefCounted {
       } catch (e) {
         failure = e;
       }
-      // The graph says whether it is undone, whatever the reply was.
       this.cuts++;
-      const [rootA, rootB] = await Promise.all([
-        this.rootOf(svA),
-        this.rootOf(svB),
-      ]);
-      const oneCell = rootA !== undefined && rootA === rootB;
-      if (!oneCell) {
+      const { result, site } = last;
+      // A cut that separated a site's sides can be read off the graph,
+      // whatever the reply was. For any other cut the reply is all there is.
+      let root: bigint | undefined;
+      if (last.separated && site !== undefined) {
+        const [rootA, rootB] = await this.sideRoots(site);
+        if (rootA !== undefined && rootA === rootB) root = rootA;
+      }
+      const undone =
+        root !== undefined || (failure === undefined && !last.separated);
+      if (!undone) {
         this.notify(
           failure !== undefined
             ? `undo failed: ${failure}`
@@ -1012,14 +1069,19 @@ export class TwigSplitterSession extends RefCounted {
       this.cutsMade.pop();
       this.clearPrefill();
       this.forgetRoots();
-      if (this.rootsFile === last.result.name) {
-        this.roots.set(svA, rootA);
-        this.roots.set(svB, rootA);
+      if (result !== undefined && site !== undefined) {
+        // Nothing of an undone cut is left to record.
+        this.unrecorded.delete(splitKey(result.src, site.id));
+        if (root !== undefined) {
+          this.keepRoots(result, site, root, root);
+          showOnly(this.layer, [root]);
+        }
       }
-      showOnly(this.layer, [rootA]);
       this.notify(
-        `undone: the two sides are one cell again (${rootA}). Rule on the ` +
-          "suggestion again if it was wrong.",
+        root !== undefined
+          ? `undone: the two sides are one cell again (${root}). Rule on the ` +
+              "suggestion again if it was wrong."
+          : "undone. Press reload to see the cell as it is now.",
         7000,
       );
       return true;
@@ -1044,10 +1106,21 @@ export class TwigSplitterSession extends RefCounted {
 
   // ---- a multicut finished -------------------------------------------------
 
-  private async onCompleted(completion: MulticutCompletionLike) {
+  private async onCompleted(
+    completion: MulticutCompletionLike,
+  ): Promise<CutOutcome> {
     // A root looked up before this moment may be from before the cut.
     this.cuts++;
     const armed = this.armed;
+    // Every cut made here, at once and whatever it turns out to have done, so
+    // that Undo never reaches past the newest one.
+    const made: CutMade = {
+      op: /^\d+$/.test(completion.operationId ?? "")
+        ? completion.operationId
+        : undefined,
+      separated: false,
+    };
+    this.cutsMade.push(made);
     if (!completionConcerns(armed, completion)) {
       // Not the armed site's cut, but perhaps a cut of a cell the open
       // file's rows are on (made by hand in the tool): their roots are
@@ -1059,8 +1132,11 @@ export class TwigSplitterSession extends RefCounted {
         this.changed.dispatch();
         break;
       }
-      return;
+      this.changed.dispatch();
+      return "other";
     }
+    made.result = armed.result;
+    made.site = armed.target;
     // The tool has emptied the multicut state: nothing of ours is in it.
     this.armed = undefined;
     this.clearAfterSubmit = false;
@@ -1088,9 +1164,7 @@ export class TwigSplitterSession extends RefCounted {
       /^\d+$/.test(completion.operationId)
         ? completion.operationId
         : undefined;
-    if (outcome.kind === "executed" && op !== undefined) {
-      this.cutsMade.push({ op, result, site });
-    }
+    made.separated = outcome.kind === "executed";
     if (outcome.kind === "executed") {
       const refusal = this.refusal(result);
       if (refusal !== undefined) {
@@ -1159,6 +1233,7 @@ export class TwigSplitterSession extends RefCounted {
       }
     }
     this.changed.dispatch();
+    return outcome.kind;
   }
 
   // ---- writing verdicts ----------------------------------------------------
@@ -1287,7 +1362,9 @@ export class TwigSplitterSession extends RefCounted {
         : this.submittingSite(result, site)
           ? "this site's cut is being submitted; nothing was written. " +
             "Wait for the server's answer."
-          : undefined;
+          : this.uncertain.has(key)
+            ? UNCERTAIN_TEXT
+            : undefined;
     const heldAtClick = held();
     if (heldAtClick !== undefined) {
       this.notify(heldAtClick, 6000);
@@ -1354,30 +1431,32 @@ export class TwigSplitterSession extends RefCounted {
    *      could not be looked up after the cut, they are looked up now
    *      first, and the row is written only if both sides are on roots that
    *      cut made (the test splitOutcome applies straight after a cut);
-   *   2. otherwise arm the site, exactly as clicking the row does.
+   *   2. otherwise arm the site, as clicking the row does, and submit the cut.
    *
-   * It never cuts anything itself, and it never records a split this
+   * It cuts only points it placed itself, and it never records a split this
    * session did not see being made: the row written here is for a multicut
    * submitted from the tool while the site was armed, which is where its
    * operation id comes from. A site found already separated (cut before a
    * reload, or by someone else) is only shown by this: arm() shows its two
    * cells. Recording it is recordFound, on its own button.
    */
-  async split(
-    result: SplitResult,
-    site: SplitSite,
-  ): Promise<
-    ArmOutcome | "recorded" | "not-recorded" | "submitted" | "not-submitted"
-  > {
+  async split(result: SplitResult, site: SplitSite): Promise<SplitPress> {
     const key = splitKey(result.src, site.id);
+    if (this.uncertain.has(key)) {
+      this.notify(UNCERTAIN_TEXT, 6000);
+      return "not-submitted";
+    }
     const kept = this.unrecorded.get(key);
     if (kept !== undefined) {
       // A second click while the first is still checking or posting.
       if (this.recording.has(key) || this.posting.has(key)) {
         return "not-recorded";
       }
-      if (kept.unchecked !== undefined && !(await this.checkKept(result, site)))
-        return "not-recorded";
+      const ready =
+        kept.unchecked !== undefined
+          ? await this.checkKept(result, site)
+          : await this.stillApart(result, site);
+      if (!ready) return "not-recorded";
       return (await this.post(
         result,
         site,
@@ -1396,6 +1475,52 @@ export class TwigSplitterSession extends RefCounted {
   }
 
   /**
+   * Is a cut that could not be recorded still there? It may have been undone
+   * since, and an undone cut must not be recorded.
+   */
+  private async stillApart(
+    result: SplitResult,
+    site: SplitSite,
+  ): Promise<boolean> {
+    const [rootA, rootB] = await this.sideRoots(site);
+    if (rootA === undefined || rootB === undefined) {
+      this.notify(
+        "could not look up the two sides; nothing was recorded.",
+        6000,
+      );
+      return false;
+    }
+    if (rootA !== rootB) return true;
+    this.unrecorded.delete(splitKey(result.src, site.id));
+    this.keepRoots(result, site, rootA, rootB);
+    this.changed.dispatch();
+    this.notify(
+      "the two sides are one cell again, so there is no cut to record.",
+      7000,
+    );
+    return false;
+  }
+
+  private sideRoots(
+    site: SplitSite,
+  ): Promise<[bigint | undefined, bigint | undefined]> {
+    const [svA, svB] = siteSupervoxels(site);
+    return Promise.all([this.rootOf(svA), this.rootOf(svB)]);
+  }
+
+  private keepRoots(
+    result: SplitResult,
+    site: SplitSite,
+    rootA: bigint,
+    rootB: bigint,
+  ) {
+    if (this.rootsFile !== result.name) return;
+    const [svA, svB] = siteSupervoxels(site);
+    this.roots.set(svA, rootA);
+    this.roots.set(svB, rootB);
+  }
+
+  /**
    * Submit the multicut of the armed site, as the tool's Submit does: only
    * points this session placed, and one submit at a time. A failed submit
    * leaves them in the tool. The completion handler records the cut.
@@ -1403,7 +1528,7 @@ export class TwigSplitterSession extends RefCounted {
   private async submitArmed(
     result: SplitResult,
     site: SplitSite,
-  ): Promise<"submitted" | "not-submitted"> {
+  ): Promise<"submitted" | "elsewhere" | "not-submitted"> {
     const connection = this.connection();
     if (this.submitting()) {
       this.notify("this cut is already being submitted.", 4000);
@@ -1429,15 +1554,14 @@ export class TwigSplitterSession extends RefCounted {
     }
     // The request is retried silently while the server is busy, so a cut that
     // is never answered would hold the pane. As for a merge.
-    const slow = setTimeout(
-      () =>
-        this.notify(
-          "the server has not answered this cut yet. It is retried while the " +
-            `server is busy, for up to ${EDIT_TIMEOUT_MS / 1000} s.`,
-          EDIT_TIMEOUT_MS - SLOW_EDIT_MS,
-        ),
-      SLOW_EDIT_MS,
-    );
+    let waiting: StatusMessage | undefined;
+    const slow = setTimeout(() => {
+      waiting = StatusMessage.showMessage(
+        "Twig Splitter: the server has not answered this cut yet. It is " +
+          `retried while the server is busy, for up to ${EDIT_TIMEOUT_MS / 1000} s.`,
+      );
+    }, SLOW_EDIT_MS);
+    this.completing = undefined;
     let cut = false;
     try {
       cut = await connection.submitMulticut(
@@ -1448,40 +1572,75 @@ export class TwigSplitterSession extends RefCounted {
       await this.afterFailedSubmit(result, site, e);
     } finally {
       clearTimeout(slow);
+      waiting?.dispose();
     }
-    if (cut) this.closeMulticutTool();
-    return cut ? "submitted" : "not-submitted";
+    if (!cut) return "not-submitted";
+    this.closeMulticutTool();
+    // A cut was made. Whether it is THIS cut is the completion's to say.
+    const outcome = await (this.completing as Promise<CutOutcome> | undefined);
+    return outcome === "executed" ? "submitted" : "elsewhere";
   }
 
   /**
-   * No answer is not "no cut": the edit may have gone through and only the
-   * reply been lost. The graph knows.
+   * No answer is not "no cut": giving up on the request does not stop the
+   * server, and the reply of a cut that was made can be lost. A server that
+   * answered with an error made none. Otherwise the result is unknown until
+   * the graph has been read for a while.
    */
   private async afterFailedSubmit(
     result: SplitResult,
     site: SplitSite,
     error: unknown,
   ) {
-    const svs = [
-      site.side_a.point.supervoxel_id,
-      site.side_b.point.supervoxel_id,
-    ];
-    const [rootA, rootB] = await Promise.all(svs.map((sv) => this.rootOf(sv)));
-    if (rootA === undefined || rootB === undefined || rootA === rootB) {
+    const key = splitKey(result.src, site.id);
+    this.uncertain.add(key);
+    const look = async (last: boolean): Promise<boolean> => {
+      const [rootA, rootB] = await this.sideRoots(site);
+      if (rootA === undefined || rootB === undefined) {
+        if (!last) return false;
+        this.uncertain.delete(key);
+        this.notify(
+          "could not find out whether the cut was made. Press reload and " +
+            "look at the cell before ruling on it.",
+          12000,
+        );
+        return true;
+      }
+      if (rootA !== rootB) {
+        this.uncertain.delete(key);
+        this.cuts++;
+        // Made here, but without an operation id: Undo must not reach past it.
+        this.cutsMade.push({ result, site, op: undefined, separated: true });
+        this.keepRoots(result, site, rootA, rootB);
+        if (this.armed?.src === result.src && this.armed.site === site.id) {
+          this.clearPrefill();
+        }
+        this.notify(
+          "the two sides ARE cut, but the server's reply was lost, so the " +
+            "split is not recorded. Press Record split on the row.",
+          12000,
+        );
+        return true;
+      }
+      if (!answered(error) && !last) return false;
+      this.uncertain.delete(key);
       this.notify(`the split failed: ${error}`, 8000);
-      return;
+      return true;
+    };
+    const recheck = (left: readonly number[]) => {
+      if (left.length === 0 || this.wasDisposed) return;
+      setTimeout(() => {
+        void look(left.length === 1).then((done) => {
+          if (!done) recheck(left.slice(1));
+          this.changed.dispatch();
+        });
+      }, left[0]);
+    };
+    if (!(await look(false))) {
+      this.notify(UNCERTAIN_TEXT, 8000);
+      recheck(RECHECK_MS);
     }
-    if (this.rootsFile === result.name) {
-      this.roots.set(svs[0], rootA);
-      this.roots.set(svs[1], rootB);
-    }
-    this.clearPrefill();
     this.changed.dispatch();
-    this.notify(
-      "the two sides ARE cut, but the server's reply was lost, so the split " +
-        "is not recorded. Press Record split on the row.",
-      12000,
-    );
   }
 
   /**
@@ -1596,7 +1755,9 @@ export class TwigSplitterSession extends RefCounted {
         : this.submittingSite(result, site)
           ? "this site's cut is being submitted; nothing was written. " +
             "Wait for the server's answer."
-          : undefined;
+          : this.uncertain.has(key)
+            ? UNCERTAIN_TEXT
+            : undefined;
     const refuse = (text: string): "not-recorded" => {
       this.notify(text, 6000);
       return "not-recorded";

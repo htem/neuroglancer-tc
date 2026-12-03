@@ -134,7 +134,12 @@ function world(url = BANC) {
     state: grapheneState,
     segmentsState: { timestamp },
     annotationToNanometers: () => Float64Array.of(16, 16, 45),
-    submitMulticut: vi.fn(async () => true),
+    // The server makes the cut of site 0 and the tool reports it.
+    submitMulticut: vi.fn(async (): Promise<boolean> => {
+      cutSite(0);
+      await complete({});
+      return true;
+    }),
   };
 
   const shown: bigint[] = [];
@@ -935,6 +940,44 @@ describe("undoing a cut", () => {
     expect(w.session.lastCut).toBeUndefined();
   });
 
+  it("never reaches past a newer cut, even one without an operation id", async () => {
+    const w = await cutOne();
+    await w.complete({ operationId: undefined });
+    expect(w.session.lastCut).toBeUndefined();
+    expect(await w.session.undoLastCut()).toBe(false);
+    expect(w.graphServer.undoOperation).not.toHaveBeenCalled();
+  });
+
+  it("leaves nothing of an undone cut to record", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    w.cutSite(0);
+    w.store.postRow.mockRejectedValueOnce(new Error("503"));
+    await w.complete({});
+    expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(true);
+    w.graphServer.undoOperation.mockImplementationOnce(async () => {
+      rejoin(w);
+      return { newRoots: [ROOT], operationId: "812346" };
+    });
+    expect(await w.session.undoLastCut()).toBe(true);
+    expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(false);
+  });
+
+  it("does not record a kept cut that is no longer there", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    w.cutSite(0);
+    w.store.postRow.mockRejectedValueOnce(new Error("503"));
+    await w.complete({});
+    const calls = w.store.postRow.mock.calls.length;
+    rejoin(w); // undone somewhere else
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("not-recorded");
+    expect(w.store.postRow).toHaveBeenCalledTimes(calls);
+    expect(w.session.status(w.res, w.res.sites[0]).unrecorded).toBe(false);
+  });
+
   it("does not undo while a cut is being submitted", async () => {
     const w = await cutOne();
     const pending = w.submit();
@@ -1261,8 +1304,8 @@ describe("the Split button", () => {
     expect(await w.session.split(w.res, w.res.sites[0])).toBe("submitted");
     expect(w.connection.submitMulticut).toHaveBeenCalledTimes(1);
     expect(w.globalBinder.deactivate_).toHaveBeenCalledTimes(1);
-    // The row is posted by the completion, not by the press.
-    expect(w.posted).toHaveLength(0);
+    // Posted once, by the completion.
+    expect(w.posted.map((p) => p.tag)).toEqual(["split_executed"]);
   });
 
   it("keeps the points in the tool when the cut fails", async () => {
@@ -1271,7 +1314,9 @@ describe("the Split button", () => {
     const site = w.res.sites[0];
     w.connection.submitMulticut.mockResolvedValueOnce(false);
     expect(await w.session.split(w.res, site)).toBe("not-submitted");
-    w.connection.submitMulticut.mockRejectedValueOnce(new Error("503"));
+    w.connection.submitMulticut.mockRejectedValueOnce(
+      new Error("[409] Split failed: busy"),
+    );
     expect(await w.session.split(w.res, site)).toBe("not-submitted");
     expect(w.sinks.size).toBe(3);
     expect(w.globalBinder.deactivate_).not.toHaveBeenCalled();
@@ -1341,7 +1386,68 @@ describe("the Split button", () => {
     await w.session.sweep(w.res, w.res.sites, () => true);
     for (const sv of w.roots.keys()) w.roots.set(sv, ROOT); // an undo
     expect(await w.session.split(w.res, w.res.sites[0])).toBe("submitted");
+  });
+
+  it("says elsewhere when the server cut something else", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    w.connection.submitMulticut.mockImplementationOnce(async () => {
+      await w.complete({}); // the two sides are still one cell
+      return true;
+    });
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("elsewhere");
     expect(w.posted).toHaveLength(0);
+    // The newest cut is the one Undo offers, and it is this one.
+    expect(w.session.lastCut?.op).toBe("812345");
+  });
+
+  it("holds a site whose cut was not answered until the graph is read", async () => {
+    // The waits of minutes, 100 times faster.
+    const real = globalThis.setTimeout;
+    const spy = vi
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((fn: () => void, ms = 0) =>
+        real(fn, ms >= 1000 ? ms / 100 : ms)) as typeof setTimeout);
+    const wait = (ms: number) =>
+      new Promise((resolve) => real(resolve, ms / 100 + 60));
+    try {
+      const w = world();
+      w.session.fileOpened(w.res);
+      const site = w.res.sites[0];
+      w.connection.submitMulticut.mockRejectedValueOnce(
+        new DOMException("signal timed out", "TimeoutError"),
+      );
+      expect(await w.session.split(w.res, site)).toBe("not-submitted");
+      expect(w.session.status(w.res, site).posting).toBe(true);
+      // Neither a second cut nor a ruling, nor an undo of an older cut.
+      expect(await w.session.split(w.res, site)).toBe("not-submitted");
+      expect(w.connection.submitMulticut).toHaveBeenCalledTimes(1);
+      expect(await w.session.recordVerdict(w.res, site, "split_rejected")).toBe(
+        false,
+      );
+      expect(w.posted).toHaveLength(0);
+      // The server made it after all, 100 s in.
+      await wait(15000);
+      w.cutSite(0);
+      await wait(30000);
+      expect(w.session.status(w.res, site).posting).toBe(false);
+      expect(w.session.status(w.res, site).separated).toBeDefined();
+      expect(w.messages.join()).toContain("ARE cut");
+      // Its operation id is unknown: nothing to undo.
+      expect(w.session.lastCut).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("lets the reviewer go on when the server refused the cut", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    w.connection.submitMulticut.mockRejectedValueOnce(
+      new Error("[400] Split failed: no cut found"),
+    );
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("not-submitted");
+    expect(w.session.status(w.res, w.res.sites[0]).posting).toBe(false);
   });
 });
 
@@ -1715,7 +1821,7 @@ describe("the sweep", () => {
     let epoch = w.session.rootsEpoch;
     await w.complete({ oldRoot: 5n, newRoots: [6n, 7n] });
     expect(w.session.rootsEpoch).toBe(epoch);
-    expect(changes).toBe(0);
+    expect(changes).toBe(1); // for Undo cut, which is about this cut now
     // No site is armed, and the reviewer cuts the file's neuron by hand in
     // the multicut tool: every row's root is out of date.
     w.cutSite(1);
