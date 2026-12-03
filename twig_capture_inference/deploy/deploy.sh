@@ -58,6 +58,15 @@ for k in banc banc_orphans aedes crantb fanc; do
   rm -rf "$d.prev"
   [ -d "$d" ] && mv "$d" "$d.prev"
   mv "$BASE/.incoming/twigcapture_$k" "$d"
+  # A browser can hold yesterday's page, which names yesterday's hashed files:
+  # keep those of the last two weeks beside the new ones, or it opens empty.
+  if [ -d "$d.prev" ]; then
+    find "$d.prev" -maxdepth 1 -type f -mtime -14 \( -name '*.js' -o -name '*.css' -o -name '*.wasm' \) |
+      while read -r f; do
+        b="$(basename "$f")"
+        [ -e "$d/$b" ] || cp -p "$f" "$d/$b"
+      done
+  fi
   chmod -R a+rX "$d"
   # The newest model's results for this dataset, served at
   # twigcapture_<k>/results/ (index.json, candidates.json.gz, neurons.json
