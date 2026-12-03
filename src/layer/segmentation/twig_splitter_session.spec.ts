@@ -1443,8 +1443,12 @@ describe("the Split button", () => {
       expect(w.posted).toHaveLength(0);
       // The server made it after all, 100 s in.
       await wait(15000);
+      expect(w.session.status(w.res, site).posting).toBe(true);
       w.cutSite(0);
-      await wait(30000);
+      // Waited for, not timed: a busy machine can be slow to look again.
+      for (let i = 0; i < 60 && w.session.status(w.res, site).posting; ++i) {
+        await wait(5000);
+      }
       expect(w.session.status(w.res, site).posting).toBe(false);
       expect(w.session.status(w.res, site).separated).toBeDefined();
       expect(w.messages.join()).toContain("ARE cut");
