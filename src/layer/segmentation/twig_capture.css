@@ -99,7 +99,9 @@
 .neuroglancer-twig-capture-main {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
+  /* A narrow panel: the neuron's chips go below the candidate's. */
+  flex-wrap: wrap;
 }
 
 .neuroglancer-twig-capture-prob {
@@ -468,14 +470,15 @@
 /* The candidate's id and its proofreading tag, as one flex item.
    `.neuroglancer-twig-capture-id` is `flex: 1` so the chips after it sit at
    the right edge; the tag belongs WITH the id, so the growing moves here and
-   the id shrinks to its text. `min-width: 0` keeps the id's ellipsis working
-   inside a flex child. */
+   the id shrinks to its text. It keeps its width: in a narrow panel the chips
+   after it wrap, where a box that shrank spilled its tag over them. */
 .neuroglancer-twig-capture-idbox {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
-  min-width: 0;
+  flex: 1 0 auto;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 .neuroglancer-twig-capture-idbox .neuroglancer-twig-capture-id {
   flex: 0 1 auto;
