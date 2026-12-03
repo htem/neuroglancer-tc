@@ -25,6 +25,7 @@
 | dataset | viewer |
 |---|---|
 | BANC | https://radagast.hms.harvard.edu/twigcapture_banc/ |
+| BANC sensory orphans | https://radagast.hms.harvard.edu/twigcapture_banc_orphans/ (orphan-first results only) |
 | Aedes | https://radagast.hms.harvard.edu/twigcapture_aedes/ |
 | CRANTb | https://radagast.hms.harvard.edu/twigcapture_crantb/ |
 | FANC | https://radagast.hms.harvard.edu/twigcapture_fanc/ (new, see below) |

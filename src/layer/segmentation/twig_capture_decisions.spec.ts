@@ -3,6 +3,7 @@ import type { DecisionRow } from "#src/layer/segmentation/twig_capture_decisions
 import {
   alignedVolume,
   decisionsAllowed,
+  findDecision,
   foldDecision,
   foldRows,
   isNotAMerge,
@@ -88,7 +89,43 @@ describe("foldRows", () => {
   it("finds a verdict under the candidate's root today as well", () => {
     const m = foldRows([row({ pt2_root_id: "720575941700000001" })]);
     expect(m.get("720575941598574213")?.tag).toBe("no_merge");
-    expect(m.get("720575941700000001")?.tag).toBe("no_merge");
+    const today = "720575941700000001";
+    expect(findDecision(m, "720575941596303909", today)?.tag).toBe("no_merge");
+  });
+  it("does not carry the verdict to another neuron", () => {
+    const m = foldRows([row({ pt2_root_id: "720575941700000001" })]);
+    expect(findDecision(m, "720575941500000009", "720575941700000001")).toBe(
+      undefined,
+    );
+    expect(m.get("720575941700000001")).toBe(undefined);
+  });
+  it("knows the neuron by its result file and by the list's own root", () => {
+    const m = foldRows(
+      [
+        row({
+          pt2_root_id: "720575941700000001",
+          tag2: "src=orph_720575941500000007_20261201_1;cand=720575941598574213",
+        }),
+      ],
+      "720575941500000008",
+    );
+    for (const n of ["720575941500000007", "720575941500000008"]) {
+      expect(findDecision(m, n, "720575941700000001")?.tag).toBe("no_merge");
+    }
+  });
+  it("lets the latest verdict win when two candidates are one root today", () => {
+    const now = "720575941700000001";
+    const m = foldRows([
+      row({ id: 1, created: 1, pt2_root_id: now }),
+      row({
+        id: 2,
+        created: 5,
+        tag: "unsure",
+        tag2: "src=f;cand=720575941598574299;ctr=1,2,3",
+        pt2_root_id: now,
+      }),
+    ]);
+    expect(findDecision(m, "720575941596303909", now)?.tag).toBe("unsure");
   });
   it("adds no alias when the root is unchanged or unknown", () => {
     expect(foldRows([row({})]).size).toBe(1);
