@@ -46,6 +46,7 @@ import {
 } from "#src/layer/segmentation/twig_inference/split/region_graph.js";
 import { windowCuts } from "#src/layer/segmentation/twig_inference/split/scan.js";
 import { packedPatch } from "#src/layer/segmentation/twig_inference/split/sites.js";
+import fixtureJson from "#src/layer/segmentation/twig_inference/split/split_fixture.json" with { type: "json" };
 import {
   L2_ATTRIBUTES,
   L2_COLUMNS,
@@ -56,7 +57,6 @@ import {
   stageAFeatures,
 } from "#src/layer/segmentation/twig_inference/split/stage_a.js";
 import { INNER } from "#src/layer/segmentation/twig_inference/split/windows.js";
-import fixtureJson from "#src/layer/segmentation/twig_inference/split/split_fixture.json" with { type: "json" };
 
 const fixture = fixtureJson as any;
 
