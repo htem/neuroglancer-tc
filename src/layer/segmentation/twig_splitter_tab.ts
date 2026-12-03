@@ -96,9 +96,9 @@ import { Tab } from "#src/widget/tab_view.js";
  * buttons; next after ruling; a cut that is not answered is checked.
  * v0.5 (2026-12-02): a cut refused for taking off labelled points only is
  * tried again with both sides labelled whole; v0.6: from the graph itself;
- * All neurons.
+ * All neurons, and Neuron on its rows.
  */
-const TWIG_SPLITTER_VERSION = "v0.7";
+const TWIG_SPLITTER_VERSION = "v0.8";
 const TWIG_SPLITTER_DATE = "20261202";
 
 /**
@@ -1266,17 +1266,11 @@ export class TwigSplitterTab extends Tab {
     const main = document.createElement("div");
     main.classList.add("neuroglancer-twig-capture-main");
     if (this.all !== undefined && result.root_id !== undefined) {
-      const cell = document.createElement("button");
-      cell.type = "button";
+      const cell = document.createElement("span");
       cell.classList.add("neuroglancer-twig-capture-tag");
       cell.classList.add("neuroglancer-twig-capture-tag-neuron");
       cell.textContent = `…${result.root_id.slice(-6)}`;
-      cell.title = `Open neuron ${result.root_id} alone.`;
-      cell.addEventListener("click", (event: MouseEvent) => {
-        event.stopPropagation();
-        cell.blur();
-        this.openResult(result);
-      });
+      cell.title = `Neuron ${result.root_id}.`;
       main.appendChild(cell);
     }
     const add = (text: string, title: string, ...classes: string[]) => {
@@ -1386,62 +1380,85 @@ export class TwigSplitterTab extends Tab {
 
     // Verdict buttons, only where a verdict may be written. The row itself
     // still navigates and fills the multicut tool without them.
-    if (allowed) {
+    if (allowed || this.all !== undefined) {
       const actions = document.createElement("div");
       actions.classList.add("neuroglancer-twig-capture-actions");
-      // "Record split" in two cases, and they write different rows:
-      //   - a cut made from this pane whose record did not go through: its
-      //     operation id is still held, and the row carries it;
-      //   - a site FOUND already separated, by an edit this pane did not
-      //     see, with no split recorded for it: the reviewer may record
-      //     that, as a row marked found=separated and without op=. Only on
-      //     this click, never by itself; the session checks it all again.
-      const record = status.unrecorded;
-      const found =
-        !record && status.separated !== undefined && !status.splitRecorded;
-      const split = this.button(
-        status.posting ? "…" : record || found ? "Record split" : "Split",
-        record
-          ? "Record in CAVE the cut you made here, with its operation id."
-          : found
-            ? "Record in CAVE a split found already separated, without an " +
-              "operation id."
-            : executed && !rejoined
-              ? "This split is already recorded."
-              : status.separated !== undefined
-                ? "The two sides are already separate and a split is " +
-                  "recorded. Click the row to see them."
-                : "Cut the two sides apart in the shared segmentation and " +
-                  "record the split. Click the row first to see them.",
-        found
-          ? () => void this.session.recordFound(result, site)
-          : () => void this.splitAndAdvance(result, site),
-      );
-      split.disabled = status.posting || (cut && !record && !found);
-      actions.appendChild(split);
-      for (const [verdict, label, help] of [
-        ["split_rejected", "Not a split", "this is one cell here."],
-        ["split_unsure", "Unsure", "this needs a second opinion."],
-      ] as const) {
-        const b = this.button(
-          status.posting ? "…" : label,
-          cut
-            ? "Already cut, so there is no decision left to record."
-            : `Record in twig_capture_decisions that ${help}`,
-          () => {
-            // Taken before the verdict, which may filter this row out.
-            const next = this.siteAfter(site);
-            void this.ruleAndAdvance(result, site, verdict, next);
-          },
-        );
-        b.disabled = status.posting || cut;
-        actions.appendChild(b);
-      }
       metaline.appendChild(actions);
+      if (allowed)
+        this.addVerdictButtons(actions, result, site, status, cut, {
+          executed,
+          rejoined,
+        });
+      if (this.all !== undefined) {
+        actions.appendChild(
+          this.button("Neuron", "List this neuron's suggestions alone.", () =>
+            this.openResult(result),
+          ),
+        );
+      }
     }
     row.appendChild(metaline);
     row.addEventListener("click", () => void this.goTo(result, site, false));
     return row;
+  }
+
+  /** Split, Not a split and Unsure of one row. */
+  private addVerdictButtons(
+    actions: HTMLElement,
+    result: SplitResult,
+    site: SplitSite,
+    status: SiteStatus,
+    cut: boolean,
+    { executed, rejoined }: { executed: boolean; rejoined: boolean },
+  ) {
+    // "Record split" in two cases, and they write different rows:
+    //   - a cut made from this pane whose record did not go through: its
+    //     operation id is still held, and the row carries it;
+    //   - a site FOUND already separated, by an edit this pane did not
+    //     see, with no split recorded for it: the reviewer may record
+    //     that, as a row marked found=separated and without op=. Only on
+    //     this click, never by itself; the session checks it all again.
+    const record = status.unrecorded;
+    const found =
+      !record && status.separated !== undefined && !status.splitRecorded;
+    const split = this.button(
+      status.posting ? "…" : record || found ? "Record split" : "Split",
+      record
+        ? "Record in CAVE the cut you made here, with its operation id."
+        : found
+          ? "Record in CAVE a split found already separated, without an " +
+            "operation id."
+          : executed && !rejoined
+            ? "This split is already recorded."
+            : status.separated !== undefined
+              ? "The two sides are already separate and a split is " +
+                "recorded. Click the row to see them."
+              : "Cut the two sides apart in the shared segmentation and " +
+                "record the split. Click the row first to see them.",
+      found
+        ? () => void this.session.recordFound(result, site)
+        : () => void this.splitAndAdvance(result, site),
+    );
+    split.disabled = status.posting || (cut && !record && !found);
+    actions.appendChild(split);
+    for (const [verdict, label, help] of [
+      ["split_rejected", "Not a split", "this is one cell here."],
+      ["split_unsure", "Unsure", "this needs a second opinion."],
+    ] as const) {
+      const b = this.button(
+        status.posting ? "…" : label,
+        cut
+          ? "Already cut, so there is no decision left to record."
+          : `Record in twig_capture_decisions that ${help}`,
+        () => {
+          // Taken before the verdict, which may filter this row out.
+          const next = this.siteAfter(site);
+          void this.ruleAndAdvance(result, site, verdict, next);
+        },
+      );
+      b.disabled = status.posting || cut;
+      actions.appendChild(b);
+    }
   }
 
   // ---- acting on a row -------------------------------------------------------

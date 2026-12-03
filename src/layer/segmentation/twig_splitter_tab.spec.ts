@@ -361,8 +361,11 @@ describe("TwigSplitterTab", () => {
     expect(result.root_id).toBe(other);
     expect(site.id).toBe("11-12");
     expect(t.session.arm).toHaveBeenCalledTimes(1);
-    // The neuron's tag opens it alone.
-    t.rows()[0].querySelector<HTMLButtonElement>("button")!.click();
+    // Neuron opens that cell alone, and is only on this list.
+    const neuron = () =>
+      t.buttons(t.rows()[0]).find((b) => b.textContent === "Neuron");
+    neuron()!.click();
+    expect(neuron()).toBeUndefined();
     expect(t.tab.element.textContent).not.toContain("of 2 neurons");
     t.tab.dispose();
   });
