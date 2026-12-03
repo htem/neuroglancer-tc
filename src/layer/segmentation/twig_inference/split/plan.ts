@@ -54,11 +54,6 @@ export const SPLIT_CPU: SplitScan = {
   sites: 10,
 };
 
-/** Shown in the pane. The figure is phase3.md's fixed evaluation. */
-export const SPLIT_EXPERIMENTAL =
-  "The split model is EXPERIMENTAL. On held-out test objects the true cut " +
-  "was in its top 5 for 18% of objects: 43 of 240.";
-
 /** Estimates (SPLITTER_BROWSER.md, Cost); no browser run is timed yet. */
 const SECONDS_PER_NODE_GPU = 6;
 const SECONDS_PER_CUT_CPU = 6;

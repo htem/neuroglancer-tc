@@ -76,7 +76,6 @@ import { loadSplitModelFiles } from "#src/layer/segmentation/twig_inference/spli
 import type { SplitScan } from "#src/layer/segmentation/twig_inference/split/plan.js";
 import {
   SPLIT_DEFAULTS,
-  SPLIT_EXPERIMENTAL,
   splitPlan,
   splitSatisfies,
 } from "#src/layer/segmentation/twig_inference/split/plan.js";
@@ -1373,7 +1372,7 @@ export class TwigSelectorTab extends Tab {
     const model = document.createElement("input");
     model.type = "text";
     model.value = st.modelUrl;
-    model.size = 28;
+    model.size = 24;
     model.addEventListener("change", () => {
       st.modelUrl = model.value.trim() || DEFAULT_MODEL_URL;
       model.value = st.modelUrl;
@@ -1422,7 +1421,7 @@ export class TwigSelectorTab extends Tab {
     row.classList.add("neuroglancer-twig-capture-filters");
     const url = document.createElement("input");
     url.type = "text";
-    url.size = 28;
+    url.size = 24;
     url.value = st.splitModelUrl;
     url.addEventListener("change", () => {
       st.splitModelUrl = url.value.trim() || DEFAULT_SPLIT_MODEL_URL;
@@ -1491,10 +1490,6 @@ export class TwigSelectorTab extends Tab {
       500,
     );
     box.appendChild(scan);
-    const note = document.createElement("div");
-    note.classList.add("neuroglancer-twig-capture-hint");
-    note.textContent = SPLIT_EXPERIMENTAL;
-    box.appendChild(note);
     box.appendChild(
       this.makeRunRow(
         "split",
@@ -1718,6 +1713,43 @@ export class TwigSelectorTab extends Tab {
     return row;
   }
 
+  /** "14 L2 · merge ~2 min · split ~1 min", for what is still to be run. */
+  private planLine(item: QueueItem) {
+    const state = this.layer.twigSelector;
+    if (!item.size) return undefined;
+    const minutes = (m: number) => `~${Math.max(1, Math.round(m))} min`;
+    const { l2, regions } = item.size;
+    const text = [`${l2} L2`];
+    const plans: string[] = [];
+    const plan = state.planFor(item);
+    if (plan && state.isPending(item, "merge")) {
+      text.push(`merge ${minutes(plan.minutes)}`);
+      plans.push(
+        `Merge: ${Math.min(regions, plan.maxRegions)} of ${regions} regions, ` +
+          `${plan.maxSites} site(s) per pair, partners of ` +
+          (plan.maxCandidateL2 >= NO_L2_LIMIT
+            ? "any size."
+            : `up to ${plan.maxCandidateL2} L2.`),
+      );
+    }
+    if (state.isPending(item, "split")) {
+      const scan = state.splitPlanFor(item);
+      text.push(`split ${minutes(scan.minutes)}`);
+      plans.push(
+        `Split: ${scan.nodes} of ${l2} L2 scanned, ${scan.cutsPerWindow} cuts per window` +
+          (scan.tiles && scan.tiledNodes
+            ? `, ${scan.tiles} tiles at ${scan.tiledNodes}.`
+            : "."),
+      );
+    }
+    if (plans.length === 0) return undefined;
+    const line = document.createElement("div");
+    line.classList.add("neuroglancer-twig-capture-hint");
+    line.textContent = text.join(" · ");
+    line.title = plans.join("\n");
+    return line;
+  }
+
   /** The split run's state on a neuron's row. */
   private splitStatus(item: QueueItem) {
     const state = this.layer.twigSelector;
@@ -1756,13 +1788,8 @@ export class TwigSelectorTab extends Tab {
     line.textContent = ds
       ? `${ds.label} (${ds.datastack}) · ${this.gpu === undefined ? "" : this.gpu ? "GPU available" : "no GPU: runs on CPU"}`
       : "Not a BANC, Aedes or CRANTb graphene layer: in-browser Twig Capture is unavailable.";
+    line.title = ds?.note ?? "";
     this.header.appendChild(line);
-    if (ds?.note) {
-      const note = document.createElement("div");
-      note.classList.add("neuroglancer-twig-capture-hint");
-      note.textContent = ds.note;
-      this.header.appendChild(note);
-    }
     for (const model of RUN_MODELS) {
       const queued = state.items.filter((i) =>
         state.isPending(i, model),
@@ -1800,14 +1827,6 @@ export class TwigSelectorTab extends Tab {
     this.togetherButton.style.display = withResult.length >= 2 ? "" : "none";
 
     removeChildren(this.list);
-    if (state.items.length === 0) {
-      const hint = document.createElement("div");
-      hint.classList.add("neuroglancer-twig-capture-hint");
-      hint.textContent =
-        "Add objects to suggest merges or splits for. Results open in the " +
-        "Twig Capture or Twig Splitter tab and are kept in this browser.";
-      this.list.appendChild(hint);
-    }
     for (const item of state.items) {
       const row = document.createElement("div");
       row.classList.add("neuroglancer-twig-capture-row");
@@ -1905,46 +1924,9 @@ export class TwigSelectorTab extends Tab {
             : "");
         row.appendChild(upd);
       }
-      // What this neuron will be run with, once it has been measured.
-      const plan = state.planFor(item);
-      if (item.size && plan && item.status !== "done") {
-        const line = document.createElement("div");
-        line.classList.add("neuroglancer-twig-capture-hint");
-        const capped = item.size.regions > plan.maxRegions;
-        const gpu = state.gpuKnown ?? true;
-        const mins = Math.max(1, Math.round(plan.minutes));
-        line.textContent =
-          `${item.size.l2} L2 · ${item.size.regions} region(s)` +
-          (capped ? `, ${plan.maxRegions} searched (spread)` : "") +
-          ` · partners ${plan.maxCandidateL2 >= NO_L2_LIMIT ? "any size" : `≤ ${plan.maxCandidateL2} L2`}` +
-          ` · ${plan.maxSites} site(s)/pair` +
-          (item.status === "queued"
-            ? ` · ~${mins} min (${gpu ? "GPU" : "CPU"})`
-            : "");
-        line.title =
-          (plan.maxCandidateL2 >= NO_L2_LIMIT
-            ? `Partners of any size are scored; those above ${LARGE_MERGE_L2} L2 are tagged 'large merge'. `
-            : "") + "The time is a rough estimate; dense tissue takes longer.";
-        row.appendChild(line);
-      }
-      if (
-        item.size &&
-        item.split.status !== "done" &&
-        item.split.status !== "running"
-      ) {
-        const scan = state.splitPlanFor(item);
-        const line = document.createElement("div");
-        line.classList.add("neuroglancer-twig-capture-hint");
-        line.textContent =
-          `split: ${scan.nodes} of ${item.size.l2} L2 scanned · ` +
-          `${scan.cutsPerWindow} cuts/window` +
-          (scan.tiles && scan.tiledNodes
-            ? ` · ${scan.tiles} tiles at ${scan.tiledNodes}`
-            : "") +
-          ` · ~${Math.max(1, Math.round(scan.minutes))} min (${(state.gpuKnown ?? true) ? "GPU" : "CPU"})`;
-        line.title = "The time is a rough estimate.";
-        row.appendChild(line);
-      }
+      // Its size and about how long a run takes; the plan is in the tooltip.
+      const line = this.planLine(item);
+      if (line !== undefined) row.appendChild(line);
       const actions = document.createElement("div");
       actions.classList.add("neuroglancer-twig-capture-actions");
       const splitResult = state.splitToOpen(item);
