@@ -24,6 +24,7 @@
  *   catalogUrl  set only when a link must carry it; otherwise the browser's
  *               remembered directory is used.
  *   file        the result file name. This is what makes the tab non-empty.
+ *   all         the all-neurons list is open; `file` is then empty.
  *   site        the site last clicked, so the row can be marked. A link
  *               that names a site opens the file, marks the row and scrolls
  *               to it. It NEVER pre-fills the multicut: following a link
@@ -80,6 +81,8 @@ export class TwigSplitterState {
   review: SplitReviewFilter = "none";
   sortKey: SplitSortKey = "score";
   hideProofread = false;
+  /** The all-neurons list is open, so a reload opens it again. */
+  all = false;
 
   toJSON() {
     // Only what differs from a fresh tab, so an untouched layer adds nothing
@@ -92,6 +95,7 @@ export class TwigSplitterState {
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "score") x.sortKey = this.sortKey;
     if (this.hideProofread) x.hideProofread = true;
+    if (this.all) x.all = true;
     return Object.keys(x).length ? x : undefined;
   }
 
@@ -116,6 +120,7 @@ export class TwigSplitterState {
       ? (o.sortKey as SplitSortKey)
       : "score";
     this.hideProofread = o.hideProofread === true;
+    this.all = o.all === true;
     this.changed.dispatch();
   }
 }

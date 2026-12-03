@@ -349,6 +349,12 @@ describe("TwigSplitterTab", () => {
     for (let i = 0; i < 10; ++i) await tick();
     expect(t.tab.element.textContent).toContain("of 2 neurons");
     expect(t.rows()[0].textContent).toContain("…999999");
+    // A reload of this page reads the same directory and opens this list.
+    expect(t.state.toJSON()).toMatchObject({ catalogUrl: CATALOG, all: true });
+    const again = setup({ state: t.state.toJSON() });
+    for (let i = 0; i < 15; ++i) await tick();
+    expect(again.tab.element.textContent).toContain("of 2 neurons");
+    again.tab.dispose();
     // A row acts on its own cell, and a ruling goes on down this list.
     const buttons = t.buttons(t.rows()[0]);
     buttons.find((b) => b.textContent === "Not a split")!.click();
@@ -366,6 +372,7 @@ describe("TwigSplitterTab", () => {
       t.buttons(t.rows()[0]).find((b) => b.textContent === "Neuron");
     neuron()!.click();
     expect(neuron()).toBeUndefined();
+    expect(t.state.toJSON()).not.toHaveProperty("all");
     expect(t.tab.element.textContent).not.toContain("of 2 neurons");
     t.tab.dispose();
   });

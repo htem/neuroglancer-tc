@@ -96,9 +96,9 @@ import { Tab } from "#src/widget/tab_view.js";
  * buttons; next after ruling; a cut that is not answered is checked.
  * v0.5 (2026-12-02): a cut refused for taking off labelled points only is
  * tried again with both sides labelled whole; v0.6: from the graph itself;
- * All neurons, and Neuron on its rows.
+ * All neurons, and Neuron on its rows; v0.9: a reload keeps the list.
  */
-const TWIG_SPLITTER_VERSION = "v0.8";
+const TWIG_SPLITTER_VERSION = "v0.9";
 const TWIG_SPLITTER_DATE = "20261202";
 
 /**
@@ -444,6 +444,8 @@ export class TwigSplitterTab extends Tab {
         this.catalogStatus.textContent = "";
       }
       this.catalogUrl = value;
+      this.state.catalogUrl = value;
+      this.publish();
       storeCatalogUrl(SPLIT_CATALOG_URL_KEY, dataset?.key, value);
       if (value) void this.loadCatalog(false);
     };
@@ -608,6 +610,7 @@ export class TwigSplitterTab extends Tab {
       // hand, unless it is already showing.
       const want = this.state.file;
       if (want && want !== this.result?.name) void this.openFile(want);
+      else if (this.state.all && this.all === undefined) void this.showAll();
     } catch (e) {
       if (load !== this.catalogLoad || this.wasDisposed) return;
       this.setCatalog([]);
@@ -815,6 +818,7 @@ export class TwigSplitterTab extends Tab {
   private leaveAll() {
     this.allLoad++;
     this.all = undefined;
+    this.state.all = false;
   }
 
   /**
@@ -859,6 +863,10 @@ export class TwigSplitterTab extends Tab {
     }
     this.all = loaded.filter((x) => x !== undefined);
     this.page = 0;
+    // As for a file: the link must say where the results are.
+    this.state.all = true;
+    this.state.catalogUrl = this.catalogUrl;
+    this.publish();
     this.render();
     await this.session.loadDecisions();
     if (load === this.allLoad && !this.wasDisposed) this.render();
@@ -873,7 +881,8 @@ export class TwigSplitterTab extends Tab {
     this.page = 0;
     this.state.file = "";
     this.state.site = "";
-    this.state.catalogUrl = "";
+    // Kept: without it a reload of this page has no directory to read.
+    this.state.catalogUrl = this.catalogUrl;
     this.rootInput.value = "";
     this.session.fileClosed();
     this.syncRunSelect();
