@@ -1106,7 +1106,7 @@ export class TwigSplitterTab extends Tab {
       add(
         "in multicut",
         "This site's points are in the multicut tool: red is side A, blue " +
-          "side B. Submit the cut there.",
+          "side B. Press Split, or Submit in the tool.",
         "neuroglancer-twig-capture-tag",
         "neuroglancer-twig-splitter-armed",
       );
@@ -1156,8 +1156,8 @@ export class TwigSplitterTab extends Tab {
               : status.separated !== undefined
                 ? "The two sides are already separate and a split is " +
                   "recorded. Click the row to see them."
-                : "Put the two sides in the multicut tool, where you submit " +
-                  "the cut. A cut that separates them is recorded as a split.",
+                : "Cut the two sides apart in the shared segmentation and " +
+                  "record the split. Click the row first to see them.",
         found
           ? () => void this.session.recordFound(result, site)
           : () => void this.goTo(result, site, true),

@@ -295,7 +295,7 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
-  it("the Split button goes through the session, which never cuts", async () => {
+  it("the Split button goes through the session", async () => {
     const t = setup();
     const res = fixture();
     t.tab.openResult(res);

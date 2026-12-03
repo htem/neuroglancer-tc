@@ -918,6 +918,19 @@ export class TwigSplitterSession extends RefCounted {
     globalBinder.activateDirect(tool);
   }
 
+  /** Close the multicut tool if it is this layer's active one. */
+  private closeMulticutTool() {
+    const { globalBinder } = this.layer.toolBinder;
+    const active = globalBinder.activeTool_?.tool;
+    if (
+      active !== undefined &&
+      active.context === this.layer &&
+      active.toJSON() === MULTICUT_TOOL_ID
+    ) {
+      globalBinder.deactivate_();
+    }
+  }
+
   // ---- a multicut finished -------------------------------------------------
 
   private async onCompleted(completion: MulticutCompletionLike) {
@@ -1239,7 +1252,9 @@ export class TwigSplitterSession extends RefCounted {
   async split(
     result: SplitResult,
     site: SplitSite,
-  ): Promise<ArmOutcome | "recorded" | "not-recorded"> {
+  ): Promise<
+    ArmOutcome | "recorded" | "not-recorded" | "submitted" | "not-submitted"
+  > {
     const key = splitKey(result.src, site.id);
     const kept = this.unrecorded.get(key);
     if (kept !== undefined) {
@@ -1259,7 +1274,52 @@ export class TwigSplitterSession extends RefCounted {
         ? "recorded"
         : "not-recorded";
     }
-    return this.arm(result, site);
+    if (!this.status(result, site).armed) {
+      const outcome = await this.arm(result, site);
+      if (outcome !== "armed") return outcome;
+    }
+    return this.submitArmed(result);
+  }
+
+  /**
+   * Submit the multicut of the armed site, as the tool's Submit does: only
+   * points this session placed, and one submit at a time. A failed submit
+   * leaves them in the tool. The completion handler records the cut.
+   */
+  private async submitArmed(
+    result: SplitResult,
+  ): Promise<"submitted" | "not-submitted"> {
+    const connection = this.connection();
+    if (this.submitting()) {
+      this.notify("this cut is already being submitted.", 4000);
+      return "not-submitted";
+    }
+    const foreign = this.foreignReason(result);
+    if (foreign !== undefined) {
+      this.notify(`${foreign}; nothing was cut.`, 6000);
+      return "not-submitted";
+    }
+    if (connection?.segmentsState?.timestamp?.value !== undefined) {
+      this.notify(
+        "the segmentation is shown at an older state, where it cannot be " +
+          "edited. Set the layer's time back to now to split.",
+        6000,
+      );
+      return "not-submitted";
+    }
+    const scale = connection?.annotationToNanometers?.();
+    if (connection?.submitMulticut === undefined || scale === undefined) {
+      this.notify("use Submit in the multicut tool to make this cut.", 6000);
+      return "not-submitted";
+    }
+    let cut = false;
+    try {
+      cut = await connection.submitMulticut(scale);
+    } catch (e) {
+      this.notify(`the split failed: ${e}`, 8000);
+    }
+    if (cut) this.closeMulticutTool();
+    return cut ? "submitted" : "not-submitted";
   }
 
   /**

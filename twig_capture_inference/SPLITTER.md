@@ -281,7 +281,9 @@ row's tooltip.
 
 ### 2.4 Clicking a row
 
-Clicking a row, or its **Split** button, arms the site. Side A is red and
+Clicking a row arms the site. Its **Split** button arms it and submits the
+cut in the same press (decided by the user, 2026-12-02); a failed submit leaves
+the points in the tool. Side A is red and
 goes to `multicutState.sinks`; side B is blue and goes to
 `multicutState.sources`. That mapping is fixed here and does not follow the
 server's own naming, which is inverted and irrelevant because the cut is
@@ -692,8 +694,9 @@ response, never by a live split:
 For the user (both decided by the user, 2026-11-30):
 
 7. **Decided: keep as built.** Split is recorded automatically once the
-   multicut has separated the two sides (2.5), and the Split button arms
-   the cut and retries a failed record. The alternative, a second explicit
+   multicut has separated the two sides (2.5), and the Split button makes
+   the cut (since 2026-12-02; it only armed it before) and retries a failed
+   record. The alternative, a second explicit
    click after the cut, was not chosen.
 8. **Decided: yes, it can be recorded.** A site found already separated can
    be recorded as `split_executed` without `op=`. The first version did

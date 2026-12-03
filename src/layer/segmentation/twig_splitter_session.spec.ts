@@ -126,6 +126,7 @@ function world(url = BANC) {
     state: grapheneState,
     segmentsState: { timestamp },
     annotationToNanometers: () => Float64Array.of(16, 16, 45),
+    submitMulticut: vi.fn(async () => true),
   };
 
   const shown: bigint[] = [];
@@ -162,6 +163,9 @@ function world(url = BANC) {
         globalBinder.activeTool_ === undefined ? { tool } : undefined;
     }),
     activateDirect: vi.fn(),
+    deactivate_: vi.fn(() => {
+      globalBinder.activeTool_ = undefined;
+    }),
   };
   (layer as unknown as { toolBinder: unknown }).toolBinder = {
     jsonToKey: new Map([[JSON.stringify(TOOL), "C"]]),
@@ -245,6 +249,7 @@ function world(url = BANC) {
   return {
     session,
     layer,
+    connection,
     res,
     events,
     messages,
@@ -1129,12 +1134,53 @@ describe("the writer's refusals", () => {
 });
 
 describe("the Split button", () => {
-  it("arms the site when nothing is cut yet", async () => {
+  it("places the points and submits the cut in one press", async () => {
     const w = world();
     w.session.fileOpened(w.res);
-    expect(await w.session.split(w.res, w.res.sites[0])).toBe("armed");
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("submitted");
+    expect(w.connection.submitMulticut).toHaveBeenCalledTimes(1);
+    expect(w.globalBinder.deactivate_).toHaveBeenCalledTimes(1);
+    // The row is posted by the completion, not by the press.
     expect(w.posted).toHaveLength(0);
+  });
+
+  it("keeps the points in the tool when the cut fails", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const site = w.res.sites[0];
+    w.connection.submitMulticut.mockResolvedValueOnce(false);
+    expect(await w.session.split(w.res, site)).toBe("not-submitted");
+    w.connection.submitMulticut.mockRejectedValueOnce(new Error("503"));
+    expect(await w.session.split(w.res, site)).toBe("not-submitted");
     expect(w.sinks.size).toBe(3);
+    expect(w.globalBinder.deactivate_).not.toHaveBeenCalled();
+    expect(w.session.status(w.res, site).armed).toBe(true);
+  });
+
+  it("does not submit twice while the server is asked", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    const pending = w.submit();
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("not-submitted");
+    expect(w.connection.submitMulticut).not.toHaveBeenCalled();
+    await pending.fail();
+  });
+
+  it("does not cut when the layer shows an older state", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    w.timestamp.value = 5;
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("not-submitted");
+    expect(w.connection.submitMulticut).not.toHaveBeenCalled();
+  });
+
+  it("a row click only shows the sides", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    expect(w.connection.submitMulticut).not.toHaveBeenCalled();
   });
 
   it("records nothing for a site found already separated", async () => {
@@ -1160,7 +1206,7 @@ describe("the Split button", () => {
     w.cutSite(0);
     await w.session.sweep(w.res, w.res.sites, () => true);
     for (const sv of w.roots.keys()) w.roots.set(sv, ROOT); // an undo
-    expect(await w.session.split(w.res, w.res.sites[0])).toBe("armed");
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("submitted");
     expect(w.posted).toHaveLength(0);
   });
 });
