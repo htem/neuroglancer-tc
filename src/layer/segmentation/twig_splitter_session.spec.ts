@@ -122,6 +122,14 @@ function world(url = BANC) {
     },
   };
   const timestamp = { value: undefined as number | undefined };
+  const graphServer = {
+    undoOperation: vi.fn(
+      async (): Promise<{
+        newRoots: bigint[];
+        operationId: string | undefined;
+      }> => ({ newRoots: [ROOT], operationId: "812346" }),
+    ),
+  };
   const connection = {
     state: grapheneState,
     segmentsState: { timestamp },
@@ -131,7 +139,7 @@ function world(url = BANC) {
 
   const shown: bigint[] = [];
   const group = {
-    graph: { value: { getRoot, state: grapheneState } },
+    graph: { value: { getRoot, state: grapheneState, graphServer } },
     visibleSegments: {
       clear: () => {
         events.push("visible.clear");
@@ -250,6 +258,7 @@ function world(url = BANC) {
     session,
     layer,
     connection,
+    graphServer,
     res,
     events,
     messages,
@@ -820,6 +829,70 @@ describe("a finished multicut", () => {
     const w = world();
     w.session.dispose();
     expect(w.handlers.size).toBe(0);
+  });
+});
+
+describe("undoing a cut", () => {
+  async function cutOne() {
+    const w = world();
+    w.session.fileOpened(w.res);
+    await w.session.arm(w.res, w.res.sites[0]);
+    w.cutSite(0);
+    await w.complete({});
+    return w;
+  }
+  const rejoin = (w: Awaited<ReturnType<typeof cutOne>>) => {
+    for (const sv of w.roots.keys()) w.roots.set(sv, ROOT);
+  };
+
+  it("offers nothing before a cut is made here", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    expect(w.session.lastCut).toBeUndefined();
+    expect(await w.session.undoLastCut()).toBe(false);
+    expect(w.graphServer.undoOperation).not.toHaveBeenCalled();
+  });
+
+  it("undoes the operation once and shows the cell whole", async () => {
+    const w = await cutOne();
+    expect(w.session.lastCut?.op).toBe("812345");
+    w.graphServer.undoOperation.mockImplementationOnce(async () => {
+      rejoin(w);
+      return { newRoots: [ROOT], operationId: "812346" };
+    });
+    const posts = w.posted.length;
+    expect(await w.session.undoLastCut()).toBe(true);
+    expect(w.graphServer.undoOperation.mock.calls[0]).toContain("812345");
+    expect(w.shown).toEqual([ROOT]);
+    expect(w.session.status(w.res, w.res.sites[0]).joined).toBe(true);
+    expect(w.session.lastCut).toBeUndefined();
+    expect(w.posted).toHaveLength(posts);
+  });
+
+  it("keeps the cut when the undo fails", async () => {
+    const w = await cutOne();
+    w.graphServer.undoOperation.mockRejectedValueOnce(new Error("503"));
+    expect(await w.session.undoLastCut()).toBe(false);
+    expect(w.session.lastCut?.op).toBe("812345");
+    expect(w.messages.join()).toContain("undo failed");
+  });
+
+  it("believes the graph when the reply was lost", async () => {
+    const w = await cutOne();
+    w.graphServer.undoOperation.mockImplementationOnce(async () => {
+      rejoin(w);
+      throw new Error("timed out");
+    });
+    expect(await w.session.undoLastCut()).toBe(true);
+    expect(w.session.lastCut).toBeUndefined();
+  });
+
+  it("does not undo while a cut is being submitted", async () => {
+    const w = await cutOne();
+    const pending = w.submit();
+    expect(await w.session.undoLastCut()).toBe(false);
+    expect(w.graphServer.undoOperation).not.toHaveBeenCalled();
+    await pending.fail();
   });
 });
 

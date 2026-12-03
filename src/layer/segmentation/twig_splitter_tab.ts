@@ -211,6 +211,7 @@ export class TwigSplitterTab extends Tab {
   private cellCount = document.createElement("span");
   private prevCell: HTMLButtonElement | undefined;
   private nextCell: HTMLButtonElement | undefined;
+  private undoButton: HTMLButtonElement | undefined;
   private nextAfterRuling = readNextAfterRuling();
   private catalog: SplitCatalogEntry[] = [];
   /** The newest run of each root in the catalog; built once per load. */
@@ -495,6 +496,7 @@ export class TwigSplitterTab extends Tab {
       this.stepCell(1),
     );
     this.cellCount.classList.add("neuroglancer-twig-capture-status");
+    this.undoButton = this.button("Undo cut", "", () => void this.undoCut());
     const nextLabel = document.createElement("label");
     nextLabel.classList.add("neuroglancer-twig-capture-next-option");
     nextLabel.title =
@@ -519,6 +521,7 @@ export class TwigSplitterTab extends Tab {
       this.prevCell,
       this.nextCell,
       this.cellCount,
+      this.undoButton,
       nextLabel,
     );
     row.appendChild(this.cellNav);
@@ -614,7 +617,28 @@ export class TwigSplitterTab extends Tab {
     if (root !== undefined) this.openRoot(root);
   }
 
+  /** Undo the last cut made here and go back to its suggestion. */
+  private async undoCut() {
+    const site = this.session.lastCut?.site;
+    if (!(await this.session.undoLastCut()) || site === undefined) return;
+    if (this.result?.sites.some((s) => s.id === site.id)) {
+      this.state.site = site.id;
+      this.publish();
+      flyToNm(this.layer, site.center_nm);
+    }
+    this.render();
+  }
+
   private updateCellNav() {
+    if (this.undoButton) {
+      const last = this.session.lastCut;
+      this.undoButton.disabled = last === undefined;
+      this.undoButton.title =
+        last === undefined
+          ? "No cut made from this pane since it was opened."
+          : `Undo operation ${last.op}, the last cut made here, as a new ` +
+            "edit under your name.";
+    }
     const total = this.newest.size;
     const i = this.cellIndex();
     this.cellCount.textContent =

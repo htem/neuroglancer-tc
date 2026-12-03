@@ -88,6 +88,12 @@ export interface SplitterGraph {
   getRoot?(id: bigint): Promise<bigint>;
   /** getRoot without its status messages: see GrapheneGraphSource. */
   getRootQuiet?(id: bigint): Promise<bigint>;
+  graphServer?: {
+    undoOperation(
+      operationId: string,
+      signal?: AbortSignal,
+    ): Promise<{ newRoots: bigint[]; operationId: string | undefined }>;
+  };
   state?: GrapheneStateLike;
 }
 

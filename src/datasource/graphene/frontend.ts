@@ -2153,12 +2153,14 @@ class GrapheneGraphServerInterface {
    */
   async undoOperation(
     operationId: string,
+    signal?: AbortSignal,
   ): Promise<{ newRoots: bigint[]; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
     try {
       const response = await fetchOkImpl(`${baseUrl}/undo?int64_as_str=1`, {
         method: "POST",
         body: JSON.stringify({ operation_id: operationId }),
+        signal,
       });
       const jsonResp = await response.json();
       const roots = (jsonResp.new_root_ids ?? []) as string[];

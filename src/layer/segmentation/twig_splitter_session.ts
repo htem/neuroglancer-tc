@@ -203,6 +203,9 @@ export class TwigSplitterSession extends RefCounted {
   /** This session's own posts, with when each was made (local clock). */
   private ownPosts: { at: number; row: SplitDecision }[] = [];
   private posting = new Set<string>();
+  /** Cuts made from this pane in this session, oldest first: what Undo undoes. */
+  private cutsMade: { op: string; result: SplitResult; site: SplitSite }[] = [];
+  private undoing = false;
   /** Sites whose "found already separated" record is being checked. */
   private recording = new Set<string>();
   /**
@@ -923,6 +926,86 @@ export class TwigSplitterSession extends RefCounted {
     globalBinder.activateDirect(tool);
   }
 
+  // ---- undo ----------------------------------------------------------------
+
+  /** The cut Undo would undo, or undefined. */
+  get lastCut(): { op: string; site: SplitSite } | undefined {
+    return this.undoing ? undefined : this.cutsMade.at(-1);
+  }
+
+  /**
+   * Undo the last cut made from this pane, by its operation id. The server
+   * makes a new edit, under the reviewer's name. The split_executed row stays
+   * in the table (it records what was done); the site then reads "one cell
+   * again" and can be ruled on again, and the latest ruling stands.
+   */
+  async undoLastCut(): Promise<boolean> {
+    const last = this.cutsMade.at(-1);
+    const server = this.graph()?.graphServer;
+    if (last === undefined || server === undefined || this.undoing) {
+      return false;
+    }
+    if (this.submitting()) {
+      this.notify("a cut is being submitted; undo it once it is made.", 5000);
+      return false;
+    }
+    const foreign = this.foreignReason(last.result);
+    if (foreign !== undefined) {
+      this.notify(`${foreign}; nothing was undone.`, 6000);
+      return false;
+    }
+    this.undoing = true;
+    this.changed.dispatch();
+    const [svA, svB] = siteSupervoxels(last.site);
+    try {
+      let failure: unknown;
+      try {
+        await server.undoOperation(
+          last.op,
+          AbortSignal.timeout(EDIT_TIMEOUT_MS),
+        );
+      } catch (e) {
+        failure = e;
+      }
+      // The graph says whether it is undone, whatever the reply was.
+      this.cuts++;
+      const [rootA, rootB] = await Promise.all([
+        this.rootOf(svA),
+        this.rootOf(svB),
+      ]);
+      const oneCell = rootA !== undefined && rootA === rootB;
+      if (!oneCell) {
+        this.notify(
+          failure !== undefined
+            ? `undo failed: ${failure}`
+            : "the server accepted the undo, but the two sides are not one " +
+                "cell now. Check the cell before going on.",
+          9000,
+        );
+        // Accepted: it must not be sent a second time.
+        if (failure === undefined) this.cutsMade.pop();
+        return false;
+      }
+      this.cutsMade.pop();
+      this.clearPrefill();
+      this.forgetRoots();
+      if (this.rootsFile === last.result.name) {
+        this.roots.set(svA, rootA);
+        this.roots.set(svB, rootA);
+      }
+      showOnly(this.layer, [rootA]);
+      this.notify(
+        `undone: the two sides are one cell again (${rootA}). Rule on the ` +
+          "suggestion again if it was wrong.",
+        7000,
+      );
+      return true;
+    } finally {
+      this.undoing = false;
+      this.changed.dispatch();
+    }
+  }
+
   /** Close the multicut tool if it is this layer's active one. */
   private closeMulticutTool() {
     const { globalBinder } = this.layer.toolBinder;
@@ -982,6 +1065,9 @@ export class TwigSplitterSession extends RefCounted {
       /^\d+$/.test(completion.operationId)
         ? completion.operationId
         : undefined;
+    if (outcome.kind === "executed" && op !== undefined) {
+      this.cutsMade.push({ op, result, site });
+    }
     if (outcome.kind === "executed") {
       const refusal = this.refusal(result);
       if (refusal !== undefined) {
