@@ -34,6 +34,7 @@ import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   DEFAULT_MODEL_URL,
+  DEFAULT_SPLIT_MODEL_URL,
   LARGE_MERGE_L2,
   NO_L2_LIMIT,
   TWIG_PARAMS,
@@ -62,11 +63,24 @@ import {
   neuronSize,
   runTwigCapture,
 } from "#src/layer/segmentation/twig_inference/pipeline.js";
+import type { SplitModelFiles } from "#src/layer/segmentation/twig_inference/split/model_files.js";
+import { loadSplitModelFiles } from "#src/layer/segmentation/twig_inference/split/model_files.js";
+import type { SplitScan } from "#src/layer/segmentation/twig_inference/split/plan.js";
+import {
+  SPLIT_DEFAULTS,
+  SPLIT_EXPERIMENTAL,
+  splitPlan,
+  splitSatisfies,
+} from "#src/layer/segmentation/twig_inference/split/plan.js";
+import { runTwigSplitter } from "#src/layer/segmentation/twig_inference/split/run.js";
 import { addSynapseCounts } from "#src/layer/segmentation/twig_inference/synapses.js";
 import { StatusMessage } from "#src/status.js";
 import { removeChildren } from "#src/util/dom.js";
 import { NullarySignal } from "#src/util/signal.js";
 import { Tab } from "#src/widget/tab_view.js";
+
+/** Which models a run uses on each neuron. */
+export type RunModels = "merge" | "split" | "both";
 
 const SETTINGS_KEY = "neuroglancer-twig-selector-settings";
 
@@ -92,6 +106,14 @@ export interface SelectorSettings {
   earlyStop: boolean;
   backend: Backend;
   modelUrl: string;
+  /** Merge suggestions, split suggestions or both. */
+  models: RunModels;
+  splitModelUrl: string;
+  /** The split scan; ignored on a CPU while `auto` is on (splitPlan). */
+  splitNodes: number;
+  splitCuts: number;
+  splitTiles: number;
+  splitTiledNodes: number;
 }
 
 const DEFAULT_SETTINGS: SelectorSettings = {
@@ -107,6 +129,12 @@ const DEFAULT_SETTINGS: SelectorSettings = {
   earlyStop: false,
   backend: "auto",
   modelUrl: DEFAULT_MODEL_URL,
+  models: "merge",
+  splitModelUrl: DEFAULT_SPLIT_MODEL_URL,
+  splitNodes: SPLIT_DEFAULTS.nodes,
+  splitCuts: SPLIT_DEFAULTS.cutsPerWindow,
+  splitTiles: SPLIT_DEFAULTS.tiles,
+  splitTiledNodes: SPLIT_DEFAULTS.tiledNodes,
 };
 
 function loadSettings(): SelectorSettings {
@@ -130,8 +158,18 @@ function loadSettings(): SelectorSettings {
 
 type ItemStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
+/** The split run of a queued neuron. */
+interface SplitItem {
+  status: ItemStatus;
+  progress?: Progress;
+  error?: string;
+  errorDetail?: string;
+}
+
 interface QueueItem {
   root: string;
+  /** Used when the run's models include the split model. */
+  split: SplitItem;
   status: ItemStatus;
   progress?: Progress;
   error?: string;
@@ -198,6 +236,9 @@ export class TwigSelectorState {
   private running = false;
   private abort: AbortController | undefined;
   private model: { key: string; model: MergeModel } | undefined;
+  private splitModel:
+    | { key: string; model: MergeModel; files: SplitModelFiles }
+    | undefined;
 
   constructor(private layer: SegmentationUserLayer) {}
 
@@ -287,7 +328,7 @@ export class TwigSelectorState {
     );
     if (this.items.some((i) => i !== item && i.root === now.root)) {
       // Another queued root is already this neuron as it is now.
-      if (item.status !== "running") {
+      if (!this.isBusy(item)) {
         this.items = this.items.filter((i) => i !== item);
         this.changed.dispatch();
       }
@@ -297,6 +338,8 @@ export class TwigSelectorState {
     item.updatedShare = now.share;
     item.root = now.root;
     item.size = undefined;
+    if (item.split.status === "queued" && this.cachedSplit(item.root))
+      item.split.status = "done";
     // A result cached for the new root may already exist.
     const hit = this.cached(item.root);
     if (hit && item.status === "queued") {
@@ -363,6 +406,10 @@ export class TwigSelectorState {
     // A level change can make a finished item's result too shallow: queue it
     // again (or mark it done if a deep-enough result already exists).
     for (const item of this.items) {
+      if (item.split.status === "done" || item.split.status === "queued")
+        item.split.status = this.cachedSplit(item.root, item)
+          ? "done"
+          : "queued";
       if (item.status !== "done" && item.status !== "queued") continue;
       const hit = this.cached(item.root);
       item.status = hit ? "done" : "queued";
@@ -384,9 +431,12 @@ export class TwigSelectorState {
       // Already computed in this browser at this level or deeper: show it as
       // done rather than queueing work Run would skip anyway.
       const hit = this.cached(root);
+      const split: SplitItem = {
+        status: this.cachedSplit(root) ? "done" : "queued",
+      };
       const item: QueueItem = hit
-        ? { root, status: "done", resultName: hit.name }
-        : { root, status: "queued" };
+        ? { root, split, status: "done", resultName: hit.name }
+        : { root, split, status: "queued" };
       this.items.push(item);
       this.measure(item);
       added++;
@@ -396,15 +446,14 @@ export class TwigSelectorState {
   }
 
   remove(root: string) {
-    if (this.items.find((i) => i.root === root)?.status === "running") return;
+    const item = this.items.find((i) => i.root === root);
+    if (item !== undefined && this.isBusy(item)) return;
     this.items = this.items.filter((i) => i.root !== root);
     this.changed.dispatch();
   }
 
   clearFinished() {
-    this.items = this.items.filter(
-      (i) => i.status === "queued" || i.status === "running",
-    );
+    this.items = this.items.filter((i) => this.isPending(i) || this.isBusy(i));
     this.changed.dispatch();
   }
 
@@ -479,6 +528,329 @@ export class TwigSelectorState {
     this.abort?.abort();
   }
 
+  get wantsMerge() {
+    return this.settings.models !== "split";
+  }
+  get wantsSplit() {
+    return this.settings.models !== "merge";
+  }
+
+  /** Is a run with the models now chosen still to do this neuron? */
+  isPending(item: QueueItem) {
+    return (
+      (this.wantsMerge && item.status === "queued") ||
+      (this.wantsSplit && item.split.status === "queued")
+    );
+  }
+  isBusy(item: QueueItem) {
+    return item.status === "running" || item.split.status === "running";
+  }
+
+  /** The scan a split run of this neuron makes, and what that costs. */
+  splitPlanFor(item?: QueueItem): SplitScan & { minutes: number } {
+    const st = this.settings;
+    return splitPlan(
+      {
+        nodes: st.splitNodes,
+        cutsPerWindow: st.splitCuts,
+        tiles: st.splitTiles,
+        tiledNodes: st.splitTiledNodes,
+        sites: SPLIT_DEFAULTS.sites,
+      },
+      item?.size?.l2,
+      this.gpuKnown ?? true,
+      st.auto,
+    );
+  }
+
+  /** The newest split result that covers what a run would now scan. */
+  cachedSplit(root: string, item?: QueueItem) {
+    const st = this.settings;
+    const plan = this.splitPlanFor(item);
+    return this.layer.localSplitResults
+      .forRoot(root, this.dataset()?.datastack)
+      .find((r) => splitSatisfies(r, plan, st.splitModelUrl, st.gpuPrecision));
+  }
+
+  /** A split result to open: the matching one, else any, else so far. */
+  splitToOpen(item: QueueItem) {
+    return (
+      this.cachedSplit(item.root, item) ??
+      this.layer.localSplitResults.forRoot(
+        item.root,
+        this.dataset()?.datastack,
+        true,
+      )[0]
+    );
+  }
+
+  /** Show these neurons' split results in the Twig Splitter tab. */
+  openSplits(items: QueueItem[]) {
+    const names = items
+      .map((i) => this.splitToOpen(i)?.name)
+      .filter((n): n is string => n !== undefined);
+    if (names.length === 0) return;
+    const store = this.layer.localSplitResults;
+    store.pendingOpen = names;
+    store.changed.dispatch();
+    this.showTab("twigSplitter");
+  }
+
+  /** The merge model on this neuron. */
+  private async runMerge(
+    item: QueueItem,
+    dataset: TwigDataset,
+    graph: GraphAccess,
+    signal: AbortSignal,
+    force: boolean,
+  ) {
+    if (item.status === "running" || item.status === "done") {
+      if (!force || item.status === "running") return;
+    }
+    if (item.status !== "queued" && !force) return;
+    // This neuron's options: from its size (auto), else the fields.
+    let plan: RunPlan;
+    try {
+      // Always run on the neuron as it is NOW.
+      await this.updateRoot(item);
+      // Dropped as a duplicate of another queued neuron.
+      if (!this.items.includes(item)) return;
+      if (this.settings.auto) {
+        const ds = this.dataset()!;
+        item.size ??= await neuronSize(
+          graph,
+          item.root,
+          ds.supervoxelResolution,
+        );
+        const gpu = await this.willUseGpu();
+        this.gpuKnown = gpu;
+        plan = autoPlan(item.size, gpu);
+      } else {
+        plan = this.planFor(item)!;
+      }
+    } catch (e) {
+      item.status = "failed";
+      item.error = `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
+      item.errorDetail = errorText(e);
+      logEvent("error", `root ${item.root}: sizing failed`, e);
+      this.changed.dispatch();
+      return;
+    }
+    const cached = this.cached(item.root, plan);
+    if (cached && !force) {
+      item.status = "done";
+      item.resultName = cached.name;
+      return;
+    }
+    item.status = "running";
+    item.error = undefined;
+    item.progress = {
+      phase: "starting",
+      done: 0,
+      total: 0,
+      patches: 0,
+      found: 0,
+    };
+    this.changed.dispatch();
+    try {
+      const st = this.settings;
+      const key = `${st.modelUrl}|${st.backend}|${st.gpuPrecision}`;
+      if (this.model?.key !== key) {
+        await this.model?.model.release();
+        this.model = undefined;
+        const model = await MergeModel.create(
+          st.modelUrl,
+          st.backend,
+          (msg) => {
+            item.progress = { ...item.progress!, phase: msg };
+            this.changed.dispatch();
+          },
+          undefined,
+          st.gpuPrecision === "f16" ? { precision: F16_STORAGE } : {},
+        );
+        this.model = { key, model };
+      }
+      const ctx = this.context(dataset);
+      const result = await runTwigCapture(
+        item.root,
+        graph,
+        ctx,
+        this.model.model,
+        {
+          level: st.level,
+          chainThreshold: st.chainThreshold,
+          maxRegions: plan.maxRegions,
+          maxSites: plan.maxSites,
+          maxCandidateL2: plan.maxCandidateL2,
+          contactGap: st.contactGap,
+          earlyStopP: st.earlyStop ? EARLY_STOP_P : undefined,
+          modelUrl: st.modelUrl,
+          onPartial: (partial) => {
+            this.layer.localTwigResults.setPartial(partial);
+          },
+        },
+        (p) => {
+          item.progress = p;
+          this.changed.dispatch();
+        },
+        signal,
+      );
+      // Synapses on each partner, for the "N syn" tag and the synapse
+      // sort. Best effort: a result without them is still a result.
+      const server = this.caveServer();
+      if (server !== undefined && result.candidates.length > 0) {
+        item.progress = { ...item.progress!, phase: "counting synapses" };
+        this.changed.dispatch();
+        try {
+          await addSynapseCounts(
+            result,
+            new DecisionStore(server, dataset.datastack),
+            dataset.synapseTable,
+            signal,
+          );
+        } catch (e) {
+          if ((e as any)?.name === "AbortError") throw e;
+          logEvent("warn", `root ${item.root}: synapse counts failed`, e);
+        }
+      }
+      item.status = "done";
+      item.resultName = result.name;
+      this.layer.localTwigResults.add(result, false);
+    } catch (e) {
+      // What was found before a stop or a failure stays reviewable,
+      // marked stopped so it never passes for a finished result.
+      const sofar = this.partial(item.root);
+      if (sofar !== undefined) {
+        this.layer.localTwigResults.setPartial({ ...sofar, stopped: true });
+      }
+      if ((e as any)?.name === "AbortError") {
+        item.status = "cancelled";
+      } else {
+        item.status = "failed";
+        item.error = String((e as any)?.message ?? e);
+        item.errorDetail = errorText(e);
+        logEvent("error", `root ${item.root} failed`, e);
+      }
+    }
+    this.changed.dispatch();
+  }
+
+  /** The split model on this neuron. Only reads: no edit is ever sent. */
+  private async runSplit(
+    item: QueueItem,
+    dataset: TwigDataset,
+    graph: GraphAccess,
+    signal: AbortSignal,
+    force: boolean,
+  ) {
+    const split = item.split;
+    if (split.status !== "queued") return;
+    const st = this.settings;
+    try {
+      this.gpuKnown = await this.willUseGpu();
+      await this.updateRoot(item);
+      if (!this.items.includes(item)) return;
+      item.size ??= await neuronSize(
+        graph,
+        item.root,
+        dataset.supervoxelResolution,
+      );
+    } catch (e) {
+      split.status = "failed";
+      split.error = `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
+      split.errorDetail = errorText(e);
+      logEvent("error", `root ${item.root}: sizing failed (split)`, e);
+      this.changed.dispatch();
+      return;
+    }
+    const plan = this.splitPlanFor(item);
+    if (!force && this.cachedSplit(item.root, item)) {
+      split.status = "done";
+      this.changed.dispatch();
+      return;
+    }
+    split.status = "running";
+    split.error = undefined;
+    const progress = (p: Progress) => {
+      split.progress = p;
+      this.changed.dispatch();
+    };
+    const starting: Progress = {
+      phase: "split: starting",
+      done: 0,
+      total: 0,
+      patches: 0,
+      found: 0,
+    };
+    progress(starting);
+    let last: string | undefined;
+    const store = this.layer.localSplitResults;
+    try {
+      if (!st.splitModelUrl)
+        throw new Error(
+          "no split model is served yet: paste its URL in the settings",
+        );
+      const key = `${st.splitModelUrl}|${st.backend}|${st.gpuPrecision}`;
+      if (this.splitModel?.key !== key) {
+        await this.splitModel?.model.release();
+        this.splitModel = undefined;
+        const say = (msg: string) => progress({ ...starting, phase: msg });
+        const files = await loadSplitModelFiles(st.splitModelUrl, say);
+        const model = await MergeModel.create(
+          st.splitModelUrl,
+          st.backend,
+          say,
+          undefined,
+          st.gpuPrecision === "f16" ? { precision: F16_STORAGE } : {},
+        );
+        this.splitModel = { key, model, files };
+      }
+      signal.throwIfAborted();
+      const result = await runTwigSplitter(
+        item.root,
+        graph,
+        this.context(dataset),
+        this.splitModel.model,
+        this.splitModel.files,
+        {
+          ...plan,
+          modelUrl: st.splitModelUrl,
+          requestedRoot: item.updatedFrom,
+          onPartial: (partial) => {
+            last = partial.name;
+            store.setPartial(partial);
+          },
+        },
+        progress,
+        signal,
+      );
+      store.add(result);
+      split.status = "done";
+    } catch (e) {
+      const sofar = last === undefined ? undefined : store.get(last);
+      if (sofar !== undefined) store.setPartial({ ...sofar, stopped: true });
+      if ((e as any)?.name === "AbortError") {
+        split.status = "cancelled";
+      } else {
+        split.status = "failed";
+        split.error = String((e as any)?.message ?? e);
+        split.errorDetail = errorText(e);
+        logEvent("error", `root ${item.root} failed (split)`, e);
+      }
+    }
+    this.changed.dispatch();
+  }
+
+  /** The dataset's readers and caches, shared by merge and split runs. */
+  private context(dataset: TwigDataset): DatasetContext {
+    let ctx = contexts.get(dataset.key);
+    if (!ctx) {
+      ctx = new DatasetContext(dataset);
+      contexts.set(dataset.key, ctx);
+    }
+    return ctx;
+  }
+
   /** Run every queued item; `force` re-runs roots that already have a result. */
   async run(force = false) {
     if (this.running) return;
@@ -505,139 +877,10 @@ export class TwigSelectorState {
         if (item === undefined) break;
         visited.add(item);
         if (signal.aborted) break;
-        if (item.status === "running" || item.status === "done") {
-          if (!force || item.status === "running") continue;
-        }
-        if (item.status !== "queued" && !force) continue;
-        // This neuron's options: from its size (auto), else the fields.
-        let plan: RunPlan;
-        try {
-          // Always run on the neuron as it is NOW.
-          await this.updateRoot(item);
-          // Dropped as a duplicate of another queued neuron.
-          if (!this.items.includes(item)) continue;
-          if (this.settings.auto) {
-            const ds = this.dataset()!;
-            item.size ??= await neuronSize(
-              graph,
-              item.root,
-              ds.supervoxelResolution,
-            );
-            const gpu = await this.willUseGpu();
-            this.gpuKnown = gpu;
-            plan = autoPlan(item.size, gpu);
-          } else {
-            plan = this.planFor(item)!;
-          }
-        } catch (e) {
-          item.status = "failed";
-          item.error = `could not measure the neuron: ${String((e as any)?.message ?? e)}`;
-          item.errorDetail = errorText(e);
-          logEvent("error", `root ${item.root}: sizing failed`, e);
-          this.changed.dispatch();
-          continue;
-        }
-        const cached = this.cached(item.root, plan);
-        if (cached && !force) {
-          item.status = "done";
-          item.resultName = cached.name;
-          continue;
-        }
-        item.status = "running";
-        item.error = undefined;
-        item.progress = {
-          phase: "starting",
-          done: 0,
-          total: 0,
-          patches: 0,
-          found: 0,
-        };
-        this.changed.dispatch();
-        try {
-          const st = this.settings;
-          const key = `${st.modelUrl}|${st.backend}|${st.gpuPrecision}`;
-          if (this.model?.key !== key) {
-            await this.model?.model.release();
-            this.model = undefined;
-            const model = await MergeModel.create(
-              st.modelUrl,
-              st.backend,
-              (msg) => {
-                item.progress = { ...item.progress!, phase: msg };
-                this.changed.dispatch();
-              },
-              undefined,
-              st.gpuPrecision === "f16" ? { precision: F16_STORAGE } : {},
-            );
-            this.model = { key, model };
-          }
-          let ctx = contexts.get(dataset.key);
-          if (!ctx) {
-            ctx = new DatasetContext(dataset);
-            contexts.set(dataset.key, ctx);
-          }
-          const result = await runTwigCapture(
-            item.root,
-            graph,
-            ctx,
-            this.model.model,
-            {
-              level: st.level,
-              chainThreshold: st.chainThreshold,
-              maxRegions: plan.maxRegions,
-              maxSites: plan.maxSites,
-              maxCandidateL2: plan.maxCandidateL2,
-              contactGap: st.contactGap,
-              earlyStopP: st.earlyStop ? EARLY_STOP_P : undefined,
-              modelUrl: st.modelUrl,
-              onPartial: (partial) => {
-                this.layer.localTwigResults.setPartial(partial);
-              },
-            },
-            (p) => {
-              item.progress = p;
-              this.changed.dispatch();
-            },
-            signal,
-          );
-          // Synapses on each partner, for the "N syn" tag and the synapse
-          // sort. Best effort: a result without them is still a result.
-          const server = this.caveServer();
-          if (server !== undefined && result.candidates.length > 0) {
-            item.progress = { ...item.progress!, phase: "counting synapses" };
-            this.changed.dispatch();
-            try {
-              await addSynapseCounts(
-                result,
-                new DecisionStore(server, dataset.datastack),
-                dataset.synapseTable,
-                signal,
-              );
-            } catch (e) {
-              if ((e as any)?.name === "AbortError") throw e;
-              logEvent("warn", `root ${item.root}: synapse counts failed`, e);
-            }
-          }
-          item.status = "done";
-          item.resultName = result.name;
-          this.layer.localTwigResults.add(result, false);
-        } catch (e) {
-          // What was found before a stop or a failure stays reviewable,
-          // marked stopped so it never passes for a finished result.
-          const sofar = this.partial(item.root);
-          if (sofar !== undefined) {
-            this.layer.localTwigResults.setPartial({ ...sofar, stopped: true });
-          }
-          if ((e as any)?.name === "AbortError") {
-            item.status = "cancelled";
-          } else {
-            item.status = "failed";
-            item.error = String((e as any)?.message ?? e);
-            item.errorDetail = errorText(e);
-            logEvent("error", `root ${item.root} failed`, e);
-          }
-        }
-        this.changed.dispatch();
+        if (this.wantsMerge)
+          await this.runMerge(item, dataset, graph, signal, force);
+        if (this.wantsSplit && !signal.aborted && this.items.includes(item))
+          await this.runSplit(item, dataset, graph, signal, force);
       }
     } finally {
       this.running = false;
@@ -671,14 +914,25 @@ export class TwigSelectorState {
     }
     const added = this.add(wanted);
     this.showSelectorTab();
-    const allCached = wanted.every((r) => this.cached(r) !== undefined);
+    const allCached = wanted.every((r) => {
+      const item = this.items.find((i) => i.root === r);
+      return this.wantsSplit && item !== undefined
+        ? !this.isPending(item)
+        : this.cached(r) !== undefined;
+    });
+    const what = { merge: "merge", split: "split", both: "merge and split" }[
+      this.settings.models
+    ];
     const who = wanted.length === 1 ? wanted[0] : `${wanted.length} neurons`;
     StatusMessage.showTemporaryMessage(
       `Twig Capture: ${who} ` +
         (allCached
-          ? "already predicted in this browser: Open in Twig Capture."
+          ? "already predicted in this browser: " +
+            (this.wantsSplit
+              ? "open the results from its row."
+              : "Open in Twig Capture.")
           : added
-            ? `queued for merge prediction${this.isRunning ? " (running)" : ""}.`
+            ? `queued for ${what} prediction${this.isRunning ? " (running)" : ""}.`
             : "already listed."),
       4000,
     );
@@ -715,12 +969,15 @@ export class TwigSelectorState {
   }
 
   private showCaptureTab() {
-    // The side panel owns which tab is shown: pick the panel that holds Twig
-    // Capture (the selected-layer panel unless it was pinned elsewhere).
+    this.showTab("twigCapture");
+  }
+
+  private showTab(name: string) {
+    // The side panel owns which tab is shown: pick the panel that holds the
+    // tab (the selected-layer panel unless it was pinned elsewhere).
     const panels = this.layer.panels.panels;
-    const panel =
-      panels.find((p) => p.tabs.includes("twigCapture")) ?? panels[0];
-    panel.selectedTab.value = "twigCapture";
+    const panel = panels.find((p) => p.tabs.includes(name)) ?? panels[0];
+    panel.selectedTab.value = name;
   }
 
   /** The suggestions so far of a root's run in progress, if any. */
@@ -751,6 +1008,8 @@ export class TwigSelectorTab extends Tab {
   private runButton = document.createElement("button");
   private rerunButton = document.createElement("button");
   private togetherButton = document.createElement("button");
+  private splitsButton = document.createElement("button");
+  private splitNote = document.createElement("div");
 
   constructor(public layer: SegmentationUserLayer) {
     super();
@@ -806,6 +1065,7 @@ export class TwigSelectorTab extends Tab {
     addRow.appendChild(addButton);
     element.appendChild(addRow);
 
+    element.appendChild(this.makeModelChoice());
     element.appendChild(this.makeSettings());
 
     // Run controls.
@@ -823,7 +1083,10 @@ export class TwigSelectorTab extends Tab {
       "Recompute every listed object, replacing the results cached in this browser.";
     this.rerunButton.addEventListener("click", () => {
       for (const i of state.items)
-        if (i.status !== "running") i.status = "queued";
+        if (!state.isBusy(i)) {
+          if (state.wantsMerge) i.status = "queued";
+          if (state.wantsSplit) i.split.status = "queued";
+        }
       void state.run(true);
     });
     runRow.appendChild(this.rerunButton);
@@ -842,6 +1105,14 @@ export class TwigSelectorTab extends Tab {
       ),
     );
     runRow.appendChild(this.togetherButton);
+    this.splitsButton.classList.add("neuroglancer-twig-capture-merge");
+    this.splitsButton.title =
+      "Open the ticked neurons' split suggestions in Twig Splitter. Its run " +
+      "menu switches between the neurons.";
+    this.splitsButton.addEventListener("click", () =>
+      state.openSplits(state.items.filter((i) => state.ticked.has(i.root))),
+    );
+    runRow.appendChild(this.splitsButton);
     const diag = document.createElement("button");
     diag.classList.add("neuroglancer-twig-capture-merge");
     diag.textContent = "Copy diagnostics";
@@ -860,6 +1131,9 @@ export class TwigSelectorTab extends Tab {
     this.registerDisposer(
       layer.localTwigResults.changed.add(() => this.render()),
     );
+    this.registerDisposer(
+      layer.localSplitResults.changed.add(() => this.render()),
+    );
     void webgpuAvailable().then((gpu) => {
       this.gpu = gpu;
       if (!this.wasDisposed) this.render();
@@ -874,11 +1148,17 @@ export class TwigSelectorTab extends Tab {
     const ds = state.dataset();
     const report = await buildReport({
       title,
-      error: item?.errorDetail ?? item?.error,
+      error: [
+        item?.errorDetail ?? item?.error,
+        item?.split.errorDetail ?? item?.split.error,
+      ]
+        .filter((e) => e !== undefined)
+        .join("\n\n"),
       run: {
         dataset: ds?.datastack,
         root: item?.root,
         progress: item?.progress,
+        splitProgress: item?.split.progress,
         backendUsed: state.backendUsed,
         settings: state.settings,
         queue: state.items.map((i) => `${i.root}:${i.status}`),
@@ -890,6 +1170,124 @@ export class TwigSelectorTab extends Tab {
         5000,
       );
     }
+  }
+
+  /** Merge, split or both, remembered in this browser. */
+  private makeModelChoice() {
+    const state = this.layer.twigSelector;
+    const st = state.settings;
+    const box = document.createElement("div");
+    const row = document.createElement("div");
+    row.classList.add("neuroglancer-twig-capture-filters");
+    const splitOnly = document.createElement("span");
+    const field = (parent: HTMLElement, label: string, title: string) => {
+      const wrap = document.createElement("label");
+      wrap.title = title;
+      wrap.appendChild(document.createTextNode(label + " "));
+      parent.appendChild(wrap);
+      return wrap;
+    };
+    const select = document.createElement("select");
+    for (const [v, label] of [
+      ["merge", "Merge"],
+      ["split", "Split"],
+      ["both", "Both"],
+    ] as const) {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = label;
+      select.appendChild(o);
+    }
+    select.value = st.models;
+    const show = () => {
+      splitOnly.style.display = state.wantsSplit ? "" : "none";
+      this.splitNote.style.display = state.wantsSplit ? "" : "none";
+    };
+    select.addEventListener("change", () => {
+      st.models = select.value as RunModels;
+      show();
+      state.saveSettings();
+    });
+    field(
+      row,
+      "models",
+      "Merge suggests pieces to add and opens in Twig Capture. Split " +
+        "suggests where two cells may be wrongly joined and opens in Twig " +
+        "Splitter.",
+    ).appendChild(select);
+    const number = (
+      label: string,
+      title: string,
+      key: "splitNodes" | "splitCuts" | "splitTiles" | "splitTiledNodes",
+      min: number,
+      max: number,
+    ) => {
+      const el = document.createElement("input");
+      el.type = "number";
+      el.min = String(min);
+      el.max = String(max);
+      el.value = String(st[key]);
+      el.style.width = "4em";
+      el.addEventListener("change", () => {
+        const v = Math.round(Number(el.value));
+        if (el.value !== "" && v >= min && v <= max) st[key] = v;
+        el.value = String(st[key]);
+        state.saveSettings();
+      });
+      field(splitOnly, label, title).appendChild(el);
+    };
+    number(
+      "nodes",
+      "Places scanned in each neuron, most suspicious first. Each one takes " +
+        "a few seconds on a GPU.",
+      "splitNodes",
+      1,
+      500,
+    );
+    number(
+      "cuts/window",
+      "Candidate cuts the model scores in each window.",
+      "splitCuts",
+      1,
+      50,
+    );
+    number(
+      "tiles",
+      "Extra windows over the rest of a place's chunk. 0 scans one window " +
+        "at each place.",
+      "splitTiles",
+      0,
+      30,
+    );
+    number(
+      "tiled nodes",
+      "How many of the first places get the extra windows.",
+      "splitTiledNodes",
+      0,
+      500,
+    );
+    const url = document.createElement("input");
+    url.type = "text";
+    url.size = 28;
+    url.value = st.splitModelUrl;
+    url.addEventListener("change", () => {
+      st.splitModelUrl = url.value.trim() || DEFAULT_SPLIT_MODEL_URL;
+      url.value = st.splitModelUrl;
+      state.saveSettings();
+    });
+    field(
+      splitOnly,
+      "split model",
+      "URL of the split model's ONNX file. The files stage_a.json and " +
+        "fusion.json are read from the same folder.",
+    ).appendChild(url);
+    row.appendChild(splitOnly);
+    box.appendChild(row);
+    this.splitNote.classList.add("neuroglancer-twig-capture-hint");
+    this.splitNote.textContent = SPLIT_EXPERIMENTAL;
+    box.appendChild(this.splitNote);
+    show();
+    return box;
   }
 
   private makeSettings() {
@@ -1153,6 +1551,36 @@ export class TwigSelectorTab extends Tab {
     return row;
   }
 
+  /** The split run's state on a neuron's row. */
+  private splitStatus(item: QueueItem) {
+    const state = this.layer.twigSelector;
+    const tag = document.createElement("span");
+    tag.classList.add("neuroglancer-twig-capture-tag");
+    const p = item.split.progress;
+    const result = state.splitToOpen(item);
+    if (item.split.status === "running" && p) {
+      tag.textContent =
+        `${p.phase}${p.total ? ` ${p.done}/${p.total}` : ""} · ${p.patches} patches · ${p.found} at p > 0.5` +
+        (p.msPerPatch ? ` · model ${p.msPerPatch} ms/patch` : "");
+    } else if (item.split.status === "failed") {
+      tag.classList.add("neuroglancer-twig-capture-tag-warn");
+      tag.textContent = "split failed";
+      tag.title = item.split.error ?? "";
+    } else if (result !== undefined) {
+      const counts = result.counts as Record<string, number> | undefined;
+      const bad = counts?.windows_failed ?? 0;
+      tag.textContent =
+        `${result.sites.length} split site(s)` +
+        (result.stopped ? " · stopped" : "") +
+        (bad ? ` · ${bad} of ${counts?.windows} windows failed` : "");
+      if (bad) tag.classList.add("neuroglancer-twig-capture-tag-warn");
+      tag.title = `${result.name}\n${result.timestamp}`;
+    } else {
+      tag.textContent = `split ${item.split.status}`;
+    }
+    return tag;
+  }
+
   private render() {
     const state = this.layer.twigSelector;
     const ds = state.dataset();
@@ -1168,7 +1596,7 @@ export class TwigSelectorTab extends Tab {
       note.textContent = ds.note;
       this.header.appendChild(note);
     }
-    const queued = state.items.filter((i) => i.status === "queued").length;
+    const queued = state.items.filter((i) => state.isPending(i)).length;
     this.runButton.textContent = state.isRunning
       ? "Stop"
       : `Run${queued ? ` (${queued})` : ""}`;
@@ -1178,10 +1606,20 @@ export class TwigSelectorTab extends Tab {
     const withResult = state.items.filter(
       (i) => state.cached(i.root) ?? state.cachedAnyLevel(i.root),
     );
+    const withSplit = state.items.filter(
+      (i) => state.wantsSplit && state.splitToOpen(i) !== undefined,
+    );
+    const tickable = state.items.filter(
+      (i) => withResult.includes(i) || withSplit.includes(i),
+    );
     for (const r of [...state.ticked]) {
-      if (!withResult.some((i) => i.root === r)) state.ticked.delete(r);
+      if (!tickable.some((i) => i.root === r)) state.ticked.delete(r);
     }
-    const nTicked = state.ticked.size;
+    const nSplits = withSplit.filter((i) => state.ticked.has(i.root)).length;
+    this.splitsButton.textContent = `Open ticked splits (${nSplits})`;
+    this.splitsButton.disabled = nSplits < 2;
+    this.splitsButton.style.display = withSplit.length >= 2 ? "" : "none";
+    const nTicked = withResult.filter((i) => state.ticked.has(i.root)).length;
     this.togetherButton.textContent = `Open ticked together (${nTicked})`;
     this.togetherButton.disabled = nTicked < 2;
     this.togetherButton.style.display = withResult.length >= 2 ? "" : "none";
@@ -1191,8 +1629,8 @@ export class TwigSelectorTab extends Tab {
       const hint = document.createElement("div");
       hint.classList.add("neuroglancer-twig-capture-hint");
       hint.textContent =
-        "Add objects to suggest merges for. Results open in the Twig Capture " +
-        "tab and are kept in this browser.";
+        `Add objects to suggest ${state.wantsSplit ? "merges or splits" : "merges"} for. Results open in the ` +
+        `Twig Capture ${state.wantsSplit ? "or Twig Splitter " : ""}tab and are kept in this browser.`;
       this.list.appendChild(hint);
     }
     for (const item of state.items) {
@@ -1200,11 +1638,13 @@ export class TwigSelectorTab extends Tab {
       row.classList.add("neuroglancer-twig-capture-row");
       const main = document.createElement("div");
       main.classList.add("neuroglancer-twig-capture-main");
-      if (state.cached(item.root) ?? state.cachedAnyLevel(item.root)) {
+      if (tickable.includes(item)) {
         const tick = document.createElement("input");
         tick.type = "checkbox";
         tick.checked = state.ticked.has(item.root);
-        tick.title = 'Include in "Open ticked together"';
+        tick.title = withSplit.includes(item)
+          ? "Include when the ticked neurons are opened."
+          : 'Include in "Open ticked together"';
         tick.addEventListener("change", () => {
           if (tick.checked) state.ticked.add(item.root);
           else state.ticked.delete(item.root);
@@ -1238,7 +1678,8 @@ export class TwigSelectorTab extends Tab {
       } else {
         status.textContent = item.status;
       }
-      main.appendChild(status);
+      if (state.wantsMerge || cached) main.appendChild(status);
+      if (state.wantsSplit) main.appendChild(this.splitStatus(item));
       row.appendChild(main);
       // Regions that failed even after retries (usually the connection):
       // the result is incomplete, and nothing else on the row says so.
@@ -1282,7 +1723,7 @@ export class TwigSelectorTab extends Tab {
       }
       // What this neuron will be run with, once it has been measured.
       const plan = state.planFor(item);
-      if (item.size && plan && item.status !== "done") {
+      if (item.size && plan && item.status !== "done" && state.wantsMerge) {
         const line = document.createElement("div");
         line.classList.add("neuroglancer-twig-capture-hint");
         const capped = item.size.regions > plan.maxRegions;
@@ -1302,8 +1743,39 @@ export class TwigSelectorTab extends Tab {
             : "") + "The time is a rough estimate (dense tissue is slower).";
         row.appendChild(line);
       }
+      if (
+        state.wantsSplit &&
+        item.size &&
+        item.split.status !== "done" &&
+        item.split.status !== "running"
+      ) {
+        const scan = state.splitPlanFor(item);
+        const line = document.createElement("div");
+        line.classList.add("neuroglancer-twig-capture-hint");
+        line.textContent =
+          `split: ${scan.nodes} of ${item.size.l2} L2 scanned · ` +
+          `${scan.cutsPerWindow} cuts/window` +
+          (scan.tiles && scan.tiledNodes
+            ? ` · ${scan.tiles} tiles at ${scan.tiledNodes}`
+            : "") +
+          ` · ~${Math.max(1, Math.round(scan.minutes))} min (${(state.gpuKnown ?? true) ? "GPU" : "CPU"})`;
+        line.title = "The time is a rough estimate.";
+        row.appendChild(line);
+      }
       const actions = document.createElement("div");
       actions.classList.add("neuroglancer-twig-capture-actions");
+      const splitResult = state.wantsSplit
+        ? state.splitToOpen(item)
+        : undefined;
+      if (splitResult !== undefined) {
+        const open = document.createElement("button");
+        open.classList.add("neuroglancer-twig-capture-merge");
+        open.textContent = splitResult.partial
+          ? "Open splits so far"
+          : "Open in Twig Splitter";
+        open.addEventListener("click", () => state.openSplits([item]));
+        actions.appendChild(open);
+      }
       if (cached) {
         const open = document.createElement("button");
         open.classList.add("neuroglancer-twig-capture-merge");
@@ -1323,7 +1795,10 @@ export class TwigSelectorTab extends Tab {
         open.addEventListener("click", () => state.open(item.root));
         actions.appendChild(open);
       }
-      if (item.status === "failed") {
+      if (
+        item.status === "failed" ||
+        (state.wantsSplit && item.split.status === "failed")
+      ) {
         const rep = document.createElement("button");
         rep.classList.add("neuroglancer-twig-capture-merge");
         rep.textContent = "Copy report";
@@ -1336,7 +1811,7 @@ export class TwigSelectorTab extends Tab {
         );
         actions.appendChild(rep);
       }
-      if (item.status !== "running") {
+      if (!state.isBusy(item)) {
         const rm = document.createElement("button");
         rm.classList.add("neuroglancer-twig-capture-merge");
         rm.textContent = "×";
@@ -1349,6 +1824,16 @@ export class TwigSelectorTab extends Tab {
         const err = document.createElement("div");
         err.classList.add("neuroglancer-twig-capture-hint");
         err.textContent = item.error;
+        row.appendChild(err);
+      }
+      if (
+        state.wantsSplit &&
+        item.split.status === "failed" &&
+        item.split.error
+      ) {
+        const err = document.createElement("div");
+        err.classList.add("neuroglancer-twig-capture-hint");
+        err.textContent = item.split.error;
         row.appendChild(err);
       }
       this.list.appendChild(row);

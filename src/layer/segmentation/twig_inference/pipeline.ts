@@ -276,9 +276,10 @@ export async function getLeavesL2(
   return (j.leaf_ids ?? []).map(String);
 }
 
-async function getL2Attributes(
+export async function getL2Attributes(
   g: GraphAccess,
   ids: string[],
+  names: readonly string[] = ["rep_coord_nm", "max_dt_nm", "size_nm3"],
 ): Promise<Record<string, L2Attr>> {
   const app = g.info.app;
   if (!app) throw new Error("graph source has no L2 cache");
@@ -287,7 +288,7 @@ async function getL2Attributes(
     const part = ids.slice(i, i + 2000);
     const j = await json(
       g.fetchGraph(
-        `${app.l2CacheUrl}/table/${app.table}/attributes?int64_as_str=1&attribute_names=rep_coord_nm,max_dt_nm,size_nm3`,
+        `${app.l2CacheUrl}/table/${app.table}/attributes?int64_as_str=1&attribute_names=${names.join(",")}`,
         { method: "POST", body: JSON.stringify({ l2_ids: part }) },
       ),
     );
@@ -358,7 +359,7 @@ async function getRoots(
 }
 
 /** EM cutouts fetched at once per region (was 6). */
-const EM_CONCURRENCY = 12;
+export const EM_CONCURRENCY = 12;
 /** Regions whose supervoxel cutouts are fetched ahead of the one processed. */
 const PREFETCH_REGIONS = 2;
 /**
@@ -380,7 +381,7 @@ function packPatch(em: Uint8Array, x: Float32Array): Uint8Array {
 }
 
 /** The model's floats for a packed patch, as the pipeline always wrote them. */
-function unpackPatch(b: Uint8Array): Float32Array {
+export function unpackPatch(b: Uint8Array): Float32Array {
   const v = PATCH_VOXELS;
   const x = new Float32Array(3 * v);
   for (let k = 0; k < v; ++k) x[k] = (b[k] / 255) * 2 - 1;
@@ -389,9 +390,13 @@ function unpackPatch(b: Uint8Array): Float32Array {
 }
 
 /** How often a run hands Twig Capture its suggestions so far (ms). */
-const PARTIAL_EVERY_MS = 5000;
+export const PARTIAL_EVERY_MS = 5000;
 
-async function pool<T>(items: T[], n: number, f: (t: T) => Promise<void>) {
+export async function pool<T>(
+  items: T[],
+  n: number,
+  f: (t: T) => Promise<void>,
+) {
   let i = 0;
   await Promise.all(
     Array.from({ length: Math.min(n, items.length) }, async () => {
@@ -400,7 +405,7 @@ async function pool<T>(items: T[], n: number, f: (t: T) => Promise<void>) {
   );
 }
 
-function stamp(d: Date) {
+export function stamp(d: Date) {
   const p = (v: number) => String(v).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }

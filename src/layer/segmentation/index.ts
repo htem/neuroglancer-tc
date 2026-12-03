@@ -45,7 +45,10 @@ import {
   TwigCaptureState,
   TwigCaptureTab,
 } from "#src/layer/segmentation/twig_capture_tab.js";
-import { LocalTwigResults } from "#src/layer/segmentation/twig_local_results.js";
+import {
+  LocalSplitResults,
+  LocalTwigResults,
+} from "#src/layer/segmentation/twig_local_results.js";
 import {
   TwigSelectorState,
   TwigSelectorTab,
@@ -650,6 +653,8 @@ export class SegmentationUserLayer extends Base {
   mvbReview = new MvbReviewState();
   /** Twig Capture results computed in this browser (IndexedDB-backed). */
   localTwigResults = new LocalTwigResults();
+  /** Twig Splitter results computed in this browser (IndexedDB-backed). */
+  localSplitResults = new LocalSplitResults();
   /** Twig Selector queue and settings; per browser, never serialised. */
   twigSelector = new TwigSelectorState(this);
   sliceViewRenderScaleHistogram = new RenderScaleHistogram();

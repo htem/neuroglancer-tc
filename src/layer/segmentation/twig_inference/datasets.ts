@@ -42,6 +42,11 @@ export interface TwigDataset {
   emUrl: string;
   emResolution: [number, number, number];
   /**
+   * The chunkedgraph's chunk size, in its own voxels: half the supervoxel
+   * voxel in xy, the same z. For the split run, which works chunk by chunk.
+   */
+  graphChunk: [number, number, number];
+  /**
    * Results catalog (cluster runs, index.json) the Twig Capture tab opens by
    * default: the newest model's results, served beside each viewer as
    * twigcapture_<dataset>/results/ (see deploy/deploy.sh).
@@ -74,12 +79,20 @@ export interface TwigDataset {
 export const DEFAULT_MODEL_URL =
   "https://radagast.hms.harvard.edu/twigcapture_dev/local_fp32c2d.onnx";
 
+/**
+ * The split model: a fused splitter2_hard (ep 10). Its directory also holds
+ * stage_a.json and fusion.json (scripts/build_split_model.sh). Empty until it
+ * is served somewhere: the Twig Selector then asks for a URL.
+ */
+export const DEFAULT_SPLIT_MODEL_URL = "";
+
 export const TWIG_DATASETS: TwigDataset[] = [
   {
     key: "banc",
     label: "BANC",
     datastack: "brain_and_nerve_cord",
     table: "wclee_fly_cns_001",
+    graphChunk: [512, 512, 256],
     catalogUrl: "https://radagast.hms.harvard.edu/twigcapture_banc/results/",
     synapseTable: "synapses_v2",
     supervoxelUrl:
@@ -97,6 +110,7 @@ export const TWIG_DATASETS: TwigDataset[] = [
     label: "Aedes",
     datastack: "wclee_aedes_brain",
     table: "wclee_aedes_brain",
+    graphChunk: [512, 512, 128],
     catalogUrl: "https://radagast.hms.harvard.edu/twigcapture_aedes/results/",
     synapseTable: "synapses_v2",
     supervoxelUrl: "precomputed://gs://fanc-fly_segmentation/wclee_aedes_brain",
@@ -110,6 +124,7 @@ export const TWIG_DATASETS: TwigDataset[] = [
     label: "CRANTb",
     datastack: "kronauer_ant",
     table: "kronauer_ant_x1",
+    graphChunk: [512, 512, 256],
     catalogUrl: "https://radagast.hms.harvard.edu/twigcapture_crantb/results/",
     synapseTable: "synapses_v3",
     supervoxelUrl:
@@ -123,6 +138,7 @@ export const TWIG_DATASETS: TwigDataset[] = [
     label: "FANC",
     datastack: "fanc_production_mar2021",
     table: "mar2021_prod",
+    graphChunk: [512, 512, 128],
     catalogUrl: "https://radagast.hms.harvard.edu/twigcapture_fanc/results/",
     synapseTable: "synapses_nov2022",
     supervoxelUrl: "precomputed://gs://fanc-fly_segmentation/mar2021/ws",

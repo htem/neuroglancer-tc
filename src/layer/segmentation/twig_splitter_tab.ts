@@ -58,6 +58,8 @@ import {
 } from "#src/layer/segmentation/twig_focus.js";
 import { datasetForUrls } from "#src/layer/segmentation/twig_inference/datasets.js";
 import { flyToNm, sourceUrls } from "#src/layer/segmentation/twig_layer.js";
+import type { LocalSplitJson } from "#src/layer/segmentation/twig_local_results.js";
+import { LOCAL_RESULT_PREFIX } from "#src/layer/segmentation/twig_local_results.js";
 import { SPLIT_VERDICT_LABELS } from "#src/layer/segmentation/twig_splitter_decisions.js";
 import type {
   SplitCatalogEntry,
@@ -70,6 +72,7 @@ import {
   filterAndSortSites,
   newestByRoot,
   parseSplitResult,
+  parseSplitResultObject,
   smallerSideText,
   splitCatalogEntries,
 } from "#src/layer/segmentation/twig_splitter_result.js";
@@ -205,6 +208,8 @@ export class TwigSplitterTab extends Tab {
   /** Bumped per file open; an older fetch that returns late is dropped. */
   private fileLoad = 0;
   private page = 0;
+  /** Results of this browser opened together, for the run select. */
+  private localNames: string[] = [];
 
   private catalogStatus = document.createElement("span");
   private rootInput = document.createElement("input");
@@ -288,8 +293,52 @@ export class TwigSplitterTab extends Tab {
     if (kept !== undefined && kept.name === this.state.file) {
       this.result = kept;
       this.afterOpen(kept);
+      this.syncRunSelect();
     }
+    const local = layer.localSplitResults;
+    this.registerDisposer(local.changed.add(() => this.takeLocal()));
+    this.takeLocal();
+    const want = this.state.file;
+    if (
+      this.result === undefined &&
+      this.localNames.length === 0 &&
+      want.startsWith(LOCAL_RESULT_PREFIX)
+    )
+      void this.openFile(want);
     this.render();
+  }
+
+  /** Open what the Twig Selector asked for, if it did. */
+  private takeLocal() {
+    const store = this.layer.localSplitResults;
+    const names = store.pendingOpen;
+    if (names === undefined || names.length === 0) return;
+    store.pendingOpen = undefined;
+    this.localNames = names;
+    void this.openFile(names[0]);
+  }
+
+  /**
+   * Show a result made in this browser. Its file is in IndexedDB, so a link
+   * that names one opens only where it was made.
+   */
+  private async openLocal(name: string) {
+    const load = ++this.fileLoad;
+    if (name !== this.result?.name) this.session.clearPrefill();
+    await this.layer.localSplitResults.ready;
+    if (load !== this.fileLoad || this.wasDisposed) return;
+    const found: LocalSplitJson | undefined =
+      this.layer.localSplitResults.get(name);
+    if (found === undefined) {
+      this.message(
+        `"${name}" was made in another browser and is not stored here.`,
+        6000,
+      );
+      return;
+    }
+    if (!this.localNames.includes(name)) this.localNames = [name];
+    this.openResult(parseSplitResultObject(name, found));
+    this.syncRunSelect();
   }
 
   // ---- small pieces ----------------------------------------------------------
@@ -357,7 +406,11 @@ export class TwigSplitterTab extends Tab {
     if (this.publishing) return;
     this.syncFilterControls();
     const want = this.state.file;
-    if (want && want !== this.result?.name && this.catalogUrl) {
+    if (
+      want &&
+      want !== this.result?.name &&
+      (this.catalogUrl || want.startsWith(LOCAL_RESULT_PREFIX))
+    ) {
       void this.openFile(want);
     }
     this.scheduleRender();
@@ -554,6 +607,10 @@ export class TwigSplitterTab extends Tab {
   private syncRunSelect() {
     removeChildren(this.runSelect);
     const result = this.result;
+    if (result?.name.startsWith(LOCAL_RESULT_PREFIX)) {
+      this.listLocalRuns(result.name);
+      return;
+    }
     const runs =
       result?.root_id === undefined
         ? []
@@ -575,10 +632,31 @@ export class TwigSplitterTab extends Tab {
     if (result !== undefined) this.runSelect.value = result.name;
   }
 
+  /** The run select, for results of this browser opened together. */
+  private listLocalRuns(current: string) {
+    for (const name of this.localNames) {
+      const r = this.layer.localSplitResults.get(name);
+      if (r === undefined) continue;
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent =
+        `${r.root_id}  (${r.sites.length})` +
+        (r.stopped ? " stopped" : r.partial ? " running" : "");
+      option.title = name;
+      this.runSelect.appendChild(option);
+    }
+    this.runSelect.style.display = this.localNames.length > 1 ? "" : "none";
+    this.runSelect.value = current;
+  }
+
   // ---- opening a result ------------------------------------------------------
 
   /** ONE request: the file. Only names of the split kind are fetched. */
   private async openFile(name: string) {
+    if (name.startsWith(LOCAL_RESULT_PREFIX)) {
+      await this.openLocal(name);
+      return;
+    }
     if (
       !SPLIT_RESULT_FILE_PATTERN.test(name) &&
       !this.catalog.some((e) => e.file === name)

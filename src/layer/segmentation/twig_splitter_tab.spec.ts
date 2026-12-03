@@ -9,6 +9,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
+import { scrubNonFinite } from "#src/layer/segmentation/twig_catalog.js";
+import { LocalSplitResults } from "#src/layer/segmentation/twig_local_results.js";
 import type { SplitDecision } from "#src/layer/segmentation/twig_splitter_decisions.js";
 import {
   SPLIT_FIXTURE_INDEX_TEXT,
@@ -85,6 +87,7 @@ function setup(options: { refusal?: string; state?: object } = {}) {
     ],
     twigSplitter: state,
     twigSplitterSession: session,
+    localSplitResults: new LocalSplitResults(),
     manager: {
       root: {
         coordinateSpace: {
@@ -731,5 +734,54 @@ describe("TwigSplitterTab", () => {
     );
     expect(submits).toEqual([]);
     t.tab.dispose();
+  });
+
+  describe("results made in this browser", () => {
+    const local = (root: string, stamp: string) => ({
+      ...JSON.parse(scrubNonFinite(SPLIT_FIXTURE_TEXT)),
+      name: `browser_split_${root}_${stamp}.json`,
+      root_id: root,
+    });
+
+    it("opens what the Twig Selector asked for, and lists them together", async () => {
+      const { layer, session, tab, state } = setup();
+      const a = local("720575941637445053", "20261202_100000");
+      const b = local("720575941485361523", "20261202_100100");
+      const store = layer.localSplitResults;
+      store.add(a);
+      store.add(b);
+      store.pendingOpen = [b.name, a.name];
+      store.changed.dispatch();
+      await tick();
+      await tick();
+      expect(store.pendingOpen).toBeUndefined();
+      expect(session.opened?.name).toBe(b.name);
+      expect(session.opened?.dataset).toBe("brain_and_nerve_cord");
+      expect(state.file).toBe(b.name);
+      const select = Array.from(tab.element.querySelectorAll("select")).find(
+        (s) => Array.from(s.options).some((o) => o.value === a.name),
+      )!;
+      expect(Array.from(select.options).map((o) => o.value)).toEqual([
+        b.name,
+        a.name,
+      ]);
+      session.clearPrefill.mockClear();
+      select.value = a.name;
+      select.dispatchEvent(new Event("change"));
+      // The old file's armed site goes before anything else happens.
+      expect(session.clearPrefill).toHaveBeenCalled();
+      await tick();
+      expect(session.opened?.name).toBe(a.name);
+    });
+
+    it("never fetches one that a link names but this browser lacks", async () => {
+      const name = "browser_split_720575941637445053_20261202_100000.json";
+      const { session } = setup({ state: { file: name } });
+      await tick();
+      await tick();
+      expect(session.opened).toBeUndefined();
+      for (const [url] of vi.mocked(fetch).mock.calls)
+        expect(String(url)).not.toContain("browser_split");
+    });
   });
 });

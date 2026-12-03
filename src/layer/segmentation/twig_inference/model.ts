@@ -255,10 +255,14 @@ export class MergeModel {
 
   /** p(merge) for each patch ([3, 18, 128, 128] float32 each). */
   async scorePatches(patches: Float32Array[]): Promise<Float32Array> {
-    const n = patches.length;
-    if (this.gpu) return probs(await this.gpu.logitsFor(patches), n);
-    if (this.worker) return probs(await this.worker.logits(patches), n);
-    return probs(await ortLogits(this.ort, this.session, patches), n);
+    return probs(await this.logits(patches), patches.length);
+  }
+
+  /** The network's two logits for each patch, before the softmax. */
+  async logits(patches: Float32Array[]): Promise<Float32Array> {
+    if (this.gpu) return this.gpu.logitsFor(patches);
+    if (this.worker) return this.worker.logits(patches);
+    return ortLogits(this.ort, this.session, patches);
   }
 
   async release() {
