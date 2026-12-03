@@ -614,7 +614,21 @@ export class TwigSplitterTab extends Tab {
     const i = this.cellIndex();
     // From nothing open, either button starts at the first cell.
     const root = roots[i < 0 ? 0 : i + delta];
-    if (root !== undefined) this.openRoot(root);
+    if (root !== undefined) void this.openCell(root);
+  }
+
+  /** Open a cell and go to its first suggestion still to be judged. */
+  private async openCell(root: string) {
+    const entry = this.newest.get(root);
+    if (entry === undefined) return;
+    await this.openFile(entry.file);
+    const result = this.result;
+    if (result === undefined || result.name !== entry.file) return;
+    await this.session.loadDecisions();
+    // Not if the reviewer has opened something else or clicked a row.
+    if (this.result !== result || this.state.site || this.wasDisposed) return;
+    const first = this.filtered(result)[0];
+    if (first !== undefined) void this.goTo(result, first, false);
   }
 
   /** Undo the last cut made here and go back to its suggestion. */

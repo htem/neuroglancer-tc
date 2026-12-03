@@ -303,6 +303,20 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
+  it("Cell opens the first cell of the list at its first suggestion", async () => {
+    const t = setup();
+    for (let i = 0; i < 5; ++i) await tick(); // the catalog
+    const next = Array.from(
+      t.tab.element.querySelectorAll<HTMLButtonElement>("button"),
+    ).find((b) => b.textContent === "Cell ›")!;
+    next.click();
+    for (let i = 0; i < 5; ++i) await tick();
+    expect(t.session.arm).toHaveBeenCalledTimes(1);
+    expect(t.session.split).not.toHaveBeenCalled();
+    expect(t.tab.element.textContent).toContain("cell 1 of ");
+    t.tab.dispose();
+  });
+
   it("a verdict goes on to the next suggestion to judge", async () => {
     const t = setup();
     const res = fixture();
