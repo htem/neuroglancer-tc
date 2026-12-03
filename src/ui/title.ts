@@ -17,14 +17,22 @@
 import type { WatchableValueInterface } from "#src/trackable_value.js";
 import { animationFrameDebounce } from "#src/util/animation_frame_debounce.js";
 
+/**
+ * The browser tab's name for this build. Kept in step with the static title
+ * in rspack.config.ts, which is what the tab reads before the viewer loads.
+ */
+export const APP_TITLE = "neuroglancer - Twig Capture";
+
+/**
+ * The tab always names the application, never the state. Upstream prefixed
+ * the state's own `title` field, which read "Twig Capture: BANC - neuroglancer
+ * - Twig Capture" on a state whose title already carried the app's name. The
+ * field is still stored and still editable under Settings; it just no longer
+ * reaches the tab.
+ */
 export function bindTitle(title: WatchableValueInterface<string | undefined>) {
   const debouncedSetTitle = animationFrameDebounce(() => {
-    const value = title.value?.trim();
-    if (value) {
-      document.title = `${value} - neuroglancer`;
-    } else {
-      document.title = "neuroglancer";
-    }
+    document.title = APP_TITLE;
   });
   const unregisterSignalHandler = title.changed.add(debouncedSetTitle);
   debouncedSetTitle();

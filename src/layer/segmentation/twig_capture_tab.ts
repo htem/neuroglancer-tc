@@ -72,6 +72,7 @@ import type {
   NeuronMeta,
 } from "#src/layer/segmentation/twig_capture_neurons.js";
 import {
+  fetchLmbNeuronMeta,
   fetchNeuronMeta,
   fieldOptions,
   hasNeuronFilters,
@@ -273,6 +274,53 @@ export class TwigCaptureState {
     this.changed.dispatch();
   }
 }
+
+/**
+ * Sided buttons that are BUILT BUT NOT SHOWN, as "<verdict>:<role>".
+ *
+ * Hiding, not removing. Every verdict here is still a real Verdict: still
+ * written if a row already carries it, still read back, still shown as a
+ * chip, still selectable in the review filter. Only the button that would
+ * create a NEW one is withheld, so turning one back on means deleting a
+ * line from this set -- not restoring code from git history.
+ *
+ * Roles are the per-cell groups': "neuron" (the proofread cell under review,
+ * neuron-first), "seed" (the orphan being grown, orphan-first), "via" (a
+ * chain intermediate) and "candidate".
+ *
+ *   split_needed:neuron  Neuron-first, the cell under review is already a
+ *                        proofread cell. It is not what a reviewer is being
+ *                        asked to call broken -- the twig is what carries a
+ *                        false merge -- and a "Split needed" button beside
+ *                        the neuron invited a verdict about the wrong
+ *                        object. Kept for seed and via, where the cell
+ *                        genuinely may need splitting; the CANDIDATE's is
+ *                        not here but promoted to the main verdict row.
+ */
+const HIDDEN_SIDED_BUTTONS: ReadonlySet<string> = new Set<string>([
+  "split_needed:neuron",
+]);
+
+/**
+ * Draw the per-candidate synapse line ("syn  orphan total 7  .  wide T 3/1
+ * O 0/2")?
+ *
+ * Off. Hiding, not removing: makeSynapseLine() and every field it reads are
+ * untouched, so this is one word to turn back on.
+ *
+ * Its first number, `orphan total`, is ALREADY on the main row as the "7
+ * syn" chip -- the same `cand_synapses_total`, rendered twice. That chip is
+ * where it belongs (for BANC, synapses gained is the metric, so it is read
+ * while scanning), which left this line adding only `wide`: four more
+ * numbers under a T/O convention that needs its tooltip to decode, and
+ * absent altogether on older files or runs with no synapse index. A whole
+ * line per candidate, on several hundred candidates, for a breakdown nobody
+ * is reviewing on at the moment.
+ *
+ * Typed `boolean` rather than inferred `false` so the call site below does
+ * not read as unreachable code.
+ */
+const SHOW_SYNAPSE_LINE: boolean = false;
 
 /**
  * The seed of an orphan-first result: the result's root id (seed_id), which
@@ -505,6 +553,8 @@ interface GrapheneLike {
 interface CatalogEntry {
   file: string;
   root_id: string;
+  /** The datastack the run was against; the same for every entry. */
+  dataset?: string;
   timestamp?: string;
   candidate_count?: number;
   n_review?: number;
@@ -813,6 +863,13 @@ export class TwigCaptureTab extends Tab {
   private neuronMetaFor = "";
   private neuronFilters: NeuronFilters = {};
   private neuronRow = document.createElement("div");
+  /**
+   * Are the neuron filter selects shown? Collapsed by default: five selects
+   * is a lot of row for something most reviews never touch. Purely local --
+   * not published, so a shared link carries the filters themselves but not
+   * whether the person who sent it had the selects open.
+   */
+  private neuronFiltersOpen = false;
 
   // ---- stage, review, merge staged ------------------------------------------
   /**
@@ -1290,14 +1347,25 @@ export class TwigCaptureTab extends Tab {
     if (!force && this.neuronMetaFor === base) return;
     this.neuronMetaFor = base;
     this.neuronMeta = undefined;
+    // listDataset() reads the open result or the all-neurons table, neither
+    // of which exists yet; the catalog's entries carry it.
+    const datastack = this.catalog.find((e) => e.dataset)?.dataset;
     try {
-      const meta = await fetchNeuronMeta(base, force);
+      // The catalog's own file wins: it is generated for exactly these roots,
+      // by this project, and does not depend on anyone else's uptime. Only
+      // when there is none does the public service stand in.
+      const meta =
+        (await fetchNeuronMeta(base, force)) ??
+        (await fetchLmbNeuronMeta(datastack, force));
       if (this.neuronMetaFor !== base) return; // catalog switched meanwhile
       this.neuronMeta = meta;
     } catch (e) {
       if (this.neuronMetaFor !== base) return;
-      // Optional: without it the tab simply has no neuron filters.
-      console.warn(`[twig-capture] could not read ${NEURON_META_FILE}: ${e}`);
+      // Optional: without it the tab simply has no neuron filters. Forget
+      // the attempt, so a blip is retried on the next listing rather than
+      // leaving the tab without filters until Refresh.
+      this.neuronMetaFor = "";
+      console.warn(`[twig-capture] could not read neuron annotations: ${e}`);
     }
     this.renderNeuronFilters();
     this.rebuildRootList();
@@ -1339,15 +1407,41 @@ export class TwigCaptureTab extends Tab {
     }
     row.style.display = "";
     const roots = this.catalogRoots();
+    const open = this.neuronFiltersOpen;
     const head = document.createElement("span");
     head.classList.add("neuroglancer-twig-capture-neuron-head");
-    head.textContent = "neuron";
+    head.classList.add("neuroglancer-twig-capture-neuron-toggle");
+    head.textContent = `neuron ${open ? "\u25be" : "\u25b8"}`;
     head.title =
       `Filter neurons by their ${meta.source ?? "SeaTable"} annotations ` +
-      `(${NEURON_META_FILE}${meta.generated ? `, ${meta.generated.slice(0, 16)}` : ""}). ` +
-      "Narrows the all-neurons list and the root-id picker.";
+      `(${meta.origin ?? NEURON_META_FILE}` +
+      `${meta.generated ? `, ${meta.generated.slice(0, 16)}` : ""}). ` +
+      "Narrows the all-neurons list and the root-id picker. " +
+      `Click to ${open ? "hide" : "show"} them.`;
+    head.addEventListener("click", () => {
+      this.neuronFiltersOpen = !this.neuronFiltersOpen;
+      this.renderNeuronFilters();
+    });
     row.appendChild(head);
-    for (const field of NEURON_FIELDS) {
+    // Collapsed: name the filters in force anyway. A hidden filter that
+    // silently drops neurons from the list is worse than a crowded row.
+    if (!open) {
+      for (const field of NEURON_FIELDS) {
+        const value = this.neuronFilters[field];
+        if (value === undefined || value === "") continue;
+        const chip = document.createElement("span");
+        chip.classList.add("neuroglancer-twig-capture-tag");
+        chip.classList.add("neuroglancer-twig-capture-neuron-chip");
+        chip.textContent = `${NEURON_FIELD_LABELS[field]} ${value}`;
+        chip.title = "Neuron filter in force. Click to show the filters.";
+        chip.addEventListener("click", () => {
+          this.neuronFiltersOpen = true;
+          this.renderNeuronFilters();
+        });
+        row.appendChild(chip);
+      }
+    }
+    for (const field of open ? NEURON_FIELDS : []) {
       if (!meta.fields.includes(field)) continue;
       const wrap = document.createElement("label");
       wrap.textContent = NEURON_FIELD_LABELS[field];
@@ -3499,7 +3593,16 @@ export class TwigCaptureTab extends Tab {
           "is a whole neuron, to add to the table and backbone proofread.",
         ]);
       }
-      for (const [verdict, label, help] of verdicts) {
+      // The cell row is a SECOND place sided verdicts are offered, so it
+      // honours the same hide table as the per-candidate line -- otherwise
+      // hiding "Split needed" on the neuron there would leave it here, on
+      // the one row that is unmistakably about the neuron under review.
+      // A role whose every verdict is hidden simply keeps its label, its
+      // proofreading tag and its recorded-verdict chip.
+      const shown = verdicts.filter(
+        ([verdict]) => !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`),
+      );
+      for (const [verdict, label, help] of shown) {
         const known = verdict === "new_neuron" && isKnownCell(mark);
         const b = document.createElement("button");
         b.classList.add("neuroglancer-twig-capture-merge");
@@ -4681,7 +4784,35 @@ export class TwigCaptureTab extends Tab {
     // Magenta, as the candidate is drawn in the view when its row is clicked.
     id.classList.add("neuroglancer-twig-capture-role-candidate");
     id.textContent = candidate.target_segment_id;
-    main.appendChild(id);
+    // The id and its own tag share ONE flex item. `.id` is `flex: 1` -- it
+    // grows to fill the row, which is what pushes the right-hand chips to
+    // the edge -- so a tag appended after it as a sibling lands across that
+    // whole gap, far from the id it describes. The growing is moved out to
+    // this box, and the id shrinks to its text inside it.
+    const idBox = document.createElement("div");
+    idBox.classList.add("neuroglancer-twig-capture-idbox");
+    idBox.appendChild(id);
+    main.appendChild(idBox);
+
+    // Proofreading status BESIDE THE ID it is about. It used to sit on a
+    // per-cell line under the row, which had to spell out "candidate
+    // ...753542" to say which cell it meant -- an id this row already shows
+    // in full, in the candidate's own colour. Here the tag needs no label,
+    // and the row loses a line.
+    const candMark = this.proofreadMark(
+      candidate.target_segment_id,
+      candidate.merge_source?.supervoxel_id,
+    );
+    if (candMark !== undefined) {
+      idBox.appendChild(
+        this.makeProofreadTag(
+          candidate.target_segment_id,
+          candMark,
+          "candidate",
+          !this.isJoined(candidate),
+        ),
+      );
+    }
 
     // All-neurons view: which neuron this candidate would join.
     if (this.active === undefined && candidate._root) {
@@ -4697,6 +4828,19 @@ export class TwigCaptureTab extends Tab {
         "Merge joins it to that neuron." +
         (this.neuronMeta ? `\n\n${neuronTooltip(annot)}` : "");
       main.appendChild(neuron);
+      // Only in this view. In the one-neuron view every row shares the same
+      // neuron, so its status goes on the cell row at the top of the list
+      // rather than repeated down several hundred rows.
+      const seedMark = this.proofreadMark(
+        candidate._root,
+        candidate.merge_sink?.supervoxel_id,
+        candidate._file,
+      );
+      if (seedMark !== undefined) {
+        main.appendChild(
+          this.makeProofreadTag(candidate._root, seedMark, "neuron", false),
+        );
+      }
     }
 
     if ((candidate.hop ?? 1) > 1 && candidate.parent_root === undefined) {
@@ -4846,6 +4990,24 @@ export class TwigCaptureTab extends Tab {
     const sidesBox = document.createElement("div");
     sidesBox.classList.add("neuroglancer-twig-capture-sides");
 
+    // THE OVERFLOW. Merge / Not a merge / Split needed are what a reviewer
+    // presses on nearly every candidate and stay on the row; the rest hide
+    // behind "...", so the row keeps a constant width however many of them
+    // apply. It expands INLINE, under the row, rather than floating: the
+    // list is `overflow-y: auto`, so an absolutely positioned menu would be
+    // clipped for any row near the bottom, and a fixed-position one would
+    // need repositioning on every scroll.
+    //
+    // The per-cell line does NOT go in here: it carries the proofreading
+    // tags, which are read while scanning, not pressed.
+    const overflowBox = document.createElement("div");
+    overflowBox.classList.add("neuroglancer-twig-capture-overflow");
+    overflowBox.style.display = "none";
+    // The row itself navigates on click; the overflow must not.
+    overflowBox.addEventListener("click", (event: MouseEvent) => {
+      event.stopPropagation();
+    });
+
     const merge = document.createElement("button");
     merge.classList.add("neuroglancer-twig-capture-merge");
     merge.textContent =
@@ -4898,10 +5060,26 @@ export class TwigCaptureTab extends Tab {
         status === "done" ||
         status === "merging" ||
         status === "queued";
-      for (const [verdict, label, help] of [
-        ["no_merge", "Not a merge", "these are different neurons."],
-        ["unsure", "Unsure", "this one needs a second opinion."],
-      ] as [Verdict, string, string][]) {
+      // Split needed is PROMOTED here from the per-cell line, and always
+      // means the candidate. Neuron-first, the cell under review is already
+      // proofread -- it is not the thing a reviewer is being asked to call
+      // broken -- so the twig is the only side the verdict can sensibly be
+      // about, and asking which side was a question with one answer.
+      //
+      // Unsure moves the other way, into the overflow: it is pressed far
+      // less than the other three, and a fourth button on every row to
+      // carry it cost more than it was worth. It is HIDDEN, not removed.
+      for (const [verdict, label, help, where] of [
+        ["no_merge", "Not a merge", "these are different neurons.", "row"],
+        [
+          "split_needed",
+          "Split needed",
+          "the candidate contains a false merge, to split before this pair " +
+            "is judged.",
+          "row",
+        ],
+        ["unsure", "Unsure", "this one needs a second opinion.", "overflow"],
+      ] as [Verdict, string, string, "row" | "overflow"][]) {
         const b = document.createElement("button");
         b.classList.add("neuroglancer-twig-capture-merge");
         b.textContent = pending ? "\u2026" : label;
@@ -4911,9 +5089,19 @@ export class TwigCaptureTab extends Tab {
           : `Record in twig_capture_decisions that ${help}`;
         b.addEventListener("click", (event: MouseEvent) => {
           event.stopPropagation();
-          void this.recordDecision(candidate, verdict);
+          // SIDED_VERDICTS still require a cell, so the promoted button
+          // supplies the candidate's: the data model is unchanged, only the
+          // question the reviewer is asked.
+          void this.recordDecision(
+            candidate,
+            verdict,
+            undefined,
+            verdict === "split_needed"
+              ? { side: "source", root: candidate.target_segment_id }
+              : undefined,
+          );
         });
-        actions.appendChild(b);
+        (where === "row" ? actions : overflowBox).appendChild(b);
       }
 
       // Verdicts about ONE side of the pair. Each button names the cell it
@@ -4944,17 +5132,42 @@ export class TwigCaptureTab extends Tab {
           "is a whole neuron. The pair still needs Merge or Not a merge.",
         ],
         [
+          // SINK ONLY. The candidate's Split needed is on the main verdict
+          // row above; a second one here would write the same row from two
+          // places. What is left is the seed (orphan-first) and the via
+          // cell of a chain, which really can need splitting -- and the
+          // neuron under review, which HIDDEN_SIDED_BUTTONS then drops.
           "split_needed",
           "Split needed",
-          ["sink", "source"],
+          ["sink"],
           "contains a false merge, to split before this pair is judged.",
         ],
       ];
       for (const side of ["sink", "source"] as const) {
         const [role, root] = sides[side];
         if (!root) continue;
-        const mine = sided.filter(([, , which]) => which.includes(side));
-        if (mine.length === 0) continue;
+        const mine = sided.filter(
+          ([verdict, , which]) =>
+            which.includes(side) &&
+            !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`),
+        );
+        // `mark` is still needed: it decides whether "New neuron" is
+        // offered at all (a cell already in a proofreading table is not a
+        // new one). It no longer DRAWS anything here -- the tag is on the
+        // main row, beside the id it describes -- so a group now lives or
+        // dies by its buttons.
+        const mark = this.proofreadMark(
+          root,
+          side === "sink"
+            ? candidate.merge_sink?.supervoxel_id
+            : candidate.merge_source?.supervoxel_id,
+          side === "sink" && !candidate.via_root ? candidate._file : undefined,
+        );
+        // new_neuron goes to the overflow, every other sided verdict stays
+        // on this cell's line.
+        const onLine = mine.filter(([verdict]) => verdict !== "new_neuron");
+        const inOverflow = mine.filter(([verdict]) => verdict === "new_neuron");
+        if (onLine.length === 0 && inOverflow.length === 0) continue;
         const group = document.createElement("div");
         group.classList.add("neuroglancer-twig-capture-side");
         const who = document.createElement("span");
@@ -4969,51 +5182,19 @@ export class TwigCaptureTab extends Tab {
           `${role === "candidate" ? "The candidate" : role === "seed" ? "The seed being grown" : "The neuron under review"}: ` +
           `${root}. The buttons beside it are about this cell only.`;
         group.appendChild(who);
-        const mark = this.proofreadMark(
-          root,
-          side === "sink"
-            ? candidate.merge_sink?.supervoxel_id
-            : candidate.merge_source?.supervoxel_id,
-          side === "sink" && !candidate.via_root ? candidate._file : undefined,
-        );
-        if (mark !== undefined) {
-          const tag = document.createElement("span");
-          tag.classList.add("neuroglancer-twig-capture-tag");
-          tag.classList.add("neuroglancer-twig-capture-tag-proofread");
-          // Red only for a candidate still apart: once joined, its root is
-          // the neuron's, so the neuron's own status is not a warning.
-          const warn = role === "candidate" && !joined;
-          if (isKnownCell(mark)) {
-            tag.classList.add(
-              warn
-                ? "neuroglancer-twig-capture-tag-warn"
-                : "neuroglancer-twig-capture-tag-proofread-yes",
-            );
-          }
-          tag.textContent = proofreadText(mark, this.listDataset());
-          tag.title =
-            `Read live from ${proofreadTables(this.listDataset())
-              .map(([t]) => t)
-              .join(" / ")} for root ${mark.now ?? root}` +
-            (mark.now !== undefined ? `, today's root of ${root}. ` : ". ") +
-            (mark.outdated
-              ? "This root has been edited since inference, so its status " +
-                "cannot be read."
-              : mark.labels.length === 0
-                ? mark.newNeuron
-                  ? "Recorded as a new neuron in twig_capture_decisions; no " +
-                    "proofreading table has it yet."
-                  : "No proofreading mark on this root."
-                : (mark.current
-                    ? "Marked on this exact root"
-                    : "Marked on an earlier version of the cell") +
-                  (warn ? "; check before merging two finished cells." : "."));
-          group.appendChild(tag);
-        }
-        for (const [verdict, label, , help] of mine) {
+        const makeSided = (
+          verdict: Verdict,
+          label: string,
+          which: readonly ("sink" | "source")[],
+          help: string,
+        ) => {
           const b = document.createElement("button");
           b.classList.add("neuroglancer-twig-capture-merge");
-          b.textContent = pending ? "\u2026" : label;
+          // Away from its cell's line a bare "New neuron" no longer says
+          // WHICH cell, so it carries the role wherever both sides can take
+          // the verdict (orphan-first: the seed can be a new neuron too).
+          const named = which.length > 1 ? `${label} (${role})` : label;
+          b.textContent = pending ? "\u2026" : named;
           // A cell already in the proofreading table is already a neuron:
           // "new neuron" would be a false label (and a no_merge for
           // training that the table itself contradicts).
@@ -5025,7 +5206,11 @@ export class TwigCaptureTab extends Tab {
           const already =
             verdict === "new_neuron" &&
             (decided?.newNeuron?.includes(root) ?? false);
-          if (already) b.textContent = "New neuron \u2713";
+          if (already)
+            b.textContent =
+              which.length > 1
+                ? `New neuron \u2713 (${role})`
+                : "New neuron \u2713";
           b.disabled = pending || blockedByJoin || known || already;
           b.title = blockedByJoin
             ? "Already part of the neuron. Undo the merge first if it was wrong."
@@ -5046,9 +5231,20 @@ export class TwigCaptureTab extends Tab {
               root,
             });
           });
-          group.appendChild(b);
+          return b;
+        };
+
+        // The overflow first: it must be filled even when the cell's own
+        // line is not drawn at all (no tag, no other verdict).
+        for (const [verdict, label, which, help] of inOverflow) {
+          overflowBox.appendChild(makeSided(verdict, label, which, help));
         }
-        sidesBox.appendChild(group);
+        for (const [verdict, label, which, help] of onLine) {
+          group.appendChild(makeSided(verdict, label, which, help));
+        }
+        if (group.childElementCount > 1 || onLine.length > 0) {
+          sidesBox.appendChild(group);
+        }
       }
     }
 
@@ -5066,14 +5262,14 @@ export class TwigCaptureTab extends Tab {
         event.stopPropagation();
         void this.undoOrRedo(candidate);
       });
-      actions.appendChild(undo);
+      overflowBox.appendChild(undo);
     }
 
     // All-neurons view: open this candidate's neuron in the one-neuron view.
     if (this.active === undefined && candidate._root) {
       const open = document.createElement("button");
       open.classList.add("neuroglancer-twig-capture-merge");
-      open.textContent = "Neuron";
+      open.textContent = "Open";
       open.title =
         `Open neuron ${candidate._root} on its own, with this candidate ` +
         'selected. "All neurons" brings this list back.';
@@ -5084,7 +5280,7 @@ export class TwigCaptureTab extends Tab {
         this.rootInput.value = candidate._root ?? "";
         void this.openFromCatalog(candidate._root ?? "");
       });
-      actions.appendChild(open);
+      overflowBox.appendChild(open);
     }
 
     if (status === "failed" || status === "skipped") {
@@ -5114,12 +5310,48 @@ export class TwigCaptureTab extends Tab {
       parts.push(`EM ${fmt(candidate.cand_em_mean, 0)}`);
     meta.textContent = parts.join("  ·  ");
     metaLine.appendChild(meta);
+
+    if (overflowBox.childElementCount > 0) {
+      const more = document.createElement("button");
+      more.classList.add("neuroglancer-twig-capture-merge");
+      more.classList.add("neuroglancer-twig-capture-overflow-toggle");
+      more.textContent = "\u22ef";
+      more.title =
+        "More for this candidate: Unsure, undo/redo and opening the neuron. " +
+        "Hidden by default so the row keeps a constant width \u2014 these are " +
+        "pressed rarely, unlike the three beside them.";
+      more.addEventListener("click", (event: MouseEvent) => {
+        event.stopPropagation();
+        const wasOpen = overflowBox.style.display !== "none";
+        // One at a time: two open overflows in a list this dense read as a
+        // single run-on block of buttons with no clear owner.
+        for (const other of this.listEl.querySelectorAll(
+          ".neuroglancer-twig-capture-overflow",
+        )) {
+          (other as HTMLElement).style.display = "none";
+        }
+        for (const other of this.listEl.querySelectorAll(
+          ".neuroglancer-twig-capture-overflow-toggle",
+        )) {
+          other.classList.remove("neuroglancer-twig-capture-overflow-open");
+        }
+        if (!wasOpen) {
+          overflowBox.style.display = "";
+          more.classList.add("neuroglancer-twig-capture-overflow-open");
+        }
+      });
+      actions.appendChild(more);
+    }
+
     metaLine.appendChild(actions);
     row.appendChild(metaLine);
+    if (overflowBox.childElementCount > 0) row.appendChild(overflowBox);
     if (sidesBox.childElementCount > 0) row.appendChild(sidesBox);
 
-    const syn = this.makeSynapseLine(candidate);
-    if (syn !== undefined) row.appendChild(syn);
+    if (SHOW_SYNAPSE_LINE) {
+      const syn = this.makeSynapseLine(candidate);
+      if (syn !== undefined) row.appendChild(syn);
+    }
 
     row.addEventListener("click", () => this.goTo(candidate));
     row.title = "Click to jump to the contact site and select both segments";
@@ -5145,6 +5377,56 @@ export class TwigCaptureTab extends Tab {
    * no synapse index. The row then looks as it did before rather than
    * claiming zero.
    */
+  /**
+   * The proofreading tag for one cell of a pair.
+   *
+   * Factored out because it is now built in two places: beside the cell's id
+   * on the main row (where the id already is, so the tag needs no label of
+   * its own), and in a per-cell group on the rare rows that still draw one.
+   *
+   * `warn` is for a candidate still APART from the neuron: a marked cell
+   * there means merging two finished neurons. Once joined its root is the
+   * neuron's, so the same mark is not a warning.
+   */
+  private makeProofreadTag(
+    root: string,
+    mark: ProofreadMark,
+    role: string,
+    warn: boolean,
+  ): HTMLElement {
+    const tag = document.createElement("span");
+    tag.classList.add("neuroglancer-twig-capture-tag");
+    tag.classList.add("neuroglancer-twig-capture-tag-proofread");
+    if (isKnownCell(mark)) {
+      tag.classList.add(
+        warn
+          ? "neuroglancer-twig-capture-tag-warn"
+          : "neuroglancer-twig-capture-tag-proofread-yes",
+      );
+    }
+    tag.textContent = proofreadText(mark, this.listDataset());
+    tag.title =
+      `The ${role} (${root}). Read live from ${proofreadTables(
+        this.listDataset(),
+      )
+        .map(([t]) => t)
+        .join(" / ")} for root ${mark.now ?? root}` +
+      (mark.now !== undefined ? `, today's root of ${root}. ` : ". ") +
+      (mark.outdated
+        ? "This root has been edited since inference, so its status cannot " +
+          "be read."
+        : mark.labels.length === 0
+          ? mark.newNeuron
+            ? "Recorded as a new neuron in twig_capture_decisions; no " +
+              "proofreading table has it yet."
+            : "No proofreading mark on this root."
+          : (mark.current
+              ? "Marked on this exact root"
+              : "Marked on an earlier version of the cell") +
+            (warn ? "; check before merging two finished cells." : "."));
+    return tag;
+  }
+
   private makeSynapseLine(candidate: TwigCandidate): HTMLElement | undefined {
     const wide = candidate.synapses_wide ?? candidate.synapses_context;
     const total = candidate.cand_synapses_total;
