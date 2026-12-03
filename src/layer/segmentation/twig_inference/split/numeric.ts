@@ -104,7 +104,7 @@ export function numpyArgsort(v: ArrayLike<number>): Int32Array {
       heaped = true;
     }
     if (!heaped) {
-      while (pr - pl > 16) {
+      while (pr - pl > 15) {
         const pm = pl + ((pr - pl) >> 1);
         if (v[a[pm]] < v[a[pl]]) swap(pm, pl);
         if (v[a[pr]] < v[a[pm]]) swap(pr, pm);

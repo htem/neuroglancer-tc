@@ -910,6 +910,7 @@ describe("TwigSplitterTab", () => {
       select.dispatchEvent(new Event("change"));
       // The old file's armed site goes before anything else happens.
       expect(session.clearPrefill).toHaveBeenCalled();
+      expect(session.cancelPendingArm).toHaveBeenCalled();
       await tick();
       expect(session.opened?.name).toBe(a.name);
     });

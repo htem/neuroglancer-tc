@@ -353,7 +353,12 @@ export class TwigSplitterTab extends Tab {
    */
   private async openLocal(name: string) {
     const load = ++this.fileLoad;
-    if (name !== this.result?.name) this.session.clearPrefill();
+    this.fetching = "";
+    // As in openFile: the site armed from the old file goes now.
+    if (name !== this.result?.name) {
+      this.session.clearPrefill();
+      this.session.cancelPendingArm();
+    }
     await this.layer.localSplitResults.ready;
     if (load !== this.fileLoad || this.wasDisposed) return;
     const found: LocalSplitJson | undefined =
