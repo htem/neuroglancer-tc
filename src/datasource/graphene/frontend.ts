@@ -1742,6 +1742,8 @@ class GraphConnection extends SegmentationGraphSourceConnection {
   async submitMulticut(
     annotationToNanometers: Float64Array,
     signal?: AbortSignal,
+    /** The caller says what went wrong; no error message that stays up. */
+    silent = false,
   ): Promise<boolean> {
     const {
       state: { multicutState },
@@ -1791,6 +1793,7 @@ class GraphConnection extends SegmentationGraphSourceConnection {
               selectionInNanometers(x, annotationToNanometers),
             ),
             signal,
+            silent,
           );
         if (splitRoots.length === 0) {
           StatusMessage.showTemporaryMessage(`No split found.`, 3000);
@@ -2007,6 +2010,8 @@ async function withErrorMessageHTTP<T>(
   options: {
     initialMessage?: string;
     errorPrefix: string;
+    /** Throw the error without leaving a message up. */
+    silent?: boolean;
   },
 ): Promise<T> {
   let status: StatusMessage | undefined = undefined;
@@ -2024,11 +2029,15 @@ async function withErrorMessageHTTP<T>(
     if (e instanceof HttpError && e.response) {
       const { errorPrefix = "" } = options;
       const msg = (await parseGrapheneError(e)) || "unknown error";
-      if (!status) {
-        status = new StatusMessage(true);
+      if (options.silent) {
+        dispose();
+      } else {
+        if (!status) {
+          status = new StatusMessage(true);
+        }
+        status.setErrorMessage(errorPrefix + msg);
+        status.setVisible(true);
       }
-      status.setErrorMessage(errorPrefix + msg);
-      status.setVisible(true);
       throw new Error(`[${e.response.status}] ${errorPrefix}${msg}`);
     }
     // No reply at all (aborted, network): the caller says what that means.
@@ -2207,6 +2216,7 @@ class GrapheneGraphServerInterface {
     first: SegmentSelection[],
     second: SegmentSelection[],
     signal?: AbortSignal,
+    silent = false,
   ): Promise<{ newRoots: bigint[]; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
     const promise = fetchOkImpl(`${baseUrl}/split?int64_as_str=1`, {
@@ -2220,6 +2230,7 @@ class GrapheneGraphServerInterface {
     const response = await withErrorMessageHTTP(promise, {
       initialMessage: `Splitting ${first.length} sources from ${second.length} sinks`,
       errorPrefix: "Split failed: ",
+      silent,
     });
     return parseEditResponse(await response.json());
   }

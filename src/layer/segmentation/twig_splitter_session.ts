@@ -78,6 +78,8 @@ import type {
   SplitterGraph,
 } from "#src/layer/segmentation/twig_splitter_prefill.js";
 import {
+  listedSupervoxels,
+  widenPlan,
   applyPrefill,
   completionConcerns,
   holdsPrefill,
@@ -112,6 +114,14 @@ const UNCERTAIN_TEXT =
   "the server did not answer this cut, so it is not known whether it was " +
   "made. It is checked for the next few minutes; nothing can be cut or " +
   "recorded for this suggestion until then.";
+
+/** The server's refusal of a cut that takes off labelled points only. */
+function isIsolatingCut(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /^\[400\] .*cut off only the labeled points/.test(error.message)
+  );
+}
 
 /** Did the server answer, with an error? withErrorMessageHTTP's form. */
 function answered(error: unknown): boolean {
@@ -1564,10 +1574,21 @@ export class TwigSplitterSession extends RefCounted {
     this.completing = undefined;
     let cut = false;
     try {
-      cut = await connection.submitMulticut(
-        scale,
-        AbortSignal.timeout(EDIT_TIMEOUT_MS),
-      );
+      const submit = () =>
+        connection.submitMulticut!(
+          scale,
+          AbortSignal.timeout(EDIT_TIMEOUT_MS),
+          true,
+        );
+      try {
+        cut = await submit();
+      } catch (e) {
+        // Refused because the piece held labelled points only: label the whole
+        // of both sides, once.
+        if (!isIsolatingCut(e) || !(await this.labelWholeSides(result, site)))
+          throw e;
+        cut = await submit();
+      }
     } catch (e) {
       await this.afterFailedSubmit(result, site, e);
     } finally {
@@ -1579,6 +1600,50 @@ export class TwigSplitterSession extends RefCounted {
     // A cut was made. Whether it is THIS cut is the completion's to say.
     const outcome = await (this.completing as Promise<CutOutcome> | undefined);
     return outcome === "executed" ? "submitted" : "elsewhere";
+  }
+
+  /**
+   * Put every listed supervoxel of the armed site's sides into the multicut.
+   * False when there is nothing to add, or the reviewer went elsewhere.
+   */
+  private async labelWholeSides(
+    result: SplitResult,
+    site: SplitSite,
+  ): Promise<boolean> {
+    const state = this.multicutState();
+    const armed = this.armed;
+    if (
+      state === undefined ||
+      armed === undefined ||
+      !this.status(result, site).armed
+    ) {
+      return false;
+    }
+    const svs = [
+      ...listedSupervoxels(site.side_a),
+      ...listedSupervoxels(site.side_b),
+    ];
+    const roots = new Map<string, bigint>();
+    await runPool(svs, LOOKUPS_AT_ONCE, async (sv) => {
+      const root = await this.rootOf(sv);
+      if (root !== undefined) roots.set(sv, root);
+    });
+    if (this.armed !== armed || !this.ownsPrefill(state)) return false;
+    const plan = planPrefill(
+      site,
+      roots,
+      this.connection()?.annotationToNanometers?.(),
+    );
+    if (plan.kind !== "prefill") return false;
+    const wide = widenPlan(site, roots, plan);
+    if (
+      wide.sinks.length + wide.sources.length <=
+      plan.sinks.length + plan.sources.length
+    ) {
+      return false;
+    }
+    armed.placed = applyPrefill(state, wide);
+    return true;
   }
 
   /**

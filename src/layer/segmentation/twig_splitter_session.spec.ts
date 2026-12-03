@@ -1440,6 +1440,48 @@ describe("the Split button", () => {
     }
   });
 
+  it("labels both sides whole when the cut took off labelled points only", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    const site = w.res.sites[0];
+    const more = "76561197960265777";
+    site.side_a.supervoxel_ids.push(more);
+    w.roots.set(more, ROOT);
+    const sent: string[][] = [];
+    const points = () => [...w.sinks].map((p) => String(p.segmentId));
+    w.connection.submitMulticut
+      .mockImplementationOnce(async () => {
+        sent.push(points());
+        throw new Error(
+          "[400] Split failed: Split cut off only the labeled points on the " +
+            "Sink side.",
+        );
+      })
+      .mockImplementationOnce(async () => {
+        sent.push(points());
+        w.cutSite(0);
+        w.roots.set(more, NEW_A);
+        await w.complete({});
+        return true;
+      });
+    expect(await w.session.split(w.res, site)).toBe("submitted");
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).not.toContain(more);
+    expect(sent[1]).toContain(more);
+  });
+
+  it("does not try again for any other refusal", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    w.res.sites[0].side_a.supervoxel_ids.push("76561197960265777");
+    w.roots.set("76561197960265777", ROOT);
+    w.connection.submitMulticut.mockRejectedValueOnce(
+      new Error("[400] Split failed: Failed to find a cut"),
+    );
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("not-submitted");
+    expect(w.connection.submitMulticut).toHaveBeenCalledTimes(1);
+  });
+
   it("lets the reviewer go on when the server refused the cut", async () => {
     const w = world();
     w.session.fileOpened(w.res);

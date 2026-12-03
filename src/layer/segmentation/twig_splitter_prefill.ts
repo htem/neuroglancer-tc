@@ -106,6 +106,7 @@ export interface SplitterConnection {
   submitMulticut?(
     annotationToNanometers: ArrayLike<number>,
     signal?: AbortSignal,
+    silent?: boolean,
   ): Promise<boolean>;
 }
 
@@ -217,6 +218,50 @@ export function planPrefill(
   // start with theirs; this guards the invariant rather than a real case.
   if (sinks.length === 0 || sources.length === 0) return { kind: "unresolved" };
   return { kind: "prefill", root: rootA, sinks, sources, dropped };
+}
+
+/** Every supervoxel the file lists for a side, the points' own included. */
+export function listedSupervoxels(side: SplitSite["side_a"]): string[] {
+  return [
+    ...new Set([
+      side.point.supervoxel_id,
+      ...side.extra_points.map((p) => p.supervoxel_id),
+      ...side.supervoxel_ids,
+    ]),
+  ];
+}
+
+/**
+ * The plan with every listed supervoxel of both sides labelled.
+ *
+ * The server refuses a cut whose piece holds labelled supervoxels only, unless
+ * all their neighbours are labelled too (PyChunkedGraph, IsolatingCutException).
+ * With a few points a side that is what a small fragment comes to, although
+ * the cut is the one suggested. A listed supervoxel has no position of its own
+ * in the file; its side's point stands in, which the server uses for the
+ * bounding box only.
+ */
+export function widenPlan(
+  site: SplitSite,
+  roots: ReadonlyMap<string, bigint>,
+  plan: Extract<PrefillPlan, { kind: "prefill" }>,
+): Extract<PrefillPlan, { kind: "prefill" }> {
+  const taken = new Set([...plan.sinks, ...plan.sources].map((p) => p.sv));
+  const widen = (side: SplitSite["side_a"], points: PlannedPoint[]) => {
+    const out = [...points];
+    for (const id of listedSupervoxels(side)) {
+      const sv = BigInt(id);
+      if (roots.get(id) !== plan.root || taken.has(sv)) continue;
+      taken.add(sv);
+      out.push({ sv, position: Float32Array.from(points[0].position) });
+    }
+    return out;
+  };
+  return {
+    ...plan,
+    sinks: widen(site.side_a, plan.sinks),
+    sources: widen(site.side_b, plan.sources),
+  };
 }
 
 /**

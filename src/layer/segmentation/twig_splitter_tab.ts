@@ -93,8 +93,10 @@ import { Tab } from "#src/widget/tab_view.js";
  * could not be looked up keeps its operation id; quiet root lookups.
  * v0.4 (2026-12-02): Split makes the cut; Undo cut; Clear points; cell
  * buttons; next after ruling; a cut that is not answered is checked.
+ * v0.5 (2026-12-02): a cut refused for taking off labelled points only is
+ * tried again with both sides labelled whole.
  */
-const TWIG_SPLITTER_VERSION = "v0.4";
+const TWIG_SPLITTER_VERSION = "v0.5";
 const TWIG_SPLITTER_DATE = "20261202";
 
 /**
