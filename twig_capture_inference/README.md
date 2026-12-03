@@ -118,7 +118,8 @@ the keyboard back to the view after you pick from a menu or press Enter.
    neurons at once, tick them and use **Open ticked together**.
 5. Review as usual: **Merge**, **Not a merge**, **Unsure**, **New neuron**,
    **Split needed**. Or **Stage all → Merge staged**: staging edits nothing,
-   so untick what you don't want before merging.
+   so untick what you don't want before merging. **Not a merge** on a staged
+   row unticks it.
 
 **The cell row.** Above the candidates, a row names the neuron (or orphan
 seed) itself, with its proofread label and **Split needed** (plus **New

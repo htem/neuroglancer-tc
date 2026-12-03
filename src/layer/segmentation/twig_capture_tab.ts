@@ -2751,6 +2751,9 @@ export class TwigCaptureTab extends Tab {
       return false;
     }
     const key = rowKey(candidate);
+    // A staged row ruled "Not a merge" is unstaged at once, before the verdict
+    // is written, so that a Merge staged run cannot reach it meanwhile.
+    if (isNotAMerge(verdict)) this.unstage(candidate);
     // The row's own result file, not the active one: in the all-neurons view
     // every row belongs to a different neuron, and src= must name its file.
     this.deciding.add(key);
@@ -3880,6 +3883,12 @@ export class TwigCaptureTab extends Tab {
       else this.hideSegment(root);
     }
     this.render();
+  }
+
+  /** Untick a row if it is staged; its segment is hidden. */
+  private unstage(c: TwigCandidate) {
+    if (this.activeStage()?.selected.has(rowKey(c)))
+      this.toggleStaged(c, false);
   }
 
   /**
