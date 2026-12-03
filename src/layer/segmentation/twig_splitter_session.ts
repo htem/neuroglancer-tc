@@ -47,6 +47,8 @@ import {
   proofreadTables,
 } from "#src/layer/segmentation/twig_capture_proofread.js";
 import { datasetForUrls } from "#src/layer/segmentation/twig_inference/datasets.js";
+import { parseSubgraph } from "#src/layer/segmentation/twig_inference/split/graph_requests.js";
+import type { GraphEdges } from "#src/layer/segmentation/twig_inference/split/region_graph.js";
 import {
   caveServer,
   showOnly,
@@ -69,6 +71,7 @@ import {
   splitWriteRefusal,
 } from "#src/layer/segmentation/twig_splitter_decisions.js";
 import type {
+  PlannedPoint,
   SplitOutcome,
   ArmedSite,
   MulticutCompletionLike,
@@ -93,6 +96,10 @@ import type {
   SplitResult,
   SplitSite,
 } from "#src/layer/segmentation/twig_splitter_result.js";
+import {
+  siteBounds,
+  wholeSides,
+} from "#src/layer/segmentation/twig_splitter_sides.js";
 import { StatusMessage } from "#src/status.js";
 import { restoreTool } from "#src/ui/tool.js";
 import { RefCounted } from "#src/util/disposable.js";
@@ -114,6 +121,11 @@ const UNCERTAIN_TEXT =
   "the server did not answer this cut, so it is not known whether it was " +
   "made. It is checked for the next few minutes; nothing can be cut or " +
   "recorded for this suggestion until then.";
+
+/** A point as it stands in the tool, to be placed again. */
+function toPlanned(p: MulticutPoint): PlannedPoint {
+  return { sv: p.segmentId, position: p.position };
+}
 
 /** The server's refusal of a cut that takes off labelled points only. */
 function isIsolatingCut(error: unknown): boolean {
@@ -1603,7 +1615,7 @@ export class TwigSplitterSession extends RefCounted {
   }
 
   /**
-   * Put every listed supervoxel of the armed site's sides into the multicut.
+   * Put every supervoxel of the armed site's two sides into the multicut.
    * False when there is nothing to add, or the reviewer went elsewhere.
    */
   private async labelWholeSides(
@@ -1619,23 +1631,43 @@ export class TwigSplitterSession extends RefCounted {
     ) {
       return false;
     }
-    const svs = [
-      ...listedSupervoxels(site.side_a),
-      ...listedSupervoxels(site.side_b),
-    ];
-    const roots = new Map<string, bigint>();
-    await runPool(svs, LOOKUPS_AT_ONCE, async (sv) => {
-      const root = await this.rootOf(sv);
-      if (root !== undefined) roots.set(sv, root);
-    });
+    const graph = this.graph();
+    const scale = this.connection()?.annotationToNanometers?.();
+    if (graph?.fetchGraph === undefined || scale === undefined) return false;
+    let edges: GraphEdges;
+    try {
+      const bounds = siteBounds(site.center_nm, scale);
+      const response = await graph.fetchGraph(
+        `/node/${armed.root}/subgraph?int64_as_str=1&bounds=${bounds}`,
+        { signal: AbortSignal.timeout(EDIT_TIMEOUT_MS) },
+      );
+      edges = parseSubgraph(await response.text());
+    } catch {
+      return false;
+    }
     if (this.armed !== armed || !this.ownsPrefill(state)) return false;
-    const plan = planPrefill(
-      site,
-      roots,
-      this.connection()?.annotationToNanometers?.(),
+    const placed = (points: Iterable<{ segmentId: bigint }>) =>
+      [...points].map((p) => p.segmentId);
+    const sides = wholeSides(
+      edges,
+      [
+        ...placed(state.sinks),
+        ...listedSupervoxels(site.side_a).map((sv) => BigInt(sv)),
+      ],
+      [
+        ...placed(state.sources),
+        ...listedSupervoxels(site.side_b).map((sv) => BigInt(sv)),
+      ],
     );
-    if (plan.kind !== "prefill") return false;
-    const wide = widenPlan(site, roots, plan);
+    if (sides === undefined) return false;
+    const plan = {
+      kind: "prefill" as const,
+      root: armed.root,
+      dropped: 0,
+      sinks: [...state.sinks].map(toPlanned),
+      sources: [...state.sources].map(toPlanned),
+    };
+    const wide = widenPlan(plan, sides);
     if (
       wide.sinks.length + wide.sources.length <=
       plan.sinks.length + plan.sources.length

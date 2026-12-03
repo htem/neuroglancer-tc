@@ -122,6 +122,17 @@ function world(url = BANC) {
     },
   };
   const timestamp = { value: undefined as number | undefined };
+  /** The chunkedgraph's edges, as the server writes them. */
+  const subgraph = { nodes: [] as string[][], affinities: [] as number[] };
+  const fetchGraph = vi.fn(
+    async (_path: string) =>
+      new Response(
+        JSON.stringify({
+          ...subgraph,
+          areas: subgraph.affinities.map(() => 1),
+        }),
+      ),
+  );
   const graphServer = {
     undoOperation: vi.fn(
       async (): Promise<{
@@ -144,7 +155,9 @@ function world(url = BANC) {
 
   const shown: bigint[] = [];
   const group = {
-    graph: { value: { getRoot, state: grapheneState, graphServer } },
+    graph: {
+      value: { getRoot, state: grapheneState, graphServer, fetchGraph },
+    },
     visibleSegments: {
       clear: () => {
         events.push("visible.clear");
@@ -264,6 +277,8 @@ function world(url = BANC) {
     layer,
     connection,
     graphServer,
+    subgraph,
+    fetchGraph,
     res,
     events,
     messages,
@@ -1444,9 +1459,11 @@ describe("the Split button", () => {
     const w = world();
     w.session.fileOpened(w.res);
     const site = w.res.sites[0];
-    const more = "76561197960265777";
-    site.side_a.supervoxel_ids.push(more);
-    w.roots.set(more, ROOT);
+    const more = "76561197960265777"; // in no list of the file
+    const a = site.side_a.point.supervoxel_id;
+    const b = site.side_b.point.supervoxel_id;
+    w.subgraph.nodes.push([a, more], [a, b]);
+    w.subgraph.affinities.push(0.9, 0.1);
     const sent: string[][] = [];
     const points = () => [...w.sinks].map((p) => String(p.segmentId));
     w.connection.submitMulticut
@@ -1460,7 +1477,6 @@ describe("the Split button", () => {
       .mockImplementationOnce(async () => {
         sent.push(points());
         w.cutSite(0);
-        w.roots.set(more, NEW_A);
         await w.complete({});
         return true;
       });
@@ -1468,13 +1484,14 @@ describe("the Split button", () => {
     expect(sent).toHaveLength(2);
     expect(sent[0]).not.toContain(more);
     expect(sent[1]).toContain(more);
+    expect(w.fetchGraph.mock.calls[0][0]).toMatch(
+      new RegExp(`^/node/${ROOT}/subgraph\\?int64_as_str=1&bounds=`),
+    );
   });
 
   it("does not try again for any other refusal", async () => {
     const w = world();
     w.session.fileOpened(w.res);
-    w.res.sites[0].side_a.supervoxel_ids.push("76561197960265777");
-    w.roots.set("76561197960265777", ROOT);
     w.connection.submitMulticut.mockRejectedValueOnce(
       new Error("[400] Split failed: Failed to find a cut"),
     );

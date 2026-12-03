@@ -94,9 +94,9 @@ import { Tab } from "#src/widget/tab_view.js";
  * v0.4 (2026-12-02): Split makes the cut; Undo cut; Clear points; cell
  * buttons; next after ruling; a cut that is not answered is checked.
  * v0.5 (2026-12-02): a cut refused for taking off labelled points only is
- * tried again with both sides labelled whole.
+ * tried again with both sides labelled whole; v0.6: from the graph itself.
  */
-const TWIG_SPLITTER_VERSION = "v0.5";
+const TWIG_SPLITTER_VERSION = "v0.6";
 const TWIG_SPLITTER_DATE = "20261202";
 
 /**

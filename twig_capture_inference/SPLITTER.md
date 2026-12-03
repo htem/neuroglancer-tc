@@ -98,7 +98,7 @@ Every D and U field may be `null` or absent.
 | `n_supervoxels` | int or `null` | D | Supervoxels on this side inside the window. |
 | `volume_um3` | number or `null` | D | Volume of this side. |
 | `volume_scope` | `"window"`, `"neuron"` or `null` | D | What `volume_um3` measures. In-window volume is a lower bound and the pane labels it as such. |
-| `supervoxel_ids` | array of strings, at most 64 | D | Largest supervoxels of the side. Added to the multicut only when the server refuses a cut that takes off labelled points only. |
+| `supervoxel_ids` | array of strings, at most 64 | D | Largest supervoxels of the side. When the server refuses a cut that takes off labelled points only, they are the seeds that tell the two whole sides apart on the chunkedgraph edges (`twig_splitter_sides.ts`). |
 | `supervoxel_ids_truncated` | bool | D | True if the side has more supervoxels than listed. |
 
 Requirements on points, because three consumers depend on them:
