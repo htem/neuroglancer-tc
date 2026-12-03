@@ -112,7 +112,7 @@ the keyboard back to the view after you pick from a menu or press Enter.
      the neuron and starts the model;
    - press **t** (or Shift+T) to queue every neuron shown in the selected layer
      and start the model.
-3. Press **Run**. Every queued neuron runs in turn, on the GPU (WebGPU)
+3. Press **Run merge model**. Every queued neuron runs in turn, on the GPU (WebGPU)
    where there is one, otherwise on the CPU (slower, but it works).
 4. **Open in Twig Capture** shows the suggestions. To work on several
    neurons at once, tick them and use **Open ticked together**.
@@ -233,16 +233,16 @@ reviewed yet unless you change the **review** filter.
 
 ### Predicting splits for your own neurons (experimental)
 
-In the **Twig Selector**, set **models** to **Split** or **Both** and run
-the queue as usual. The choice is remembered in your browser. A split result
+In the **Twig Selector**, press **Run split model**. It runs the queue with
+the model at the **split model** address; pressed while the merge model is
+running, it follows it. A split result
 opens in the Twig Splitter with **Open in Twig Splitter**; tick several
 neurons and press **Open ticked splits** to go through them with the pane's
 run menu. Results are kept in this browser.
 
 The split model is **experimental**: on held-out test objects the true cut
 was in its top 5 for 18% of objects (43 of 240). It scans the 30 most
-suspicious places of a neuron; on a CPU it scans 5. No split model is served
-yet, so paste the URL of one in **split model**. How it works, and how it
+suspicious places of a neuron; on a CPU it scans 5. How it works, and how it
 was compared with the cluster run:
 [SPLITTER_BROWSER.md](SPLITTER_BROWSER.md).
 
@@ -283,7 +283,7 @@ the newest one used for cluster results is named in `configs/<dataset>.yaml`,
    with a `MODEL.txt` recording the checkpoint, the sha256 and the check.
    The name defaults to `<run>_ep<N>`, and a published name is never
    overwritten.
-2. **Try it:** paste that URL into the Twig Selector's **model** field.
+2. **Try it:** paste that URL into the Twig Selector's **merge model** field.
    Results record the model URL (`local_model`), and a result made with a
    different model is not reused.
 3. **Make it the default:** set `DEFAULT_MODEL_URL` in

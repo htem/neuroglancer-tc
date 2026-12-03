@@ -122,23 +122,21 @@ describe("models of a Twig Selector run", () => {
     vi.mocked(runTwigSplitter).mockClear();
   });
 
-  it("runs only the merge model unless asked otherwise", async () => {
+  it("runs only the merge model from its button", async () => {
     const { layer, state } = setup();
-    expect(state.settings.models).toBe("merge");
     state.add([ROOT]);
-    await state.run();
+    await state.run("merge");
     expect(runTwigCapture).toHaveBeenCalledTimes(1);
     expect(runTwigSplitter).not.toHaveBeenCalled();
     expect(state.items[0].status).toBe("done");
-    expect(state.isPending(state.items[0])).toBe(false);
+    expect(state.isPending(state.items[0], "merge")).toBe(false);
     expect(layer.localSplitResults.results).toEqual([]);
   });
 
   it("runs only the split model, and keeps its result apart", async () => {
     const { layer, state } = setup();
-    state.settings.models = "split";
     state.add([ROOT]);
-    await state.run();
+    await state.run("split");
     expect(runTwigCapture).not.toHaveBeenCalled();
     expect(runTwigSplitter).toHaveBeenCalledTimes(1);
     expect(vi.mocked(runTwigSplitter).mock.calls[0][5]).toMatchObject({
@@ -150,12 +148,12 @@ describe("models of a Twig Selector run", () => {
     expect(layer.localTwigResults.results).toEqual([]);
     expect(layer.localSplitResults.results.length).toBe(1);
     // Done: not run again, and a deeper scan is.
-    await state.run();
+    await state.run("split");
     expect(runTwigSplitter).toHaveBeenCalledTimes(1);
     state.settings.splitNodes = 60;
     state.saveSettings();
-    expect(state.isPending(state.items[0])).toBe(true);
-    await state.run();
+    expect(state.isPending(state.items[0], "split")).toBe(true);
+    await state.run("split");
     expect(runTwigSplitter).toHaveBeenCalledTimes(2);
     state.openSplits(state.items);
     expect(layer.localSplitResults.pendingOpen).toEqual([
@@ -164,30 +162,63 @@ describe("models of a Twig Selector run", () => {
     expect(layer.panels.panels[0].selectedTab.value).toBe("twigSplitter");
   });
 
-  it("runs both, the split model even after the merge run failed", async () => {
+  it("runs the other model after the one running, also if that fails", async () => {
     const { state } = setup();
-    state.settings.models = "both";
-    vi.mocked(runTwigCapture).mockRejectedValueOnce(new Error("no"));
+    let fail!: (e: Error) => void;
+    vi.mocked(runTwigCapture).mockImplementationOnce(
+      () => new Promise((_, no) => (fail = no)),
+    );
     state.add([ROOT]);
-    await state.run();
+    const all = state.run("merge");
+    await vi.waitFor(() => expect(runTwigCapture).toHaveBeenCalled());
+    await state.run("split");
+    await state.run("split"); // pressed twice: once is enough
+    expect(state.isRunningModel("merge")).toBe(true);
+    expect(state.isActive("split")).toBe(true);
+    expect(runTwigSplitter).not.toHaveBeenCalled();
+    fail(new Error("no"));
+    await all;
     expect(state.items[0].status).toBe("failed");
     expect(state.items[0].split.status).toBe("done");
+    expect(runTwigSplitter).toHaveBeenCalledTimes(1);
+    expect(state.isRunning || state.isActive("split")).toBe(false);
+  });
+
+  it("Stop also drops the run that was to follow", async () => {
+    const { state } = setup();
+    vi.mocked(runTwigCapture).mockImplementationOnce(
+      (...a: any[]) =>
+        new Promise((_, no) =>
+          (a[6] as AbortSignal).addEventListener("abort", () =>
+            no(new DOMException("x", "AbortError")),
+          ),
+        ),
+    );
+    state.add([ROOT]);
+    const all = state.run("merge");
+    await vi.waitFor(() => expect(runTwigCapture).toHaveBeenCalled());
+    await state.run("split");
+    state.stop();
+    await all;
+    expect(runTwigSplitter).not.toHaveBeenCalled();
+    expect(state.items[0].split.status).toBe("queued");
+  });
+
+  it("clears a neuron one model has finished, and keeps an untouched one", async () => {
+    const { state } = setup();
+    state.add([ROOT]);
+    await state.run("split");
+    state.add(["720575941637445054"]);
+    state.clearFinished();
+    expect(state.items.map((i) => i.root)).toEqual(["720575941637445054"]);
   });
 
   it("says what is missing when no split model is set", async () => {
     const { state } = setup();
-    state.settings.models = "split";
     state.settings.splitModelUrl = "";
     state.add([ROOT]);
-    await state.run();
+    await state.run("split");
     expect(state.items[0].split.status).toBe("failed");
     expect(state.items[0].split.error).toMatch(/paste its URL/);
-  });
-
-  it("remembers the choice in this browser", () => {
-    const { state } = setup();
-    state.settings.models = "both";
-    state.saveSettings();
-    expect(setup().state.settings.models).toBe("both");
   });
 });
