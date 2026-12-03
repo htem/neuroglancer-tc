@@ -111,3 +111,12 @@ from the public buckets by `PrecomputedVolume`, `runTwigSplitter` in Node at
 Not verified: a run in a browser (WebGPU scores, the JPEG EM decode of this
 path, the login, real request times, the time estimate), an edited neuron's
 root lookup, and the pane by eye.
+
+## First browser run (3 Dec 2026)
+
+BANC cell 720575941633512930 (14 L2 nodes), Chrome on an M1 Max, WebGPU, *Both*,
+from `twigcapture_dev/splitter/`. The split network matches ONNX Runtime to
+6.0e-8. The split part took 19 s by the result's own clock: 14 of 14 nodes, 10
+sites, opened in Twig Splitter. The merge part gave 106 suggestions, all
+byte-identical to a fresh run in the live BANC viewer. The split scores of this
+cell were not compared with the cluster runner. Other datasets were not run.

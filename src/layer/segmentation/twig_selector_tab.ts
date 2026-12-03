@@ -1775,6 +1775,11 @@ export class TwigSelectorTab extends Tab {
       const id = document.createElement("span");
       id.classList.add("neuroglancer-twig-capture-id");
       id.textContent = item.root;
+      if (state.wantsSplit) {
+        // two statuses: the id keeps its width and they wrap below it
+        main.style.flexWrap = "wrap";
+        id.style.flex = "1 0 auto";
+      }
       main.appendChild(id);
       // Any result for this root, even one shallower than the level now set.
       const cached = state.cached(item.root) ?? state.cachedAnyLevel(item.root);
