@@ -504,6 +504,7 @@
   flex: 1 0 100%;
   box-sizing: border-box;
   white-space: normal;
+}
 
 /* The per-row overflow ("..."). Merge / Not a merge / Split needed stay on
    the row; Unsure, undo/redo and open-neuron hide here, so the row keeps a
