@@ -307,6 +307,79 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
+  it("All neurons lists every cell's suggestions, best first", async () => {
+    const other = "720575949999999999";
+    const second = JSON.parse(
+      SPLIT_FIXTURE_TEXT.replace(/-?\b(NaN|Infinity)\b/g, "null"),
+    );
+    second.root_id = other;
+    second.sites = second.sites.slice(0, 1);
+    second.sites[0].id = "11-12";
+    second.sites[0].score = 0.999;
+    const files = new Map([
+      ["split_720575941234567890_20261201_101500.json", SPLIT_FIXTURE_TEXT],
+      [`split_${other}_20261201_101500.json`, JSON.stringify(second)],
+    ]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const name = String(url).slice(CATALOG.length);
+        if (name === "index.json") {
+          return new Response(
+            JSON.stringify({
+              results: [...files.keys()].map((file) => ({
+                file,
+                mode: "split",
+                root_id: file.split("_")[1],
+                timestamp: "2026-12-01T10:15:00",
+              })),
+            }),
+          );
+        }
+        const text = files.get(name);
+        return text === undefined
+          ? new Response("", { status: 404 })
+          : new Response(text);
+      }),
+    );
+    const t = setup();
+    for (let i = 0; i < 5; ++i) await tick();
+    const all = Array.from(
+      t.tab.element.querySelectorAll<HTMLButtonElement>("button"),
+    ).find((b) => b.textContent === "All neurons")!;
+    expect(all.disabled).toBe(false);
+    all.click();
+    for (let i = 0; i < 10; ++i) await tick();
+    expect(t.tab.element.textContent).toContain("of 2 neurons");
+    expect(t.rows()[0].textContent).toContain("…999999");
+    // A reload of this page reads the same directory and opens this list.
+    expect(t.state.toJSON()).toMatchObject({ catalogUrl: CATALOG, all: true });
+    const again = setup({ state: t.state.toJSON() });
+    for (let i = 0; i < 15; ++i) await tick();
+    expect(again.tab.element.textContent).toContain("of 2 neurons");
+    again.tab.dispose();
+    // A row acts on its own cell, and a ruling goes on down this list.
+    const buttons = t.buttons(t.rows()[0]);
+    buttons.find((b) => b.textContent === "Not a split")!.click();
+    await tick();
+    await tick();
+    const [result, site] = t.session.recordVerdict.mock.calls[0] as unknown as [
+      SplitResult,
+      { id: string },
+    ];
+    expect(result.root_id).toBe(other);
+    expect(site.id).toBe("11-12");
+    expect(t.session.arm).toHaveBeenCalledTimes(1);
+    // Neuron opens that cell alone, and is only on this list.
+    const neuron = () =>
+      t.buttons(t.rows()[0]).find((b) => b.textContent === "Neuron");
+    neuron()!.click();
+    expect(neuron()).toBeUndefined();
+    expect(t.state.toJSON()).not.toHaveProperty("all");
+    expect(t.tab.element.textContent).not.toContain("of 2 neurons");
+    t.tab.dispose();
+  });
+
   it("Cell opens the first cell of the list at its first suggestion", async () => {
     const t = setup();
     for (let i = 0; i < 5; ++i) await tick(); // the catalog

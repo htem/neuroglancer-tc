@@ -218,6 +218,8 @@ there are no published split results yet, so its URL box starts empty.
 5. If it is not a false merge, press **Not a split**, or **Unsure**. With
    **next after ruling** ticked, a ruling goes on to the next suggestion;
    **‹ Cell** and **Cell ›** step through the list of cells.
+   **All neurons** lists every cell's suggestions together; **Neuron** on a row
+   opens its cell alone.
 6. A site that is already two cells (cut before, by you or anyone) says
    "already separated". **Record split** on that row records it as a split
    found already separated, without an operation id. Nothing is recorded
