@@ -231,6 +231,21 @@ Verdicts go to the same CAVE table as merge verdicts
 Twig Splitter does not show merge verdicts. The list shows sites nobody has
 reviewed yet unless you change the **review** filter.
 
+### Predicting splits for your own neurons (experimental)
+
+In the **Twig Selector**, set **models** to **Split** or **Both** and run
+the queue as usual. The choice is remembered in your browser. A split result
+opens in the Twig Splitter with **Open in Twig Splitter**; tick several
+neurons and press **Open ticked splits** to go through them with the pane's
+run menu. Results are kept in this browser.
+
+The split model is **experimental**: on held-out test objects the true cut
+was in its top 5 for 18% of objects (43 of 240). It scans the 30 most
+suspicious places of a neuron; on a CPU it scans 5. No split model is served
+yet, so paste the URL of one in **split model**. How it works, and how it
+was compared with the cluster run:
+[SPLITTER_BROWSER.md](SPLITTER_BROWSER.md).
+
 The result file format, the design of the tab and what is still open are
 in [SPLITTER.md](SPLITTER.md). The python side is the `splitter` branch of
 twigcapture.
