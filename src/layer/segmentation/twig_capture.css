@@ -493,3 +493,14 @@
   opacity: 0.85;
   margin-left: 6px;
 }
+
+/* Splitter rows: the size of the cut decides whether it matters, so it gets a
+   line of its own instead of being cut off by the buttons. */
+.neuroglancer-twig-splitter-metaline {
+  flex-wrap: wrap;
+}
+
+.neuroglancer-twig-splitter-metaline .neuroglancer-twig-capture-meta {
+  flex: 1 0 100%;
+  white-space: normal;
+}

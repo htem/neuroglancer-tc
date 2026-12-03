@@ -104,6 +104,16 @@ const SPLIT_CATALOG_URL_KEY = "neuroglancer-twig-splitter-catalog-url";
 /** Rows per page. A neuron can have hundreds of sites. */
 const PAGE = 100;
 
+/** Per browser: whether a ruling goes on to the next suggestion. */
+const NEXT_AFTER_RULING_KEY = "neuroglancer-twig-splitter-next-after-ruling";
+function readNextAfterRuling(): boolean {
+  try {
+    return localStorage.getItem(NEXT_AFTER_RULING_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
 function fmt(x: number | null | undefined, digits = 2): string {
   return x === null || x === undefined || Number.isNaN(x)
     ? "–"
@@ -197,6 +207,11 @@ export class TwigSplitterTab extends Tab {
   private state: TwigSplitterState;
 
   private catalogUrl = "";
+  private cellNav = document.createElement("div");
+  private cellCount = document.createElement("span");
+  private prevCell: HTMLButtonElement | undefined;
+  private nextCell: HTMLButtonElement | undefined;
+  private nextAfterRuling = readNextAfterRuling();
   private catalog: SplitCatalogEntry[] = [];
   /** The newest run of each root in the catalog; built once per load. */
   private newest = new Map<string, SplitCatalogEntry>();
@@ -471,6 +486,44 @@ export class TwigSplitterTab extends Tab {
     search.appendChild(this.runSelect);
     row.appendChild(search);
 
+    // Through the catalog, in its own order.
+    this.cellNav.classList.add("neuroglancer-twig-capture-controls");
+    this.prevCell = this.button("‹ Cell", "The cell before this one.", () =>
+      this.stepCell(-1),
+    );
+    this.nextCell = this.button("Cell ›", "The next cell of the list.", () =>
+      this.stepCell(1),
+    );
+    this.cellCount.classList.add("neuroglancer-twig-capture-status");
+    const nextLabel = document.createElement("label");
+    nextLabel.classList.add("neuroglancer-twig-capture-next-option");
+    nextLabel.title =
+      "After Split, Not a split or Unsure, go to the next suggestion of this " +
+      "cell.";
+    const nextBox = document.createElement("input");
+    nextBox.type = "checkbox";
+    nextBox.checked = this.nextAfterRuling;
+    nextBox.addEventListener("change", () => {
+      this.nextAfterRuling = nextBox.checked;
+      try {
+        localStorage.setItem(
+          NEXT_AFTER_RULING_KEY,
+          nextBox.checked ? "1" : "0",
+        );
+      } catch {
+        // kept for this page only
+      }
+    });
+    nextLabel.append(nextBox, " next after ruling");
+    this.cellNav.append(
+      this.prevCell,
+      this.nextCell,
+      this.cellCount,
+      nextLabel,
+    );
+    row.appendChild(this.cellNav);
+    this.updateCellNav();
+
     if (this.catalogUrl) void this.loadCatalog(false);
     return row;
   }
@@ -544,6 +597,30 @@ export class TwigSplitterTab extends Tab {
       options.appendChild(option);
     }
     this.rootList.appendChild(options);
+    this.updateCellNav();
+  }
+
+  /** Where the open cell stands in the catalog; -1 when it is not in it. */
+  private cellIndex(): number {
+    const root = this.result?.root_id;
+    return root === undefined ? -1 : [...this.newest.keys()].indexOf(root);
+  }
+
+  private stepCell(delta: number) {
+    const roots = [...this.newest.keys()];
+    const i = this.cellIndex();
+    // From nothing open, either button starts at the first cell.
+    const root = roots[i < 0 ? 0 : i + delta];
+    if (root !== undefined) this.openRoot(root);
+  }
+
+  private updateCellNav() {
+    const total = this.newest.size;
+    const i = this.cellIndex();
+    this.cellCount.textContent =
+      total === 0 ? "" : i < 0 ? `${total} cells` : `cell ${i + 1} of ${total}`;
+    if (this.prevCell) this.prevCell.disabled = i <= 0;
+    if (this.nextCell) this.nextCell.disabled = total === 0 || i === total - 1;
   }
 
   /** The newest run of a root. */
@@ -802,6 +879,7 @@ export class TwigSplitterTab extends Tab {
 
   private render() {
     const result = this.result;
+    this.updateCellNav();
     const rows = result === undefined ? [] : this.filtered(result);
     this.seekMarked(rows);
     // Keep the scroll position across a rebuild of the SAME list: every
@@ -1115,6 +1193,7 @@ export class TwigSplitterTab extends Tab {
 
     const metaline = document.createElement("div");
     metaline.classList.add("neuroglancer-twig-capture-metaline");
+    metaline.classList.add("neuroglancer-twig-splitter-metaline");
     const meta = document.createElement("span");
     meta.classList.add("neuroglancer-twig-capture-meta");
     const size = smallerSideText(site);
@@ -1160,7 +1239,7 @@ export class TwigSplitterTab extends Tab {
                   "record the split. Click the row first to see them.",
         found
           ? () => void this.session.recordFound(result, site)
-          : () => void this.goTo(result, site, true),
+          : () => void this.splitAndAdvance(result, site),
       );
       split.disabled = status.posting || (cut && !record && !found);
       actions.appendChild(split);
@@ -1173,7 +1252,12 @@ export class TwigSplitterTab extends Tab {
           cut
             ? "Already cut, so there is no decision left to record."
             : `Record in twig_capture_decisions that ${help}`,
-          () => void this.session.recordVerdict(result, site, verdict),
+          () => {
+            // Taken before the verdict, which may filter this row out.
+            const next = this.siteAfter(result, site);
+            void this.session.recordVerdict(result, site, verdict);
+            this.advanceTo(result, next);
+          },
         );
         b.disabled = status.posting || cut;
         actions.appendChild(b);
@@ -1186,6 +1270,44 @@ export class TwigSplitterTab extends Tab {
   }
 
   // ---- acting on a row -------------------------------------------------------
+
+  /** The next site of the list still to be judged, if there is one. */
+  private siteAfter(
+    result: SplitResult,
+    site: SplitSite,
+  ): SplitSite | undefined {
+    const rows = this.filtered(result);
+    const i = rows.findIndex((s) => s.id === site.id);
+    return rows.slice(i + 1).find((s) => {
+      const status = this.session.status(result, s);
+      return (
+        status.verdict === undefined &&
+        !status.posting &&
+        !status.unrecorded &&
+        status.separated === undefined
+      );
+    });
+  }
+
+  private advanceTo(result: SplitResult, next: SplitSite | undefined) {
+    if (!this.nextAfterRuling || this.result !== result) return;
+    if (next === undefined) {
+      this.message("that was this cell's last suggestion to judge.", 3000);
+      return;
+    }
+    void this.goTo(result, next, false);
+  }
+
+  /** Cut, then move on; after a cut that did not happen, stay. */
+  private async splitAndAdvance(result: SplitResult, site: SplitSite) {
+    const next = this.siteAfter(result, site);
+    const outcome = await this.goTo(result, site, true);
+    // The reviewer may have gone to another row while the server worked.
+    if (this.state.site !== site.id) return;
+    if (outcome === "submitted" || outcome === "recorded") {
+      this.advanceTo(result, next);
+    }
+  }
 
   /**
    * Go to a site and arm it. From a row click, or the Split button, which
@@ -1206,8 +1328,9 @@ export class TwigSplitterTab extends Tab {
     }
     // The session resolves today's roots, fills the multicut tool and opens
     // it; it reports through StatusMessage and its `changed` re-renders.
-    if (viaButton) await this.session.split(result, site);
-    else await this.session.arm(result, site);
+    return viaButton
+      ? await this.session.split(result, site)
+      : await this.session.arm(result, site);
   }
 
   // ---- today's roots for the rows on screen ----------------------------------

@@ -97,7 +97,10 @@ export interface SplitterConnection {
   segmentsState?: { timestamp?: { value: number | undefined } };
   annotationToNanometers?(): ArrayLike<number> | undefined;
   /** Submits the points in the multicut tool; true when a cut was made. */
-  submitMulticut?(annotationToNanometers: ArrayLike<number>): Promise<boolean>;
+  submitMulticut?(
+    annotationToNanometers: ArrayLike<number>,
+    signal?: AbortSignal,
+  ): Promise<boolean>;
 }
 
 /** The site whose points this session put into the multicut tool. */

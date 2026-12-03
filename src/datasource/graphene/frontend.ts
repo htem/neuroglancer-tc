@@ -1739,7 +1739,10 @@ class GraphConnection extends SegmentationGraphSourceConnection {
   /** Multicuts sent to the server and not yet answered. */
   private multicutSubmits = 0;
 
-  async submitMulticut(annotationToNanometers: Float64Array): Promise<boolean> {
+  async submitMulticut(
+    annotationToNanometers: Float64Array,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const {
       state: { multicutState },
     } = this;
@@ -1779,6 +1782,7 @@ class GraphConnection extends SegmentationGraphSourceConnection {
             [...sources].map((x) =>
               selectionInNanometers(x, annotationToNanometers),
             ),
+            signal,
           );
         if (splitRoots.length === 0) {
           StatusMessage.showTemporaryMessage(`No split found.`, 3000);
@@ -2190,6 +2194,7 @@ class GrapheneGraphServerInterface {
   async splitSegmentsWithOperation(
     first: SegmentSelection[],
     second: SegmentSelection[],
+    signal?: AbortSignal,
   ): Promise<{ newRoots: bigint[]; operationId: string | undefined }> {
     const { fetchOkImpl, baseUrl } = this.httpSource;
     const promise = fetchOkImpl(`${baseUrl}/split?int64_as_str=1`, {
@@ -2198,6 +2203,7 @@ class GrapheneGraphServerInterface {
         sources: first.map((x) => [String(x.segmentId), ...x.position]),
         sinks: second.map((x) => [String(x.segmentId), ...x.position]),
       }),
+      signal,
     });
     const response = await withErrorMessageHTTP(promise, {
       initialMessage: `Splitting ${first.length} sources from ${second.length} sinks`,

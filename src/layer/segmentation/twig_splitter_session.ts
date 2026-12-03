@@ -99,6 +99,11 @@ const MULTICUT_TOOL_ID = "grapheneMulticutSegments";
 /** Chunkedgraph lookups in flight at once. */
 const LOOKUPS_AT_ONCE = 8;
 
+/** Say so when the server has not answered a cut in this long. */
+const SLOW_EDIT_MS = 8000;
+/** Give up on a cut the server has not answered in this long. */
+const EDIT_TIMEOUT_MS = 90000;
+
 /** The verdict cache is refetched on opening a file once it is this old. */
 const DECISIONS_MAX_AGE_MS = 30_000;
 
@@ -1278,7 +1283,7 @@ export class TwigSplitterSession extends RefCounted {
       const outcome = await this.arm(result, site);
       if (outcome !== "armed") return outcome;
     }
-    return this.submitArmed(result);
+    return this.submitArmed(result, site);
   }
 
   /**
@@ -1288,6 +1293,7 @@ export class TwigSplitterSession extends RefCounted {
    */
   private async submitArmed(
     result: SplitResult,
+    site: SplitSite,
   ): Promise<"submitted" | "not-submitted"> {
     const connection = this.connection();
     if (this.submitting()) {
@@ -1312,14 +1318,61 @@ export class TwigSplitterSession extends RefCounted {
       this.notify("use Submit in the multicut tool to make this cut.", 6000);
       return "not-submitted";
     }
+    // The request is retried silently while the server is busy, so a cut that
+    // is never answered would hold the pane. As for a merge.
+    const slow = setTimeout(
+      () =>
+        this.notify(
+          "the server has not answered this cut yet. It is retried while the " +
+            `server is busy, for up to ${EDIT_TIMEOUT_MS / 1000} s.`,
+          EDIT_TIMEOUT_MS - SLOW_EDIT_MS,
+        ),
+      SLOW_EDIT_MS,
+    );
     let cut = false;
     try {
-      cut = await connection.submitMulticut(scale);
+      cut = await connection.submitMulticut(
+        scale,
+        AbortSignal.timeout(EDIT_TIMEOUT_MS),
+      );
     } catch (e) {
-      this.notify(`the split failed: ${e}`, 8000);
+      await this.afterFailedSubmit(result, site, e);
+    } finally {
+      clearTimeout(slow);
     }
     if (cut) this.closeMulticutTool();
     return cut ? "submitted" : "not-submitted";
+  }
+
+  /**
+   * No answer is not "no cut": the edit may have gone through and only the
+   * reply been lost. The graph knows.
+   */
+  private async afterFailedSubmit(
+    result: SplitResult,
+    site: SplitSite,
+    error: unknown,
+  ) {
+    const svs = [
+      site.side_a.point.supervoxel_id,
+      site.side_b.point.supervoxel_id,
+    ];
+    const [rootA, rootB] = await Promise.all(svs.map((sv) => this.rootOf(sv)));
+    if (rootA === undefined || rootB === undefined || rootA === rootB) {
+      this.notify(`the split failed: ${error}`, 8000);
+      return;
+    }
+    if (this.rootsFile === result.name) {
+      this.roots.set(svs[0], rootA);
+      this.roots.set(svs[1], rootB);
+    }
+    this.clearPrefill();
+    this.changed.dispatch();
+    this.notify(
+      "the two sides ARE cut, but the server's reply was lost, so the split " +
+        "is not recorded. Press Record split on the row.",
+      12000,
+    );
   }
 
   /**

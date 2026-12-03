@@ -29,6 +29,13 @@ import { TwigSplitterTab } from "#src/layer/segmentation/twig_splitter_tab.js";
 import { NullarySignal } from "#src/util/signal.js";
 
 const CATALOG = "https://example.org/twigcapture_banc/split/";
+/** The "next after ruling" box. */
+function nextBox(t: { tab: TwigSplitterTab }): HTMLInputElement {
+  return t.tab.element.querySelector<HTMLInputElement>(
+    ".neuroglancer-twig-capture-next-option input",
+  )!;
+}
+
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function setup(options: { refusal?: string; state?: object } = {}) {
@@ -73,7 +80,7 @@ function setup(options: { refusal?: string; state?: object } = {}) {
       }),
     ),
     arm: vi.fn(async () => "armed" as const),
-    split: vi.fn(async () => "armed" as const),
+    split: vi.fn(async (): Promise<string> => "armed"),
     recordVerdict: vi.fn(async () => true),
     recordFound: vi.fn(async () => "recorded" as const),
   };
@@ -272,8 +279,9 @@ describe("TwigSplitterTab", () => {
     t.tab.dispose();
   });
 
-  it("a verdict button records and does not also arm or navigate", async () => {
+  it("a verdict button records and, without next after ruling, stays", async () => {
     const t = setup();
+    nextBox(t).click();
     const res = fixture();
     t.tab.openResult(res);
     const [split, notASplit, unsure] = t.buttons(t.rows()[1]);
@@ -292,6 +300,33 @@ describe("TwigSplitterTab", () => {
     expect(t.session.arm).not.toHaveBeenCalled();
     expect(t.session.split).not.toHaveBeenCalled();
     expect(t.moved).not.toHaveBeenCalled();
+    t.tab.dispose();
+  });
+
+  it("a verdict goes on to the next suggestion to judge", async () => {
+    const t = setup();
+    const res = fixture();
+    t.tab.openResult(res);
+    t.buttons(t.rows()[0])[1].click();
+    await tick();
+    expect(t.session.recordVerdict).toHaveBeenCalledTimes(1);
+    expect(t.session.arm).toHaveBeenCalledWith(res, res.sites[1]);
+    expect(t.session.split).not.toHaveBeenCalled();
+    t.tab.dispose();
+  });
+
+  it("a cut goes on only when it was made", async () => {
+    const t = setup();
+    const res = fixture();
+    t.tab.openResult(res);
+    t.session.split.mockResolvedValueOnce("not-submitted");
+    t.buttons(t.rows()[0])[0].click();
+    await tick();
+    expect(t.session.arm).not.toHaveBeenCalled();
+    t.session.split.mockResolvedValueOnce("submitted");
+    t.buttons(t.rows()[0])[0].click();
+    await tick();
+    expect(t.session.arm).toHaveBeenCalledWith(res, res.sites[1]);
     t.tab.dispose();
   });
 
@@ -315,7 +350,7 @@ describe("TwigSplitterTab", () => {
       ...t.buttons(t.rows()[0]),
       ...Array.from(
         t.tab.element.querySelectorAll<HTMLButtonElement>(
-          ".neuroglancer-twig-capture-controls button",
+          ".neuroglancer-twig-capture-controls button:not(:disabled)",
         ),
       ),
     ];

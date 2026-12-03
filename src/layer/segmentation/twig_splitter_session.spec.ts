@@ -1157,6 +1157,19 @@ describe("the Split button", () => {
     expect(w.session.status(w.res, site).armed).toBe(true);
   });
 
+  it("a cut whose reply was lost is seen in the graph, not called failed", async () => {
+    const w = world();
+    w.session.fileOpened(w.res);
+    w.connection.submitMulticut.mockImplementationOnce(async () => {
+      w.cutSite(0);
+      throw new Error("timed out");
+    });
+    expect(await w.session.split(w.res, w.res.sites[0])).toBe("not-submitted");
+    expect(w.session.status(w.res, w.res.sites[0]).separated).toBeDefined();
+    expect(w.messages.join()).toContain("ARE cut");
+    expect(w.posted).toHaveLength(0);
+  });
+
   it("does not submit twice while the server is asked", async () => {
     const w = world();
     w.session.fileOpened(w.res);
