@@ -30,6 +30,7 @@
   },
   {
    "type": "segmentation",
+   "selectedAlpha": 0.3,
    "source": "graphene://middleauth+https://cave.fanc-fly.com/segmentation/table/wclee_fly_cns_001",
    "toolBindings": {
     "M": "grapheneMergeSegments",
