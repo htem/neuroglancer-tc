@@ -30,6 +30,7 @@
   },
   {
    "type": "segmentation",
+   "selectedAlpha": 0.3,
    "source": "graphene://middleauth+https://cave.fanc-fly.com/segmentation/table/wclee_aedes_brain",
    "toolBindings": {
     "M": "grapheneMergeSegments",
