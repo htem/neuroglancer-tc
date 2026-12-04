@@ -918,3 +918,63 @@ row was made during development.
 A fixture for step 9 is `SPLIT_FIXTURE_TEXT` in `twig_splitter_fixture.ts`.
 Its ids are invented, so it shows the list and navigation but resolves no
 root; a real check needs a file written for a real neuron.
+
+---
+
+## 6. Swap review (contract 1)
+
+A **swap** is a cut on one object followed by a join of the kept piece to
+another object. The pane lists suggested swaps for a blinded review: it records
+verdicts and edits nothing. Code: `twig_swap_{result,decisions,marks,session,pane}.ts`;
+tests: `twig_swap.spec.ts`.
+
+**Files.** A served folder of its own, with `index.json` and
+`swap_<dataset>_<YYYYmmdd>[_<HHMMSS>].json`. Each `results` entry of the index
+has `file`, and optionally `mode: "swap"`, `timestamp` and `site_count`.
+
+```
+{"mode": "swap", "contract": 1, "dataset", "timestamp", "sites": [
+  {"id", "object_1", "object_2",
+   "join": {"point_1": {"nm": [x,y,z], "supervoxel_id"}, "point_2": {...}},
+   "cuts": [{"object": 1 | 2, "keep": {"nm", "supervoxel_id"},
+             "off": {"nm", "supervoxel_id"},
+             "keep_supervoxel_ids": [..], "off_supervoxel_ids": [..]}],
+   "center_nm"}]}
+```
+
+Every id is a string; site ids follow 1.3. The header's `mode`, `contract` and
+`dataset` are required. All cuts of a site are on one object, since `cut=` names
+one. A site that breaks a rule is dropped and counted. Fields not listed here are
+not read, and the list is in the file's order.
+
+**What a row shows.** Going to a swap selects the roots, in the state the layer
+shows, of the two join supervoxels, flies to `center_nm` and draws the join
+points (blue) and each cut's keep and off points with a line (red). The supervoxel
+lists are checked and not drawn. Nothing is selected while a multicut is in
+progress.
+
+**Rows.** In `twig_capture_decisions`, through `DecisionStore.postRow`, after
+`splitWriteRefusal`, on a press only:
+
+| button | `tag` |
+|---|---|
+| Swap | `swap_right` |
+| Join, wrong cut | `swap_wrong_cut` |
+| Not a swap | `swap_wrong` |
+| Unsure | `swap_unsure` |
+
+- `pt`, `pt2`: join points 1 and 2, in nm.
+- `tag2`: `src=<file stem>;site=<id>;kind=swap;cut=<1|2>;obj1=<root>;obj2=<root>`,
+  with the file's roots. No `cand=` and no `ctr=`.
+
+The latest row per `src` and `site` stands (2.7). Split lists query and read
+split tags only; swap lists query and read swap tags with `kind=swap` only.
+
+**How to open.** Enter the folder's URL in the Twig Splitter tab and press
+Connect. A folder that also holds split files lists those; its swap files then
+open by a link that names one. A local example is `testdata/twig_swap/` (three
+sites, invented ids): serve that folder with
+`Access-Control-Allow-Origin` and connect to it.
+
+Not verified in a browser: the drawn points, the layout, and a post or read of
+the new tags against CAVE.

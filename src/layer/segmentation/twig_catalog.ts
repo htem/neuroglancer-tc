@@ -37,6 +37,10 @@ export const MERGE_RESULT_FILE_PATTERN =
 /** Split result files: split_<root>_<YYYYmmdd>_<HHMMSS>.json. */
 export const SPLIT_RESULT_FILE_PATTERN = /^split_(\d+)_(\d{8})_(\d{6})\.json$/;
 
+/** What the Twig Splitter lists: split files, and swap files. */
+export const REVIEW_RESULT_FILE_PATTERN =
+  /^(?:split_(?=\d+_\d{8}_\d{6}\.json$)|swap_)([A-Za-z0-9_-]+?)_(\d{8})(?:_(\d{6}))?\.json$/;
+
 /** What a file name alone says about a result. */
 export interface ListedFile {
   file: string;
@@ -59,7 +63,9 @@ export function listedFile(
     root_id: m[1],
     timestamp:
       `${m[2].slice(0, 4)}-${m[2].slice(4, 6)}-${m[2].slice(6, 8)}` +
-      `T${m[3].slice(0, 2)}:${m[3].slice(2, 4)}:${m[3].slice(4, 6)}`,
+      (m[3] === undefined
+        ? ""
+        : `T${m[3].slice(0, 2)}:${m[3].slice(2, 4)}:${m[3].slice(4, 6)}`),
   };
 }
 

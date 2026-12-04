@@ -1,0 +1,290 @@
+/**
+ * @license
+ * Copyright 2026 Google Inc.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * Swap review: what must outlive the tab. The verdict cache and writer, and
+ * the swap on screen.
+ *
+ * IT NEVER EDITS THE SEGMENTATION. It reads roots, selects segments, draws
+ * points and, on a press, writes one row in CAVE after splitWriteRefusal.
+ */
+
+import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
+import {
+  DecisionStore,
+  decisionsAllowed,
+} from "#src/layer/segmentation/twig_capture_decisions.js";
+import { datasetForUrls } from "#src/layer/segmentation/twig_inference/datasets.js";
+import {
+  caveServer,
+  showOnly,
+  sourceUrls,
+} from "#src/layer/segmentation/twig_layer.js";
+import { splitWriteRefusal } from "#src/layer/segmentation/twig_splitter_decisions.js";
+import type {
+  SplitterConnection,
+  SplitterGraph,
+} from "#src/layer/segmentation/twig_splitter_prefill.js";
+import { multicutInUse } from "#src/layer/segmentation/twig_splitter_prefill.js";
+import type {
+  SwapDecision,
+  SwapVerdict,
+} from "#src/layer/segmentation/twig_swap_decisions.js";
+import {
+  fetchSwapDecisions,
+  foldSwapDecision,
+  postSwapDecision,
+  swapKey,
+} from "#src/layer/segmentation/twig_swap_decisions.js";
+import type { SwapMarkLayer } from "#src/layer/segmentation/twig_swap_marks.js";
+import type {
+  SwapResult,
+  SwapSite,
+} from "#src/layer/segmentation/twig_swap_result.js";
+import { swapMarks } from "#src/layer/segmentation/twig_swap_result.js";
+import { StatusMessage } from "#src/status.js";
+import { RefCounted } from "#src/util/disposable.js";
+import { NullarySignal } from "#src/util/signal.js";
+
+/** The verdicts are read again on opening a file once they are this old. */
+const DECISIONS_MAX_AGE_MS = 30_000;
+
+type TimedGraph = SplitterGraph & {
+  getRoot?(id: bigint, timestamp?: number): Promise<bigint>;
+};
+
+export class TwigSwapSession extends RefCounted {
+  changed = new NullarySignal();
+  /** swapKey of the swap on screen; "" when none is. */
+  shown = "";
+
+  private shows = 0;
+  private decisionStore: DecisionStore | undefined;
+  private decisionsFor = "";
+  private decisions = new Map<string, SwapDecision>();
+  private decisionsAt = 0;
+  private loading: Promise<void> | undefined;
+  /** This session's own rows, kept over a read that started before them. */
+  private ownPosts: { at: number; row: SwapDecision }[] = [];
+  private posting = new Set<string>();
+
+  constructor(
+    public layer: SegmentationUserLayer,
+    private marks: Pick<SwapMarkLayer, "draw" | "clear">,
+    private notify: (text: string, ms: number) => void = (text, ms) => {
+      StatusMessage.showTemporaryMessage(`Twig Splitter: ${text}`, ms);
+    },
+  ) {
+    super();
+  }
+
+  protected makeStore(server: string, datastack: string): DecisionStore {
+    return new DecisionStore(server, datastack);
+  }
+
+  private layerDatastack(): string | undefined {
+    return datasetForUrls(sourceUrls(this.layer))?.datastack;
+  }
+
+  // ---- verdicts --------------------------------------------------------------
+
+  /** Why a verdict on this file cannot be written; undefined when it can. */
+  refusal(result: SwapResult): string | undefined {
+    return splitWriteRefusal({
+      urls: sourceUrls(this.layer),
+      server: caveServer(this.layer),
+      layerDatastack: this.layerDatastack(),
+      fileDataset: result.dataset,
+    });
+  }
+
+  private store(): DecisionStore | undefined {
+    const server = caveServer(this.layer);
+    const datastack = this.layerDatastack();
+    if (server === undefined || datastack === undefined) return undefined;
+    const key = `${server}|${datastack}`;
+    if (this.decisionStore === undefined || key !== this.decisionsFor) {
+      this.decisionStore = this.makeStore(server, datastack);
+      this.decisionsFor = key;
+      this.decisions = new Map();
+      this.decisionsAt = 0;
+      this.loading = undefined;
+      this.ownPosts = [];
+    }
+    return this.decisionStore;
+  }
+
+  /** Every swap verdict of the datastack: one query, cached. Never rejects. */
+  async loadDecisions(force = false): Promise<void> {
+    if (!decisionsAllowed(sourceUrls(this.layer))) return;
+    const store = this.store();
+    if (store === undefined) return;
+    if (!force && Date.now() - this.decisionsAt < DECISIONS_MAX_AGE_MS) return;
+    if (this.loading !== undefined) return this.loading;
+    const key = this.decisionsFor;
+    const started = Date.now();
+    const loading = (async () => {
+      try {
+        const found = await fetchSwapDecisions(store);
+        if (this.decisionsFor !== key || this.wasDisposed) return;
+        this.ownPosts = this.ownPosts.filter((p) => p.at >= started);
+        for (const { row } of this.ownPosts) foldSwapDecision(found, row);
+        this.decisions = found;
+        this.decisionsAt = Date.now();
+        this.changed.dispatch();
+      } catch (e) {
+        this.notify(`could not read decisions: ${e}`, 5000);
+      }
+    })();
+    this.loading = loading;
+    try {
+      await loading;
+    } finally {
+      if (this.loading === loading) this.loading = undefined;
+    }
+  }
+
+  verdict(result: SwapResult, site: SwapSite): SwapDecision | undefined {
+    return this.decisions.get(swapKey(result.src, site.id));
+  }
+
+  isPosting(result: SwapResult, site: SwapSite): boolean {
+    return this.posting.has(swapKey(result.src, site.id));
+  }
+
+  /** Write one verdict. One post at a time per site. */
+  async record(
+    result: SwapResult,
+    site: SwapSite,
+    verdict: SwapVerdict,
+  ): Promise<boolean> {
+    const refusal = this.refusal(result);
+    if (refusal !== undefined) {
+      this.notify(`nothing was written: ${refusal}.`, 6000);
+      return false;
+    }
+    const store = this.store();
+    const key = swapKey(result.src, site.id);
+    if (store === undefined || this.posting.has(key)) return false;
+    const forStore = this.decisionsFor;
+    this.posting.add(key);
+    this.changed.dispatch();
+    try {
+      const row = await postSwapDecision(store, result.src, site, verdict);
+      if (this.decisionsFor === forStore) {
+        this.ownPosts.push({ at: Date.now(), row });
+        this.decisions.set(key, row);
+      }
+      return true;
+    } catch (e) {
+      this.notify(`decision NOT saved: ${e}`, 7000);
+      return false;
+    } finally {
+      this.posting.delete(key);
+      this.changed.dispatch();
+    }
+  }
+
+  // ---- the swap on screen ----------------------------------------------------
+
+  private graph(): TimedGraph | undefined {
+    return this.layer.displayState?.segmentationGroupState.value.graph.value as
+      | TimedGraph
+      | undefined;
+  }
+
+  /** The object's root in the state the layer shows. */
+  private async rootOf(sv: string): Promise<bigint | undefined> {
+    const graph = this.graph();
+    const connection = this.layer.graphConnection.value as
+      | SplitterConnection
+      | undefined;
+    const timestamp = connection?.segmentsState?.timestamp?.value;
+    try {
+      if (timestamp === undefined && graph?.getRootQuiet !== undefined) {
+        return await graph.getRootQuiet(BigInt(sv));
+      }
+      return await graph?.getRoot?.(BigInt(sv), timestamp);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Select only the two objects and draw the points. The objects are found
+   * from the join supervoxels; a layer without a graph takes the file's ids.
+   */
+  async show(result: SwapResult, site: SwapSite): Promise<boolean> {
+    const show = ++this.shows;
+    this.shown = swapKey(result.src, site.id);
+    this.marks.clear();
+    const datastack = this.layerDatastack();
+    if (datastack !== undefined && result.dataset !== datastack) {
+      this.notify(
+        `this result is for ${result.dataset}, but the layer is ${datastack}.`,
+        6000,
+      );
+      return false;
+    }
+    if (!this.marks.draw(swapMarks(site))) {
+      this.notify("the points could not be drawn on this layer.", 5000);
+    }
+    const graph = this.graph();
+    const multicut = graph?.state?.multicutState;
+    const inMulticut = () =>
+      multicut !== undefined &&
+      (multicutInUse(multicut) || multicut.focusSegment.value !== undefined);
+    const busy = () =>
+      this.notify(
+        "a multicut is in progress. Clear it to see the two objects.",
+        6000,
+      );
+    if (inMulticut()) {
+      busy();
+      return false;
+    }
+    let roots: (bigint | undefined)[];
+    if (graph?.getRoot === undefined) {
+      roots = [BigInt(site.object_1), BigInt(site.object_2)];
+    } else {
+      roots = await Promise.all([
+        this.rootOf(site.point_1.supervoxel_id),
+        this.rootOf(site.point_2.supervoxel_id),
+      ]);
+      if (show !== this.shows || this.wasDisposed) return false;
+    }
+    if (inMulticut()) {
+      busy();
+      return false;
+    }
+    const known = roots.filter((r) => r !== undefined);
+    if (known.length < 2) {
+      this.notify("the two objects could not be looked up.", 6000);
+      if (known.length === 0) return false;
+    } else if (known[0] === known[1]) {
+      this.notify(`the two objects are one cell now (${known[0]}).`, 6000);
+    }
+    showOnly(this.layer, [...new Set(known)]);
+    return true;
+  }
+
+  /** Nothing of this mode is on screen any more. */
+  clear() {
+    this.shows++;
+    this.shown = "";
+    this.marks.clear();
+  }
+}
