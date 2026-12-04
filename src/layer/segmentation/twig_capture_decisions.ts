@@ -69,6 +69,9 @@
  * cand=. Everything in this file that reads rows keys them on cand= and
  * skips a row without one, so the merge pane never sees a split row; the
  * splitter reads its own rows with liveQuery and writes them with postRow.
+ *
+ * A THIRD FAMILY, swap verdicts (tags swap_*; see twig_swap_decisions.ts),
+ * has site= and kind=swap, no cand=, and is read and written the same way.
  */
 
 /** The CAVE annotation table every Twig verdict goes into. */

@@ -59,6 +59,8 @@ import {
   TwigSplitterState,
 } from "#src/layer/segmentation/twig_splitter_state.js";
 import { TwigSplitterTab } from "#src/layer/segmentation/twig_splitter_tab.js";
+import { SwapMarkLayer } from "#src/layer/segmentation/twig_swap_marks.js";
+import { TwigSwapSession } from "#src/layer/segmentation/twig_swap_session.js";
 import {
   MeshLayer,
   MeshSource,
@@ -671,6 +673,10 @@ export class SegmentationUserLayer extends Base {
    * constructor subscribes to.
    */
   twigSplitterSession = this.registerDisposer(new TwigSplitterSession(this));
+  /** Swap review in the Twig Splitter tab; never serialised, never edits. */
+  twigSwapSession = this.registerDisposer(
+    new TwigSwapSession(this, new SwapMarkLayer(this)),
+  );
 
   bindSegmentListWidth(element: HTMLElement) {
     return bindSegmentListWidth(this.displayState, element);

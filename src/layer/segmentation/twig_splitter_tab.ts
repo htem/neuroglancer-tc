@@ -47,6 +47,7 @@ import {
   proofreadText,
 } from "#src/layer/segmentation/twig_capture_proofread.js";
 import {
+  REVIEW_RESULT_FILE_PATTERN,
   SPLIT_RESULT_FILE_PATTERN,
   fetchCatalogIndex,
   readStoredCatalogUrl,
@@ -82,6 +83,9 @@ import type {
   TwigSplitterSession,
 } from "#src/layer/segmentation/twig_splitter_session.js";
 import type { TwigSplitterState } from "#src/layer/segmentation/twig_splitter_state.js";
+import { SwapPane } from "#src/layer/segmentation/twig_swap_pane.js";
+import type { SwapCatalogEntry } from "#src/layer/segmentation/twig_swap_result.js";
+import { swapCatalogEntries } from "#src/layer/segmentation/twig_swap_result.js";
 import { StatusMessage } from "#src/status.js";
 import { removeChildren } from "#src/util/dom.js";
 import { Tab } from "#src/widget/tab_view.js";
@@ -100,9 +104,10 @@ import { Tab } from "#src/widget/tab_view.js";
  * v0.5 (2026-12-02): a cut refused for taking off labelled points only is
  * tried again with both sides labelled whole; v0.6: from the graph itself;
  * All neurons, and Neuron on its rows; v0.9: a reload keeps the list.
+ * v1.0 (2026-12-03): blinded review of swaps.
  */
-const TWIG_SPLITTER_VERSION = "v0.9";
-const TWIG_SPLITTER_DATE = "20261202";
+const TWIG_SPLITTER_VERSION = "v1.0";
+const TWIG_SPLITTER_DATE = "20261203";
 
 /**
  * The remembered split catalog, per browser and per dataset. Its own key, so
@@ -241,6 +246,12 @@ export class TwigSplitterTab extends Tab {
   private undoButton: HTMLButtonElement | undefined;
   private clearButton: HTMLButtonElement | undefined;
   private nextAfterRuling = readNextAfterRuling();
+  private nextLabel = document.createElement("label");
+  /** The swap list, once a catalogue with swap files has been read. */
+  private swap: SwapPane | undefined;
+  private swapEntries: SwapCatalogEntry[] = [];
+  /** What the swap list takes the place of. */
+  private splitParts: HTMLElement[] = [];
   private catalog: SplitCatalogEntry[] = [];
   /** The newest run of each root in the catalog; built once per load. */
   private newest = new Map<string, SplitCatalogEntry>();
@@ -314,7 +325,8 @@ export class TwigSplitterTab extends Tab {
     this.summary.classList.add("neuroglancer-twig-capture-summary");
     this.summary.classList.add("neuroglancer-twig-splitter-summary");
     element.appendChild(this.summary);
-    element.appendChild(this.makeFilterRow());
+    const filterRow = this.makeFilterRow();
+    element.appendChild(filterRow);
     const countRow = document.createElement("div");
     countRow.classList.add("neuroglancer-twig-capture-countrow");
     this.countEl.classList.add("neuroglancer-twig-capture-count");
@@ -324,6 +336,7 @@ export class TwigSplitterTab extends Tab {
     element.appendChild(countRow);
     this.listEl.classList.add("neuroglancer-twig-capture-list");
     element.appendChild(this.listEl);
+    this.splitParts.push(this.summary, filterRow, countRow, this.listEl);
 
     const footer = document.createElement("div");
     footer.classList.add("neuroglancer-twig-capture-version");
@@ -460,7 +473,12 @@ export class TwigSplitterTab extends Tab {
     if (this.publishing) return;
     this.syncFilterControls();
     const want = this.state.file;
-    if (
+    if (this.swap?.active) {
+      if (this.swap.has(want) || !want) this.swap.sync();
+      else void this.openFile(want);
+    } else if (this.swapEntries.some((e) => e.file === want)) {
+      this.enterSwap();
+    } else if (
       want &&
       want !== this.result?.name &&
       (this.catalogUrl || want.startsWith(LOCAL_RESULT_PREFIX))
@@ -498,6 +516,8 @@ export class TwigSplitterTab extends Tab {
       if (value !== this.catalogUrl) {
         // Another directory: the open file is not one of its files.
         this.closeResult();
+        this.leaveSwap();
+        this.swapEntries = [];
         this.setCatalog([]);
         this.catalogStatus.textContent = "";
       }
@@ -578,6 +598,7 @@ export class TwigSplitterTab extends Tab {
     this.allButton.disabled = true;
     search.appendChild(this.allButton);
     row.appendChild(search);
+    this.splitParts.push(search, this.cellNav);
 
     // Through the catalog, in its own order.
     this.cellNav.classList.add("neuroglancer-twig-capture-controls");
@@ -589,7 +610,7 @@ export class TwigSplitterTab extends Tab {
     );
     this.cellCount.classList.add("neuroglancer-twig-capture-status");
     this.undoButton = this.button("Undo cut", "", () => void this.undoCut());
-    const nextLabel = document.createElement("label");
+    const { nextLabel } = this;
     nextLabel.classList.add("neuroglancer-twig-capture-next-option");
     nextLabel.title =
       "After Split, Not a split or Unsure, go to the next suggestion of this " +
@@ -633,7 +654,11 @@ export class TwigSplitterTab extends Tab {
     this.session.forgetRoots();
     this.session.retryProofread();
     this.swept = { key: "", svs: new Set() };
-    void this.session.loadDecisions(true);
+    if (this.swap?.active) {
+      void this.layer.twigSwapSession.loadDecisions(true);
+    } else {
+      void this.session.loadDecisions(true);
+    }
     if (this.catalogUrl) void this.loadCatalog(true);
     this.render();
   }
@@ -647,19 +672,20 @@ export class TwigSplitterTab extends Tab {
       const index = await fetchCatalogIndex(
         base,
         force,
-        SPLIT_RESULT_FILE_PATTERN,
+        REVIEW_RESULT_FILE_PATTERN,
       );
       if (load !== this.catalogLoad || this.wasDisposed) return;
-      // Names recovered from a listing matched the split pattern, which is
-      // all a listing can say about a file's mode.
-      this.setCatalog(
-        splitCatalogEntries(
-          index.fromListing
-            ? index.results.map((e) => ({ ...(e as object), mode: "split" }))
-            : index.results,
-        ),
-      );
-      this.catalogStatus.textContent = `${this.catalog.length} file(s)`;
+      // A name recovered from a listing is all that says a file's mode.
+      const results = index.fromListing
+        ? index.results.map((e) => {
+            const entry = e as { file: string };
+            return { ...entry, mode: entry.file.split("_")[0] };
+          })
+        : index.results;
+      this.setCatalog(splitCatalogEntries(results));
+      this.swapEntries = swapCatalogEntries(results);
+      const n = this.catalog.length + this.swapEntries.length;
+      this.catalogStatus.textContent = `${n} file(s)`;
       this.catalogStatus.title = index.generated
         ? `index generated ${index.generated}`
         : "";
@@ -667,6 +693,16 @@ export class TwigSplitterTab extends Tab {
       // A shared link names a FILE. Open it here, once the catalog is in
       // hand, unless it is already showing.
       const want = this.state.file;
+      if (
+        this.swapEntries.some((e) => e.file === want) ||
+        (this.swapEntries.length > 0 &&
+          this.catalog.length === 0 &&
+          !want.startsWith(LOCAL_RESULT_PREFIX))
+      ) {
+        this.enterSwap();
+        return;
+      }
+      this.leaveSwap();
       if (want && want !== this.result?.name) void this.openFile(want);
       else if (this.state.all && this.all === undefined) void this.showAll();
     } catch (e) {
@@ -679,6 +715,56 @@ export class TwigSplitterTab extends Tab {
         6000,
       );
     }
+  }
+
+  /**
+   * Show the swap list in place of the split list. What the split list had
+   * open goes, with the points it put into the multicut tool.
+   */
+  private enterSwap() {
+    if (!this.swap?.active) {
+      this.allLoad++;
+      this.fileLoad++;
+      this.fetching = "";
+      this.all = undefined;
+      this.result = undefined;
+      this.session.clearPrefill();
+      this.session.fileClosed();
+      removeChildren(this.listEl);
+    }
+    if (this.swap === undefined) {
+      this.swap = new SwapPane({
+        layer: this.layer,
+        state: this.state,
+        session: this.layer.twigSwapSession,
+        button: (label, title, onClick) => this.button(label, title, onClick),
+        message: (text, ms) => this.message(text, ms),
+        publish: () => this.publish(),
+        base: () => this.base(),
+        catalogUrl: () => this.catalogUrl,
+        nextLabel: this.nextLabel,
+        nextAfterRuling: () => this.nextAfterRuling,
+      });
+      this.element.insertBefore(this.swap.element, this.element.lastChild);
+      this.registerDisposer(
+        this.layer.twigSwapSession.changed.add(() => this.scheduleRender()),
+      );
+    }
+    this.swap.activate();
+    for (const el of this.splitParts) el.style.display = "none";
+    this.swap.setEntries(this.swapEntries);
+  }
+
+  private leaveSwap() {
+    if (!this.swap?.active) return;
+    this.swap.deactivate();
+    for (const el of this.splitParts) el.style.display = "";
+    this.cellNav.appendChild(this.nextLabel);
+  }
+
+  disposed() {
+    this.swap?.dispose();
+    super.disposed();
   }
 
   /**
@@ -871,6 +957,7 @@ export class TwigSplitterTab extends Tab {
    * the layer's datastack: one that names none only navigates.
    */
   openResult(result: SplitResult) {
+    this.leaveSwap();
     this.leaveAll();
     this.result = result;
     this.page = 0;
@@ -1115,6 +1202,10 @@ export class TwigSplitterTab extends Tab {
   // ---- rendering -------------------------------------------------------------
 
   private render() {
+    if (this.swap?.active) {
+      this.swap.render();
+      return;
+    }
     const result = this.result;
     this.updateCellNav();
     const listed = this.listed();
