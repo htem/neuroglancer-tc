@@ -311,10 +311,14 @@ export class MergeModel {
 
   /** p(merge) for each patch ([3, 18, 128, 128] float32 each). */
   async scorePatches(patches: Float32Array[]): Promise<Float32Array> {
-    const n = patches.length;
-    if (this.gpu) return probs(await this.gpu.logitsFor(patches), n);
-    if (this.worker) return probs(await this.worker.logits(patches), n);
-    return probs(await ortLogits(this.ort, this.session, patches), n);
+    return probs(await this.logits(patches), patches.length);
+  }
+
+  /** The network's two logits for each patch, before the softmax. */
+  async logits(patches: Float32Array[]): Promise<Float32Array> {
+    if (this.gpu) return this.gpu.logitsFor(patches);
+    if (this.worker) return this.worker.logits(patches);
+    return ortLogits(this.ort, this.session, patches);
   }
 
   /**
@@ -326,20 +330,27 @@ export class MergeModel {
    * expanded here, a few at a time. Patches not yet started when `signal`
    * aborts are refused with an AbortError.
    */
-  scorePacked(
+  async scorePacked(
+    patches: Uint8Array[],
+    signal?: AbortSignal,
+  ): Promise<Float32Array> {
+    return probs(await this.logitsPacked(patches, signal), patches.length);
+  }
+
+  /** The network's two logits per packed patch; as `scorePacked`. */
+  logitsPacked(
     patches: Uint8Array[],
     signal?: AbortSignal,
   ): Promise<Float32Array> {
     const n = patches.length;
     const gpu = this.gpu;
-    if (gpu?.takesBytes)
-      return gpu.logitsFor(patches, signal).then((l) => probs(l, n));
+    if (gpu?.takesBytes) return gpu.logitsFor(patches, signal);
     const run = this.chain.then(async () => {
-      const out = new Float32Array(n);
+      const out = new Float32Array(2 * n);
       for (let k = 0; k < n; k += UNPACK_AT_ONCE) {
         if (signal?.aborted) throw new DOMException("cancelled", "AbortError");
         const part = patches.slice(k, k + UNPACK_AT_ONCE).map(unpackPatch);
-        out.set(await this.scorePatches(part), k);
+        out.set(await this.logits(part), 2 * k);
       }
       return out;
     });

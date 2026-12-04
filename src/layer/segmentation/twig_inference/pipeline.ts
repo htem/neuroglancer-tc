@@ -290,9 +290,10 @@ export async function getLeavesL2(
   return (j.leaf_ids ?? []).map(String);
 }
 
-async function getL2Attributes(
+export async function getL2Attributes(
   g: GraphAccess,
   ids: string[],
+  names: readonly string[] = ["rep_coord_nm", "max_dt_nm", "size_nm3"],
 ): Promise<Record<string, L2Attr>> {
   const app = g.info.app;
   if (!app) throw new Error("graph source has no L2 cache");
@@ -301,7 +302,7 @@ async function getL2Attributes(
     const part = ids.slice(i, i + 2000);
     const j = await json(
       g.fetchGraph(
-        `${app.l2CacheUrl}/table/${app.table}/attributes?int64_as_str=1&attribute_names=rep_coord_nm,max_dt_nm,size_nm3`,
+        `${app.l2CacheUrl}/table/${app.table}/attributes?int64_as_str=1&attribute_names=${names.join(",")}`,
         { method: "POST", body: JSON.stringify({ l2_ids: part }) },
       ),
     );
@@ -410,9 +411,13 @@ const PREFETCH_REGIONS = 2;
 const MAX_QUEUED_PATCHES = 512;
 
 /** How often a run hands Twig Capture its suggestions so far (ms). */
-const PARTIAL_EVERY_MS = 5000;
+export const PARTIAL_EVERY_MS = 5000;
 
-async function pool<T>(items: T[], n: number, f: (t: T) => Promise<void>) {
+export async function pool<T>(
+  items: T[],
+  n: number,
+  f: (t: T) => Promise<void>,
+) {
   let i = 0;
   await Promise.all(
     Array.from({ length: Math.min(n, items.length) }, async () => {
@@ -421,7 +426,7 @@ async function pool<T>(items: T[], n: number, f: (t: T) => Promise<void>) {
   );
 }
 
-function stamp(d: Date) {
+export function stamp(d: Date) {
   const p = (v: number) => String(v).padStart(2, "0");
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
@@ -532,6 +537,12 @@ export async function runTwigCapture(
   // Result rows from the pairs scored so far. Ids are the segment id, not
   // a rank: a partial result is refreshed as more are found, and a rank
   // would move under rows already merged or judged.
+  // Candidates seen touching the target (one voxel) in ANY region, scored there
+  // or not (the runner's touched_roots). Read when rows are written, so the
+  // order regions finish in does not matter.
+  const touchedPairs = new Set<string>();
+  const isGapPair = (seg: string, gapOnly: boolean | undefined) =>
+    !!gapOnly && !touchedPairs.has(seg);
   const buildCandidates = () =>
     [...best.entries()]
       .filter(([, b]) => b.p > P.reportThreshold)
@@ -543,6 +554,7 @@ export async function runTwigCapture(
         return {
           id: `cand_${seg}`,
           ...row,
+          gap_contact: isGapPair(seg, b.row.gap_contact),
           confidence: +b.p.toFixed(3),
           prob_merge: +b.p.toFixed(4),
           pred_local: +b.p.toFixed(2),
@@ -874,7 +886,7 @@ export async function runTwigCapture(
     // Neighbours touching the (simulated) neuron in the centre box, on a
     // worker (given a copy of the labels: the page keeps its own).
     const copy = rootLab.slice();
-    const { keep, rejects } = await timer.time("touching", () =>
+    const { keep, rejects, touched } = await timer.time("touching", () =>
       requestAsyncComputation(
         twigTouching,
         signal,
@@ -1003,6 +1015,7 @@ export async function runTwigCapture(
       rootLab,
       keep,
       rejects,
+      touched,
       sitesFor,
     };
   };
@@ -1014,6 +1027,7 @@ export async function runTwigCapture(
     hop: number,
   ) => {
     const { origin, svLab, rootTable, target, rootLab, keep, rejects } = prep;
+    for (const l of prep.touched) touchedPairs.add(String(rootTable.ids[l]));
     const svIds = ctx.sv.idTable.ids;
     const tCpu = performance.now();
     for (const [l, [why, ct, sz]] of rejects) {
@@ -1045,6 +1059,7 @@ export async function runTwigCapture(
         continue;
       }
       const { sites, touches } = prep.sitesFor.get(l)!;
+      if (touches) touchedPairs.add(String(rootTable.ids[l]));
       if (!sites.length) {
         reject(candId, "no_contact", stats);
         continue;
@@ -1448,7 +1463,7 @@ export async function runTwigCapture(
       contact_voxels: b.row.contact_voxels,
       cand_voxels: b.row.cand_voxels,
       // Reviewed and re-thresholded too, so keep the flag (as the runner).
-      gap_contact: b.row.gap_contact ?? false,
+      gap_contact: isGapPair(id, b.row.gap_contact),
     });
   }
 

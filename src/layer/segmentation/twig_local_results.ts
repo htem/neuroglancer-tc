@@ -123,6 +123,18 @@ async function idbAll<T>(store: string): Promise<T[]> {
   }
 }
 
+/** Every value whose key starts with `prefix`, without reading the others. */
+async function idbPrefix<T>(store: string, prefix: string): Promise<T[]> {
+  const db = await openTwigDb();
+  if (!db) return [];
+  try {
+    const range = IDBKeyRange.bound(prefix, prefix + "\uffff");
+    return await wrap(db.transaction(store).objectStore(store).getAll(range));
+  } catch {
+    return [];
+  }
+}
+
 export class LocalTwigResults {
   /** Every result, oldest first. */
   results: LocalResultJson[] = [];
@@ -200,5 +212,78 @@ export class LocalTwigResults {
     this.results = this.results.filter((r) => r.name !== name);
     void idbDelete(RESULTS, name);
     this.changed.dispatch();
+  }
+}
+
+/** A split result made in this browser: contract v1, plus `partial`. */
+export interface LocalSplitJson {
+  name: string;
+  mode: "split";
+  root_id: string;
+  dataset: string;
+  timestamp: string;
+  sites: any[];
+  params: Record<string, any>;
+  partial?: boolean;
+  stopped?: boolean;
+  [key: string]: unknown;
+}
+
+const SPLIT_KEY = "split:";
+
+/**
+ * Split results computed in this browser. Their own kind, under their own
+ * keys in the cache store: a viewer from before the split model, served from
+ * the same origin, reads every row of the results store as a merge result.
+ */
+export class LocalSplitResults {
+  /** Every result, oldest first. */
+  results: LocalSplitJson[] = [];
+  changed = new NullarySignal();
+  /** Names the Twig Splitter tab should open next: the first is shown. */
+  pendingOpen: string[] | undefined;
+  ready: Promise<void>;
+
+  constructor() {
+    this.ready = idbPrefix<LocalSplitJson>(CACHE, SPLIT_KEY).then((all) => {
+      for (const r of all)
+        if (r?.mode === "split" && !this.get(r.name)) this.results.push(r);
+      this.results.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+      if (all.length) this.changed.dispatch();
+    });
+  }
+
+  get(name: string) {
+    return this.results.find((r) => r.name === name);
+  }
+
+  /** Newest first; unfinished ones only with `partial`. */
+  forRoot(root: string, dataset: string | undefined, partial = false) {
+    return this.results
+      .filter(
+        (r) =>
+          r.root_id === root &&
+          (dataset === undefined || r.dataset === dataset) &&
+          (partial || r.partial !== true),
+      )
+      .reverse();
+  }
+
+  private put(result: LocalSplitJson) {
+    const i = this.results.findIndex((r) => r.name === result.name);
+    if (i >= 0) this.results[i] = result;
+    else this.results.push(result);
+    this.changed.dispatch();
+  }
+
+  add(result: LocalSplitJson) {
+    void idbPut(CACHE, SPLIT_KEY + result.name, result);
+    this.put(result);
+  }
+
+  /** The sites so far of a run still going: in memory only. */
+  setPartial(result: LocalSplitJson) {
+    const old = this.get(result.name);
+    if (old === undefined || old.partial === true) this.put(result);
   }
 }

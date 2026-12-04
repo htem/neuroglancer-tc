@@ -99,7 +99,9 @@
 .neuroglancer-twig-capture-main {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
+  /* A narrow panel: the neuron's chips go below the candidate's. */
+  flex-wrap: wrap;
 }
 
 .neuroglancer-twig-capture-prob {
@@ -430,11 +432,80 @@
   opacity: 1;
 }
 
+/*
+ * Twig Splitter (twig_splitter_tab.ts). It reuses the classes above for its
+ * frame, rows, chips and buttons; only what differs is here.
+ */
+
+/* The neuron line: root, proofread chip, run. One line that wraps. */
+.neuroglancer-twig-splitter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+}
+
+/* A row's place in the filtered list. Muted: it is for "the third one". */
+.neuroglancer-twig-splitter-rank {
+  color: #888;
+  font-family: monospace;
+  min-width: 2em;
+  text-align: right;
+}
+
+/* Which stages scored the site: A, B, C. Quieter than a flag. */
+.neuroglancer-twig-splitter-stage {
+  color: #9ab;
+  border-color: #456;
+}
+
+/* The latest verdict. A split is an edit that happened (green); "not a
+   split" is the common, uneventful answer (plain); unsure keeps the amber
+   of the base chip. */
+.neuroglancer-twig-splitter-verdict-split_executed {
+  color: #8fd18f;
+  border-color: #4f8f4f;
+}
+.neuroglancer-twig-splitter-verdict-split_rejected {
+  color: #bbb;
+  border-color: #555;
+}
+
+/* The site whose points are in the multicut tool right now. The chip mixes
+   the tool's own red and blue, since those are the two sides. */
+.neuroglancer-twig-splitter-armed {
+  color: #fff;
+  border-color: #777;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 60, 60, 0.45),
+    rgba(60, 110, 255, 0.45)
+  );
+}
+
+/* Previous / Next under a list of more than a page. */
+.neuroglancer-twig-splitter-pager {
+  justify-content: center;
+  padding: 6px 0;
+}
+
 /* "next after merge": a small per-browser option beside the list count. */
 .neuroglancer-twig-capture-next-option {
   white-space: nowrap;
   opacity: 0.85;
   margin-left: 6px;
+}
+
+/* Splitter rows: the size of the cut decides whether it matters, so it gets a
+   line of its own instead of being cut off by the buttons. */
+.neuroglancer-twig-splitter-metaline {
+  flex-wrap: wrap;
+}
+
+.neuroglancer-twig-splitter-metaline .neuroglancer-twig-capture-meta {
+  flex: 1 0 100%;
+  box-sizing: border-box;
+  white-space: normal;
 }
 
 /* The per-row overflow ("..."). Merge / Not a merge / Split needed stay on
@@ -468,14 +539,15 @@
 /* The candidate's id and its proofreading tag, as one flex item.
    `.neuroglancer-twig-capture-id` is `flex: 1` so the chips after it sit at
    the right edge; the tag belongs WITH the id, so the growing moves here and
-   the id shrinks to its text. `min-width: 0` keeps the id's ellipsis working
-   inside a flex child. */
+   the id shrinks to its text. It keeps its width: in a narrow panel the chips
+   after it wrap, where a box that shrank spilled its tag over them. */
 .neuroglancer-twig-capture-idbox {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
-  min-width: 0;
+  flex: 1 0 auto;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 .neuroglancer-twig-capture-idbox .neuroglancer-twig-capture-id {
   flex: 0 1 auto;
@@ -497,4 +569,36 @@
 }
 .neuroglancer-twig-capture-neuron-chip {
   cursor: pointer;
+}
+
+/* Twig Selector: merge is blue and split is red, on the model's address, its
+   buttons, its status and the button that opens its results. */
+.neuroglancer-twig-selector-merge {
+  --twig-selector-text: #8bf;
+  --twig-selector-fill: #1b4a80;
+}
+.neuroglancer-twig-selector-split {
+  --twig-selector-text: #f88;
+  --twig-selector-fill: #7a2222;
+}
+label.neuroglancer-twig-selector-merge,
+label.neuroglancer-twig-selector-split,
+.neuroglancer-twig-capture-tag.neuroglancer-twig-selector-merge,
+.neuroglancer-twig-capture-tag.neuroglancer-twig-selector-split {
+  color: var(--twig-selector-text);
+  border-color: var(--twig-selector-fill);
+}
+button.neuroglancer-twig-selector-merge,
+button.neuroglancer-twig-selector-split,
+.neuroglancer-twig-selector-merge > button,
+.neuroglancer-twig-selector-split > button {
+  background: var(--twig-selector-fill);
+  border-color: var(--twig-selector-text);
+}
+button.neuroglancer-twig-selector-merge:hover:not(:disabled),
+button.neuroglancer-twig-selector-split:hover:not(:disabled),
+.neuroglancer-twig-selector-merge > button:hover:not(:disabled),
+.neuroglancer-twig-selector-split > button:hover:not(:disabled) {
+  background: var(--twig-selector-fill);
+  filter: brightness(1.25);
 }

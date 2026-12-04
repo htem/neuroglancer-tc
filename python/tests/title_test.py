@@ -16,6 +16,10 @@
 import neuroglancer
 import numpy as np
 
+# The tab always names the application, not the state: APP_TITLE in
+# src/ui/title.ts.
+APP_TITLE = "neuroglancer - Twig Capture"
+
 
 def test_title(webdriver):
     a = np.array([[[255]]], dtype=np.uint8)
@@ -32,18 +36,18 @@ def test_title(webdriver):
 
     webdriver.sync()
 
-    assert webdriver.driver.title == "neuroglancer"
+    assert webdriver.driver.title == APP_TITLE
 
     with webdriver.viewer.txn() as s:
         s.title = "the title"
 
     webdriver.sync()
 
-    assert webdriver.driver.title == "the title - neuroglancer"
+    assert webdriver.driver.title == APP_TITLE
 
     with webdriver.viewer.txn() as s:
         s.title = None
 
     webdriver.sync()
 
-    assert webdriver.driver.title == "neuroglancer"
+    assert webdriver.driver.title == APP_TITLE

@@ -163,6 +163,27 @@ describe("twig volume ops match run_twigcapture_v2.py", () => {
     expect(nt.get(2)!.gap_contact).toBe(true);
   });
 
+  it("reports a touching label even when a filter drops it", () => {
+    // 1 and 2 share a 10 x 10 face; the contact cap of 5 rejects the pair.
+    const s: [number, number, number] = [20, 20, 20];
+    const lab = new Uint32Array(8000);
+    for (let z = 5; z < 15; ++z)
+      for (let y = 5; y < 15; ++y)
+        for (let x = 4; x < 16; ++x)
+          lab[x + 20 * (y + 20 * z)] = x < 10 ? 1 : 2;
+    const { keep, rejects, touched } = touchingLabelsCenter(lab, s, 1, {
+      border: 1,
+      minContact: 1,
+      maxContact: 5,
+      minSegment: 0,
+      gap: 1,
+      gapMode: "nontouching",
+    });
+    expect(keep.size).toBe(0);
+    expect(rejects.get(2)![0]).toBe("contact_above_max");
+    expect([...touched]).toEqual([2]);
+  });
+
   it("zoom(order=0) source indices", () => {
     const want = (fixture as any[])[0].mask_x_profile as number[];
     expect(
