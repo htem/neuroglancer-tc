@@ -970,7 +970,10 @@ progress.
     more than one cut, comma-separated in the file's order.
   - `obj1`, `obj2`: the roots shown, those of join points 1 and 2, looked up
     again at the press in the state the layer shows. If either lookup fails
-    nothing is written.
+    nothing is written. If they are not the roots selected when the swap
+    was shown, nothing is written, the new roots are selected and the pane
+    says "the objects were edited since; look again"; the next press records
+    them. A press on a swap not on screen shows it and writes nothing.
   - `file1`, `file2`: the file's `object_1` and `object_2`, only when either
     differs from `obj1` / `obj2`.
   - Length: 200 to 240 characters for a typical site (a split row: about 140), under 500 at the

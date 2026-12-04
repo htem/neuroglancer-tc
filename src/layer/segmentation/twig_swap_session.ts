@@ -70,6 +70,8 @@ export class TwigSwapSession extends RefCounted {
   changed = new NullarySignal();
   /** swapKey of the swap on screen; "" when none is. */
   shown = "";
+  /** The roots selected for the swap on screen; undefined until they are. */
+  private selected: bigint[] | undefined;
 
   private shows = 0;
   private decisionStore: DecisionStore | undefined;
@@ -195,6 +197,20 @@ export class TwigSwapSession extends RefCounted {
         );
         return false;
       }
+      // Only what is on screen is recorded.
+      if (this.shown !== key || this.selected === undefined) {
+        this.notify(
+          "the two objects are not shown; nothing was written.",
+          6000,
+        );
+        return false;
+      }
+      if (this.selected[0] !== root1 || this.selected[1] !== root2) {
+        this.selected = [root1, root2];
+        showOnly(this.layer, [...new Set(this.selected)]);
+        this.notify("the objects were edited since; look again.", 7000);
+        return false;
+      }
       const row = await postSwapDecision(store, result.src, site, verdict, {
         obj1: String(root1),
         obj2: String(root2),
@@ -245,6 +261,7 @@ export class TwigSwapSession extends RefCounted {
   async show(result: SwapResult, site: SwapSite): Promise<boolean> {
     const show = ++this.shows;
     this.shown = swapKey(result.src, site.id);
+    this.selected = undefined;
     this.marks.clear();
     const datastack = this.layerDatastack();
     if (datastack !== undefined && result.dataset !== datastack) {
@@ -293,6 +310,7 @@ export class TwigSwapSession extends RefCounted {
       this.notify(`the two objects are one cell now (${known[0]}).`, 6000);
     }
     showOnly(this.layer, [...new Set(known)]);
+    if (known.length === 2) this.selected = known;
     return true;
   }
 
@@ -300,6 +318,7 @@ export class TwigSwapSession extends RefCounted {
   clear() {
     this.shows++;
     this.shown = "";
+    this.selected = undefined;
     this.marks.clear();
   }
 }

@@ -693,13 +693,19 @@ describe("the swap list", () => {
     w.tab.dispose();
   });
 
-  it("records the roots looked up at the press, without the file's when equal", async () => {
+  it("an edit since the swap was shown: nothing written, the new roots shown", async () => {
     const w = world(opened);
     await settle();
     const r = parseSwapResult(NAME, TEXT);
-    // Edited since the swap was shown: the press asks again.
     w.roots.set(r.sites[0].point_1.supervoxel_id, BigInt(r.sites[0].object_1));
     w.roots.set(r.sites[0].point_2.supervoxel_id, BigInt(r.sites[0].object_2));
+    w.button(w.rows()[0], "Not a swap").click();
+    await settle();
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.messages).toContain("the objects were edited since; look again.");
+    expect(w.shown).toEqual([720575941234567891n, 720575941234567893n]);
+    expect(w.state.site).toBe(IDS[0]);
+    // The next press records what is now on screen, without the file's.
     w.button(w.rows()[0], "Not a swap").click();
     await settle();
     expect(w.posted[0].tag2).toBe(
@@ -707,6 +713,34 @@ describe("the swap list", () => {
         ";keep=76561197960265730;off=76561197960265731" +
         ";obj1=720575941234567891;obj2=720575941234567893",
     );
+    w.tab.dispose();
+  });
+
+  it("a press on a swap not on screen shows it and writes nothing", async () => {
+    const w = world(opened);
+    await settle();
+    w.button(w.rows()[2], "Swap").click();
+    await settle();
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.state.site).toBe(IDS[2]);
+    expect(w.shown).toEqual([720575941234568891n, 720575941234568899n]);
+    w.button(w.rows()[2], "Swap").click();
+    await settle();
+    expect(w.posted.map((p) => p.tag2.split(";")[1])).toEqual([
+      `site=${IDS[2]}`,
+    ]);
+    w.tab.dispose();
+  });
+
+  it("a swap whose objects could not be selected is not recorded", async () => {
+    const w = world();
+    const r = parseSwapResult(NAME, TEXT);
+    w.multicutState.focusSegment.value = 5n;
+    await w.session.show(r, r.sites[0]);
+    w.multicutState.focusSegment.value = undefined;
+    expect(await w.session.record(r, r.sites[0], "swap_wrong")).toBe(false);
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.messages.join()).toContain("not shown");
     w.tab.dispose();
   });
 
@@ -783,6 +817,8 @@ describe("the swap list", () => {
     expect(ids).toEqual([...IDS, ...[...IDS].reverse()]);
     expect(w.state.toJSON()).toMatchObject({ all: true });
     // A verdict belongs to its file: the same id in the other is untouched.
+    w.rows()[3].click();
+    await settle();
     w.button(w.rows()[3], "Swap").click();
     await settle();
     expect(w.posted[0].tag2).toContain(`src=${OTHER.slice(0, -5)};`);

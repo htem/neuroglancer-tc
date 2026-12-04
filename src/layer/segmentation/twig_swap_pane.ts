@@ -405,6 +405,11 @@ export class SwapPane {
     // Taken before the verdict, which may filter this row out.
     const next = this.after(row);
     const { current, load } = this;
+    // A swap not on screen is shown first; the next press records it.
+    if (host.session.shown !== swapKey(row.result.src, row.site.id)) {
+      this.goTo(row);
+      return;
+    }
     if (!(await host.session.record(row.result, row.site, verdict))) return;
     // The reviewer may have gone elsewhere, or hidden the panel.
     if (!this.active || load !== this.load || this.current !== current) return;
