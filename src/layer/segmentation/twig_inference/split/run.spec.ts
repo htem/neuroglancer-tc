@@ -285,6 +285,25 @@ describe("runTwigSplitter", () => {
     ).rejects.toThrow("device lost");
   });
 
+  it("fails, and does not hang, when the scan is waiting on a scorer that died", async () => {
+    const w = world();
+    w.ctx.em.cutout = async () => {
+      throw new Error("connection dropped");
+    };
+    await expect(
+      runTwigSplitter(
+        ROOT,
+        w.access as any,
+        w.ctx,
+        w.model,
+        w.files,
+        { ...OPTS, maxWaiting: 0 },
+        () => {},
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow("connection dropped");
+  }, 4000);
+
   it("refuses a dataset whose chunk grid does not fit its ids", async () => {
     const w = world();
     w.ctx.dataset = { ...dataset, graphChunk: [128, 128, 32] };

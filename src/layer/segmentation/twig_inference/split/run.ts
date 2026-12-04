@@ -86,6 +86,8 @@ export interface SplitOptions extends SplitScan {
   modelUrl: string;
   requestedRoot?: string;
   onPartial?: (partial: LocalSplitJson) => void;
+  /** Scored cuts the scan may run ahead by; for tests. */
+  maxWaiting?: number;
 }
 
 /** Larger neurons are refused, as by the cluster runner. */
@@ -192,8 +194,12 @@ export async function runTwigSplitter(
     found: 0,
   };
   const report = () => onProgress({ ...prog });
+  // What stopped the scoring half, if anything: the scan stops on it too.
+  let failed: unknown;
+  let scoringFailed = false;
   const check = () => {
     if (signal.aborted) throw new DOMException("cancelled", "AbortError");
+    if (scoringFailed) throw failed;
   };
   report();
   // As a merge run: label indices of earlier runs are not needed again.
@@ -453,8 +459,13 @@ export async function runTwigSplitter(
         NODES_AT_ONCE,
         async ({ node, nodeRank }) => {
           check();
-          while (waiting.length > MAX_WAITING && !signal.aborted)
+          while (
+            waiting.length > (opts.maxWaiting ?? MAX_WAITING) &&
+            !signal.aborted &&
+            !scoringFailed
+          )
             await new Promise<void>((r) => room.push(r));
+          check();
           const centre = [0, 1, 2].map((d) =>
             roundHalfEven(F[node * L2_COLUMNS + 4 + d] / svRes[d]),
           ) as unknown as Vec3;
@@ -510,9 +521,9 @@ export async function runTwigSplitter(
   // If either half fails, the other must not go on behind the next run.
   const scoring = score();
   const scanning = scan();
-  let failed: unknown;
   scoring.catch((e) => {
     failed = e;
+    scoringFailed = true;
     for (const f of room.splice(0)) f();
   });
   try {

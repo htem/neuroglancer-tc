@@ -697,7 +697,9 @@ export class TwigSplitterTab extends Tab {
         this.swapEntries.some((e) => e.file === want) ||
         (this.swapEntries.length > 0 &&
           this.catalog.length === 0 &&
-          !want.startsWith(LOCAL_RESULT_PREFIX))
+          !want.startsWith(LOCAL_RESULT_PREFIX)) ||
+        // a reload while the swap list shows All (no file is named then)
+        (this.swap?.active === true && !want && this.swapEntries.length > 0)
       ) {
         this.enterSwap();
         return;
