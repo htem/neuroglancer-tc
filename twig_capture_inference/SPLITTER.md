@@ -958,14 +958,25 @@ progress.
 
 | button | `tag` |
 |---|---|
-| Swap | `swap_right` |
+| Swap | `swap_correct` |
 | Join, wrong cut | `swap_wrong_cut` |
 | Not a swap | `swap_wrong` |
 | Unsure | `swap_unsure` |
 
 - `pt`, `pt2`: join points 1 and 2, in nm.
-- `tag2`: `src=<file stem>;site=<id>;kind=swap;cut=<1|2>;obj1=<root>;obj2=<root>`,
-  with the file's roots. No `cand=` and no `ctr=`.
+- `tag2`: `src=<file stem>;site=<id>;kind=swap;cut=<1|2>;keep=<sv>;off=<sv>;obj1=<root>;obj2=<root>[;file1=<root>;file2=<root>]`.
+  No `cand=` and no `ctr=`.
+  - `keep`, `off`: the supervoxels of the cut's keep and off points; with
+    more than one cut, comma-separated in the file's order.
+  - `obj1`, `obj2`: the roots shown, those of join points 1 and 2, looked up
+    again at the press in the state the layer shows. If either lookup fails
+    nothing is written.
+  - `file1`, `file2`: the file's `object_1` and `object_2`, only when either
+    differs from `obj1` / `obj2`.
+  - Length: 200 to 240 characters for a typical site (a split row: about 140), under 500 at the
+    contract's limits with three cuts. The table's `tag2` is a string column;
+    no length limit was found on the viewer side, and none was checked on
+    the server.
 
 The latest row per `src` and `site` stands (2.7). Split lists query and read
 split tags only; swap lists query and read swap tags with `kind=swap` only.

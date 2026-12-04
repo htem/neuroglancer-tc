@@ -47,7 +47,7 @@ import type { TwigSwapSession } from "#src/layer/segmentation/twig_swap_session.
 import { removeChildren } from "#src/util/dom.js";
 
 const VERDICT_HELP: Record<SwapVerdict, string> = {
-  swap_right: "Record that this swap is right.",
+  swap_correct: "Record that this swap is right.",
   swap_wrong_cut:
     "Record that the two ends belong together and the cut is wrong.",
   swap_wrong: "Record that this swap is wrong.",

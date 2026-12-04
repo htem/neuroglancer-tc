@@ -183,7 +183,22 @@ export class TwigSwapSession extends RefCounted {
     this.posting.add(key);
     this.changed.dispatch();
     try {
-      const row = await postSwapDecision(store, result.src, site, verdict);
+      // The roots on screen, asked again now: the row records what was seen.
+      const [root1, root2] = await Promise.all([
+        this.rootOf(site.point_1.supervoxel_id),
+        this.rootOf(site.point_2.supervoxel_id),
+      ]);
+      if (root1 === undefined || root2 === undefined) {
+        this.notify(
+          "could not look up the two objects; nothing was written.",
+          7000,
+        );
+        return false;
+      }
+      const row = await postSwapDecision(store, result.src, site, verdict, {
+        obj1: String(root1),
+        obj2: String(root2),
+      });
       if (this.decisionsFor === forStore) {
         this.ownPosts.push({ at: Date.now(), row });
         this.decisions.set(key, row);
