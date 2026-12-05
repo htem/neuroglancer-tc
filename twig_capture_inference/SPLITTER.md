@@ -968,7 +968,7 @@ gives; else the file's id), object 1 blue and object 2 green, the view at
 `center_nm`, the 2D cross-section 2.5 um across, the 3D zoomed to three times
 the farthest drawn point (4 to 20 um). Clicking an option also draws its join
 points (blue) and each cut's keep and off points with a line (red), and shows
-its `off_supervoxel_ids` in magenta in a helper layer "swap piece": the
+its `off_supervoxel_ids` (the piece inside the writer's window, up to a few thousand) in magenta in a helper layer "swap piece": the
 dataset's watershed (`TwigDataset.supervoxelUrl`, precomputed, mesh
 subsource off, so 2D only), never serialised, removed when the swap list
 goes. While the swap list is up and nothing is shown, no segment is drawn

@@ -133,13 +133,12 @@ export class SwapView implements SwapViewLike {
       const seg = existing.layer as SegmentationUserLayer | null;
       const group = seg?.displayState?.segmentationGroupState.value;
       if (group !== undefined) {
+        // In one call each: a piece can hold thousands of supervoxels.
+        const ids = supervoxels.map((sv) => BigInt(sv));
         group.visibleSegments.clear();
         group.selectedSegments.clear();
-        for (const sv of supervoxels) {
-          const id = BigInt(sv);
-          group.selectedSegments.add(id);
-          group.visibleSegments.set(id, true);
-        }
+        group.selectedSegments.add(ids);
+        group.visibleSegments.set(ids, true);
         return true;
       }
       this.removePiece();
