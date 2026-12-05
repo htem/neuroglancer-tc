@@ -105,9 +105,11 @@ import { Tab } from "#src/widget/tab_view.js";
  * tried again with both sides labelled whole; v0.6: from the graph itself;
  * All neurons, and Neuron on its rows; v0.9: a reload keeps the list.
  * v1.0 (2026-12-03): blinded review of swaps.
+ * v1.1 (2026-12-05): a swap site lists its options and the reviewer picks
+ * one; the site is framed, the objects coloured, the piece shown.
  */
-const TWIG_SPLITTER_VERSION = "v1.0";
-const TWIG_SPLITTER_DATE = "20261203";
+const TWIG_SPLITTER_VERSION = "v1.1";
+const TWIG_SPLITTER_DATE = "20261205";
 
 /**
  * The remembered split catalog, per browser and per dataset. Its own key, so

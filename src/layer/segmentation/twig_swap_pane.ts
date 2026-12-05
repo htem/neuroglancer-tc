@@ -19,40 +19,70 @@
  * when the catalogue holds swap files. Controls and rows only: verdicts and
  * the swap on screen are in TwigSwapSession.
  *
- * Blinded: rows are in the file's order and show an id and the object the
- * cut is on.
+ * Blinded: rows are sites in the file's order, each with its options in the
+ * file's order, labelled by what they do.
  */
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 import { flyToNm } from "#src/layer/segmentation/twig_layer.js";
 import { runPool } from "#src/layer/segmentation/twig_pool.js";
 import type { TwigSplitterState } from "#src/layer/segmentation/twig_splitter_state.js";
-import type { SwapVerdict } from "#src/layer/segmentation/twig_swap_decisions.js";
+import type {
+  SwapChoice,
+  SwapDecision,
+  SwapSiteVerdict,
+} from "#src/layer/segmentation/twig_swap_decisions.js";
 import {
-  SWAP_TAGS,
+  SWAP_SITE_TAGS,
   SWAP_VERDICT_LABELS,
   swapKey,
 } from "#src/layer/segmentation/twig_swap_decisions.js";
 import type {
   SwapCatalogEntry,
+  SwapOption,
   SwapResult,
   SwapSite,
 } from "#src/layer/segmentation/twig_swap_result.js";
 import {
+  optionLabels,
   parseSwapResult,
   shortSwapId,
   swapReviewFilter,
 } from "#src/layer/segmentation/twig_swap_result.js";
 import type { TwigSwapSession } from "#src/layer/segmentation/twig_swap_session.js";
+import { SWAP_COLORS } from "#src/layer/segmentation/twig_swap_view.js";
 import { removeChildren } from "#src/util/dom.js";
 
-const VERDICT_HELP: Record<SwapVerdict, string> = {
-  swap_correct: "Record that this swap is right.",
-  swap_wrong_cut:
-    "Record that the two ends belong together and the cut is wrong.",
-  swap_wrong: "Record that this swap is wrong.",
+const VERDICT_HELP: Record<SwapSiteVerdict | "swap_choice", string> = {
+  swap_choice: "Record that this option is the right fix.",
+  swap_leave: "Record that the two objects are right as they are.",
+  swap_other: "Record that the right fix is none of these.",
   swap_unsure: "Record that this needs a second opinion.",
 };
+
+/** What a verdict says, in the words of the site's rows. */
+export function verdictLabel(site: SwapSite, d: SwapDecision): string {
+  if (d.tag !== "swap_choice") return SWAP_VERDICT_LABELS[d.tag];
+  const i = site.options.findIndex((o) => o.id === d.option);
+  return i < 0 ? SWAP_VERDICT_LABELS.swap_choice : optionLabels(site)[i];
+}
+
+/** A label with the object numbers in the objects' colours. */
+function labelElement(text: string): HTMLElement {
+  const el = document.createElement("span");
+  for (const part of text.split(/\b([12])\b/)) {
+    if (part === "1" || part === "2") {
+      const n = document.createElement("span");
+      n.textContent = part;
+      n.style.color = part === "1" ? SWAP_COLORS.object1 : SWAP_COLORS.object2;
+      n.style.fontWeight = "bold";
+      el.appendChild(n);
+    } else if (part !== "") {
+      el.appendChild(document.createTextNode(part));
+    }
+  }
+  return el;
+}
 
 const FILES_AT_ONCE = 6;
 const PAGE = 100;
@@ -176,6 +206,7 @@ export class SwapPane {
     this.active = true;
     this.element.style.display = "contents";
     this.nav.appendChild(this.host.nextLabel);
+    this.host.session.listShown(true);
   }
 
   deactivate() {
@@ -226,6 +257,13 @@ export class SwapPane {
       }
     } else if (state.all && !this.all) {
       void this.showAll();
+    } else if (
+      !state.all &&
+      this.results.length === 0 &&
+      this.fetching === "" &&
+      this.entries.length > 0
+    ) {
+      void this.open(this.entries[0].file);
     }
   }
 
@@ -372,18 +410,19 @@ export class SwapPane {
     this.render();
   }
 
-  private goTo(row: Row) {
+  private goTo(row: Row, option?: SwapOption) {
     const { host } = this;
     host.state.site = row.site.id;
     host.publish();
-    this.mark(row);
     if (!flyToNm(host.layer, row.site.center_nm)) {
       host.message(
         "the viewer's coordinate space is not in metres; cannot navigate.",
         4000,
       );
     }
-    void host.session.show(row.result, row.site);
+    // Before mark(), whose render then marks the option shown.
+    void host.session.show(row.result, row.site, option);
+    this.mark(row);
   }
 
   /** The next swap of the list still to be judged. */
@@ -400,17 +439,23 @@ export class SwapPane {
       );
   }
 
-  private async rule(row: Row, verdict: SwapVerdict) {
+  private async rule(row: Row, choice: SwapChoice) {
     const { host } = this;
+    const { session } = host;
     // Taken before the verdict, which may filter this row out.
     const next = this.after(row);
     const { current, load } = this;
-    // A swap not on screen is shown first; the next press records it.
-    if (host.session.shown !== swapKey(row.result.src, row.site.id)) {
-      this.goTo(row);
+    const option = choice.tag === "swap_choice" ? choice.option : undefined;
+    // A site or an option not on screen is shown first; the next press
+    // records it.
+    if (
+      session.shown !== swapKey(row.result.src, row.site.id) ||
+      (option !== undefined && session.shownOption !== option.id)
+    ) {
+      this.goTo(row, option);
       return;
     }
-    if (!(await host.session.record(row.result, row.site, verdict))) return;
+    if (!(await session.record(row.result, row.site, choice))) return;
     // The reviewer may have gone elsewhere, or hidden the panel.
     if (!this.active || load !== this.load || this.current !== current) return;
     if (!host.nextAfterRuling()) return;
@@ -510,16 +555,17 @@ export class SwapPane {
     const { result, site } = row;
     const verdict = session.verdict(result, site);
     const posting = session.isPosting(result, site);
+    const isCurrent = this.current?.site === site;
+    const onScreen =
+      isCurrent && session.shown === swapKey(result.src, site.id);
     const el = document.createElement("div");
     el.classList.add("neuroglancer-twig-capture-row");
     el.title = [
-      `swap ${site.id}`,
+      `site ${site.id}`,
       `object 1: ${site.object_1}`,
       `object 2: ${site.object_2}`,
     ].join("\n");
-    if (this.current?.site === site) {
-      el.classList.add("neuroglancer-twig-capture-row-shared");
-    }
+    if (isCurrent) el.classList.add("neuroglancer-twig-capture-row-shared");
     if (verdict !== undefined) {
       el.classList.add("neuroglancer-twig-capture-row-done");
     }
@@ -533,31 +579,62 @@ export class SwapPane {
     };
     add(shortSwapId(site.id), "neuroglancer-twig-capture-id");
     add(
-      `cut on object ${site.cutObject}`,
+      `${site.options.length} option${site.options.length === 1 ? "" : "s"}`,
       "neuroglancer-twig-capture-tag",
-      "neuroglancer-twig-selector-split",
     );
     if (posting) {
       add("…", "neuroglancer-twig-capture-tag");
     } else if (verdict !== undefined) {
-      add(SWAP_VERDICT_LABELS[verdict.tag], "neuroglancer-twig-capture-tag");
+      const tag = document.createElement("span");
+      tag.classList.add("neuroglancer-twig-capture-tag");
+      tag.appendChild(labelElement(verdictLabel(site, verdict)));
+      main.appendChild(tag);
     }
     el.appendChild(main);
+    el.addEventListener("click", () => this.goTo(row));
+    if (!isCurrent) return el;
+
+    const labels = optionLabels(site);
+    site.options.forEach((option, i) => {
+      const o = document.createElement("div");
+      o.classList.add("neuroglancer-twig-swap-option");
+      o.title = `option ${option.id}`;
+      if (onScreen && session.shownOption === option.id) {
+        o.classList.add("neuroglancer-twig-swap-option-shown");
+      }
+      if (verdict?.tag === "swap_choice" && verdict.option === option.id) {
+        o.classList.add("neuroglancer-twig-swap-option-chosen");
+      }
+      o.appendChild(labelElement(labels[i]));
+      if (allowed) {
+        const b = this.host.button(
+          posting ? "…" : SWAP_VERDICT_LABELS.swap_choice,
+          VERDICT_HELP.swap_choice,
+          () => void this.rule(row, { tag: "swap_choice", option }),
+        );
+        b.disabled = posting;
+        o.appendChild(b);
+      }
+      o.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.goTo(row, option);
+      });
+      el.appendChild(o);
+    });
     if (allowed) {
       const actions = document.createElement("div");
       actions.classList.add("neuroglancer-twig-capture-actions");
-      for (const tag of SWAP_TAGS) {
+      for (const tag of SWAP_SITE_TAGS) {
         const b = this.host.button(
           posting ? "…" : SWAP_VERDICT_LABELS[tag],
           VERDICT_HELP[tag],
-          () => void this.rule(row, tag),
+          () => void this.rule(row, { tag }),
         );
         b.disabled = posting;
         actions.appendChild(b);
       }
       el.appendChild(actions);
     }
-    el.addEventListener("click", () => this.goTo(row));
     return el;
   }
 }

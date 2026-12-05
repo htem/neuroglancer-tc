@@ -18,8 +18,10 @@
  * Swap review: what must outlive the tab. The verdict cache and writer, and
  * the swap on screen.
  *
- * IT NEVER EDITS THE SEGMENTATION. It reads roots, selects segments, draws
- * points and, on a press, writes one row in CAVE after splitWriteRefusal.
+ * IT NEVER EDITS THE SEGMENTATION. It reads roots, selects and colours
+ * segments, draws points, shows the piece an option takes off in a helper
+ * layer on the watershed and, on a press, writes one row in CAVE after
+ * splitWriteRefusal. Nothing is put into the multicut tool.
  */
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
@@ -40,8 +42,8 @@ import type {
 } from "#src/layer/segmentation/twig_splitter_prefill.js";
 import { multicutInUse } from "#src/layer/segmentation/twig_splitter_prefill.js";
 import type {
+  SwapChoice,
   SwapDecision,
-  SwapVerdict,
 } from "#src/layer/segmentation/twig_swap_decisions.js";
 import {
   fetchSwapDecisions,
@@ -51,10 +53,18 @@ import {
 } from "#src/layer/segmentation/twig_swap_decisions.js";
 import type { SwapMarkLayer } from "#src/layer/segmentation/twig_swap_marks.js";
 import type {
+  SwapOption,
   SwapResult,
   SwapSite,
 } from "#src/layer/segmentation/twig_swap_result.js";
-import { swapMarks } from "#src/layer/segmentation/twig_swap_result.js";
+import {
+  SITE_FIELD_NM,
+  offcut,
+  siteField3d,
+  swapMarks,
+} from "#src/layer/segmentation/twig_swap_result.js";
+import type { SwapViewLike } from "#src/layer/segmentation/twig_swap_view.js";
+import { SwapView } from "#src/layer/segmentation/twig_swap_view.js";
 import { StatusMessage } from "#src/status.js";
 import { RefCounted } from "#src/util/disposable.js";
 import { NullarySignal } from "#src/util/signal.js";
@@ -68,8 +78,10 @@ type TimedGraph = SplitterGraph & {
 
 export class TwigSwapSession extends RefCounted {
   changed = new NullarySignal();
-  /** swapKey of the swap on screen; "" when none is. */
+  /** swapKey of the site on screen; "" when none is. */
   shown = "";
+  /** The id of the option on screen; "" for the site as it is. */
+  shownOption = "";
   /** The roots selected for the swap on screen; undefined until they are. */
   private selected: bigint[] | undefined;
 
@@ -89,6 +101,7 @@ export class TwigSwapSession extends RefCounted {
     private notify: (text: string, ms: number) => void = (text, ms) => {
       StatusMessage.showTemporaryMessage(`Twig Splitter: ${text}`, ms);
     },
+    private view: SwapViewLike = new SwapView(layer),
   ) {
     super();
   }
@@ -167,11 +180,14 @@ export class TwigSwapSession extends RefCounted {
     return this.posting.has(swapKey(result.src, site.id));
   }
 
-  /** Write one verdict. One post at a time per site. */
+  /**
+   * Write one verdict. One post at a time per site. An option is recorded
+   * only while it is the one on screen.
+   */
   async record(
     result: SwapResult,
     site: SwapSite,
-    verdict: SwapVerdict,
+    choice: SwapChoice,
   ): Promise<boolean> {
     const refusal = this.refusal(result);
     if (refusal !== undefined) {
@@ -186,10 +202,7 @@ export class TwigSwapSession extends RefCounted {
     this.changed.dispatch();
     try {
       // The roots on screen, asked again now: the row records what was seen.
-      const [root1, root2] = await Promise.all([
-        this.rootOf(site.point_1.supervoxel_id),
-        this.rootOf(site.point_2.supervoxel_id),
-      ]);
+      const [root1, root2] = await this.rootsOf(site);
       if (root1 === undefined || root2 === undefined) {
         this.notify(
           "could not look up the two objects; nothing was written.",
@@ -205,13 +218,20 @@ export class TwigSwapSession extends RefCounted {
         );
         return false;
       }
+      if (
+        choice.tag === "swap_choice" &&
+        this.shownOption !== choice.option.id
+      ) {
+        this.notify("that option is not shown; nothing was written.", 6000);
+        return false;
+      }
       if (this.selected[0] !== root1 || this.selected[1] !== root2) {
         this.selected = [root1, root2];
         showOnly(this.layer, [...new Set(this.selected)]);
         this.notify("the objects were edited since; look again.", 7000);
         return false;
       }
-      const row = await postSwapDecision(store, result.src, site, verdict, {
+      const row = await postSwapDecision(store, result.src, site, choice, {
         obj1: String(root1),
         obj2: String(root2),
       });
@@ -255,14 +275,36 @@ export class TwigSwapSession extends RefCounted {
   }
 
   /**
-   * Select only the two objects and draw the points. The objects are found
-   * from the join supervoxels; a layer without a graph takes the file's ids.
+   * Today's roots of the two objects, through a point on each. An object no
+   * option has a point on is taken as the file's id.
    */
-  async show(result: SwapResult, site: SwapSite): Promise<boolean> {
+  private rootsOf(site: SwapSite): Promise<(bigint | undefined)[]> {
+    const anchors = [site.anchor_1, site.anchor_2];
+    const files = [site.object_1, site.object_2];
+    return Promise.all(
+      anchors.map((p, i) =>
+        p === undefined ? BigInt(files[i]) : this.rootOf(p.supervoxel_id),
+      ),
+    );
+  }
+
+  /**
+   * Select only the two objects, in their colours, and frame the site; with
+   * an option, draw its points and colour the piece it takes off. The
+   * objects are found from a supervoxel on each; a layer without a graph
+   * takes the file's ids.
+   */
+  async show(
+    result: SwapResult,
+    site: SwapSite,
+    option?: SwapOption,
+  ): Promise<boolean> {
     const show = ++this.shows;
     this.shown = swapKey(result.src, site.id);
+    this.shownOption = option?.id ?? "";
     this.selected = undefined;
     this.marks.clear();
+    this.view.showPiece([]);
     const datastack = this.layerDatastack();
     if (datastack !== undefined && result.dataset !== datastack) {
       this.notify(
@@ -271,7 +313,8 @@ export class TwigSwapSession extends RefCounted {
       );
       return false;
     }
-    if (!this.marks.draw(swapMarks(site))) {
+    this.view.zoom(SITE_FIELD_NM, siteField3d(site, option));
+    if (option !== undefined && !this.marks.draw(swapMarks(option))) {
       this.notify("the points could not be drawn on this layer.", 5000);
     }
     const graph = this.graph();
@@ -292,10 +335,7 @@ export class TwigSwapSession extends RefCounted {
     if (graph?.getRoot === undefined) {
       roots = [BigInt(site.object_1), BigInt(site.object_2)];
     } else {
-      roots = await Promise.all([
-        this.rootOf(site.point_1.supervoxel_id),
-        this.rootOf(site.point_2.supervoxel_id),
-      ]);
+      roots = await this.rootsOf(site);
       if (show !== this.shows || this.wasDisposed) return false;
     }
     if (inMulticut()) {
@@ -310,15 +350,28 @@ export class TwigSwapSession extends RefCounted {
       this.notify(`the two objects are one cell now (${known[0]}).`, 6000);
     }
     showOnly(this.layer, [...new Set(known)]);
+    this.view.colorObjects(roots[0], roots[1]);
     if (known.length === 2) this.selected = known;
+    const piece = offcut(option);
+    if (!this.view.showPiece(piece)) {
+      this.notify("the piece cannot be shown on this layer.", 5000);
+    }
     return true;
+  }
+
+  /** The swap list is up: no segment shows until a site does. */
+  listShown(on: boolean) {
+    this.view.hideUnselected(on);
   }
 
   /** Nothing of this mode is on screen any more. */
   clear() {
     this.shows++;
     this.shown = "";
+    this.shownOption = "";
     this.selected = undefined;
     this.marks.clear();
+    this.view.clear();
+    this.view.hideUnselected(false);
   }
 }

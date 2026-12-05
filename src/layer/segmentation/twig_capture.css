@@ -173,6 +173,31 @@
   opacity: 0.55;
 }
 
+/* The options of the site on screen, under its row. */
+.neuroglancer-twig-swap-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-left: 12px;
+  padding: 2px 4px;
+  border-left: 2px solid transparent;
+}
+
+.neuroglancer-twig-swap-option:hover {
+  background-color: #3a3a3a;
+}
+
+.neuroglancer-twig-swap-option-shown {
+  border-left-color: #ff2fd0;
+  background-color: #2c2c3a;
+}
+
+.neuroglancer-twig-swap-option-chosen {
+  font-weight: bold;
+}
+
 .neuroglancer-twig-capture-row-failed {
   background-color: #3a2020;
 }

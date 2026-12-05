@@ -15,22 +15,27 @@
  */
 
 /**
- * Swap verdicts: the third family of rows in twig_capture_decisions.
+ * Swap verdicts: the third family of rows in twig_capture_decisions. One
+ * verdict per site: the option the reviewer picked, or none of them.
  *
- *   pt    join point 1 (object 1), in NANOMETRES
- *   pt2   join point 2 (object 2)
- *   tag   swap_correct | swap_wrong_cut | swap_wrong | swap_unsure
- *   tag2  src=<file stem>;site=<id>;kind=swap;cut=<1|2>;keep=<sv>;off=<sv>
+ *   pt    a point on object 1, in NANOMETRES (the site's centre if none)
+ *   pt2   a point on object 2
+ *   tag   swap_choice | swap_leave | swap_other | swap_unsure
+ *   tag2  src=<file stem>;site=<id>;kind=swap
+ *         [;opt=<option id>;opt_kind=<kind>[;cut=<1|2|1,2>;keep=<sv>;off=<sv>]]
  *         ;obj1=<root>;obj2=<root>[;file1=<root>;file2=<root>]
  *
- * What the reviewer saw: obj1 and obj2 are the roots of the two join
- * supervoxels looked up at the press, the ones on screen. file1 and file2
- * are the file's roots, written when they differ from those. keep and off
- * are the supervoxels of the cut's points, comma-separated when the site
- * has more than one cut. NO cand=, so the merge pane
- * skips these rows; the splitter skips them by their tag. A swap list reads
- * rows with a swap tag and kind=swap. Per src + site the LATEST WINS, by
- * `created`, ties broken by `id`.
+ * opt= and opt_kind= name the option of a swap_choice; cut, keep and off
+ * are its cuts' objects and the supervoxels of their points, comma-separated
+ * in the file's order. What the reviewer saw: obj1 and obj2 are the roots of
+ * a supervoxel on each object looked up at the press, the ones on screen.
+ * file1 and file2 are the file's roots, written when they differ from those.
+ * NO cand=, so the merge pane skips these rows; the splitter skips them by
+ * their tag. A swap list reads rows with a swap tag and kind=swap. Per src +
+ * site the LATEST WINS, by `created`, ties broken by `id`.
+ *
+ * Rows of the one-swap review (swap_correct, swap_wrong_cut, swap_wrong;
+ * cut=, keep= and off= without opt=) are still read.
  */
 
 import type { DecisionStore } from "#src/layer/segmentation/twig_capture_decisions.js";
@@ -42,34 +47,58 @@ import {
   createdMs,
   splitKey,
 } from "#src/layer/segmentation/twig_splitter_decisions.js";
-import type { SwapSite } from "#src/layer/segmentation/twig_swap_result.js";
+import type {
+  SwapOption,
+  SwapSite,
+} from "#src/layer/segmentation/twig_swap_result.js";
 
-/** In the order of the buttons. */
-export const SWAP_TAGS = [
-  "swap_correct",
-  "swap_wrong_cut",
-  "swap_wrong",
+/** The verdicts on a site that pick no option, in the order of the buttons. */
+export const SWAP_SITE_TAGS = [
+  "swap_leave",
+  "swap_other",
   "swap_unsure",
 ] as const;
 
-export type SwapVerdict = (typeof SWAP_TAGS)[number];
+/** Every tag written now. */
+export const SWAP_WRITTEN_TAGS = ["swap_choice", ...SWAP_SITE_TAGS] as const;
 
-export const SWAP_VERDICT_LABELS: Record<SwapVerdict, string> = {
+/** Every tag read: those written now and the one-swap review's. */
+export const SWAP_TAGS = [
+  ...SWAP_WRITTEN_TAGS,
+  "swap_correct",
+  "swap_wrong_cut",
+  "swap_wrong",
+] as const;
+
+export type SwapTag = (typeof SWAP_TAGS)[number];
+export type SwapSiteVerdict = (typeof SWAP_SITE_TAGS)[number];
+
+export const SWAP_VERDICT_LABELS: Record<SwapTag, string> = {
+  swap_choice: "Correct",
+  swap_leave: "Leave as is",
+  swap_other: "Something else",
+  swap_unsure: "Unsure",
   swap_correct: "Swap",
   swap_wrong_cut: "Join, wrong cut",
   swap_wrong: "Not a swap",
-  swap_unsure: "Unsure",
 };
 
-export function isSwapTag(tag: unknown): tag is SwapVerdict {
+export function isSwapTag(tag: unknown): tag is SwapTag {
   return (SWAP_TAGS as readonly unknown[]).includes(tag);
 }
 
+/** What a press records: an option, or a verdict that picks none. */
+export type SwapChoice =
+  | { tag: "swap_choice"; option: SwapOption }
+  | { tag: SwapSiteVerdict };
+
 export interface SwapDecision {
   id: number;
-  tag: SwapVerdict;
+  tag: SwapTag;
   src: string;
   site: string;
+  /** The option picked, for swap_choice. */
+  option?: string;
   tag2: string;
   created: number;
 }
@@ -86,11 +115,15 @@ export interface ShownRoots {
 export function buildSwapTag2(
   src: string,
   site: SwapSite,
+  choice: SwapChoice,
   shown: ShownRoots,
 ): string {
-  for (const value of [src, site.id]) {
-    if (value === "" || /[;=]/.test(value)) {
-      throw new Error(`swap decision: "${value}" is empty or contains ; or =`);
+  const option = choice.tag === "swap_choice" ? choice.option : undefined;
+  for (const value of [src, site.id, ...(option ? [option.id] : [])]) {
+    if (value === "" || /[;=,]/.test(value)) {
+      throw new Error(
+        `swap decision: "${value}" is empty or contains ; = or ,`,
+      );
     }
   }
   const roots = [site.object_1, site.object_2, shown.obj1, shown.obj2];
@@ -99,18 +132,20 @@ export function buildSwapTag2(
       throw new Error(`swap decision: "${root}" is not a root id`);
     }
   }
-  const svs = (side: "keep" | "off") =>
-    site.cuts.map((c) => c[side].supervoxel_id).join(",");
-  const parts = [
-    `src=${src}`,
-    `site=${site.id}`,
-    "kind=swap",
-    `cut=${site.cutObject}`,
-    `keep=${svs("keep")}`,
-    `off=${svs("off")}`,
-    `obj1=${shown.obj1}`,
-    `obj2=${shown.obj2}`,
-  ];
+  const parts = [`src=${src}`, `site=${site.id}`, "kind=swap"];
+  if (option !== undefined) {
+    parts.push(`opt=${option.id}`, `opt_kind=${option.kind}`);
+    if (option.cuts.length > 0) {
+      const svs = (side: "keep" | "off") =>
+        option.cuts.map((c) => c[side].supervoxel_id).join(",");
+      parts.push(
+        `cut=${[...new Set(option.cuts.map((c) => c.object))].join(",")}`,
+        `keep=${svs("keep")}`,
+        `off=${svs("off")}`,
+      );
+    }
+  }
+  parts.push(`obj1=${shown.obj1}`, `obj2=${shown.obj2}`);
   if (shown.obj1 !== site.object_1 || shown.obj2 !== site.object_2) {
     parts.push(`file1=${site.object_1}`, `file2=${site.object_2}`);
   }
@@ -138,6 +173,7 @@ export function swapDecisionOf(row: {
     tag: row.tag,
     src,
     site,
+    option: fields.get("opt") || undefined,
     tag2,
     created: createdMs(row.created),
   };
@@ -199,21 +235,29 @@ export async function postSwapDecision(
   store: Pick<DecisionStore, "postRow">,
   src: string,
   site: SwapSite,
-  verdict: SwapVerdict,
+  choice: SwapChoice,
   shown: ShownRoots,
 ): Promise<SwapDecision> {
-  if (!isSwapTag(verdict)) {
-    throw new Error(`swap decision: "${verdict}" is not a swap verdict`);
+  if (!(SWAP_WRITTEN_TAGS as readonly string[]).includes(choice.tag)) {
+    throw new Error(`swap decision: "${choice.tag}" is not a swap verdict`);
   }
-  const tag2 = buildSwapTag2(src, site, shown);
+  const tag2 = buildSwapTag2(src, site, choice, shown);
   if (candOf(tag2) !== "") {
     throw new Error("swap decision: tag2 must not carry cand=");
   }
   const id = await store.postRow({
-    pt: site.point_1.nm,
-    pt2: site.point_2.nm,
-    tag: verdict,
+    pt: site.anchor_1?.nm ?? site.center_nm,
+    pt2: site.anchor_2?.nm ?? site.center_nm,
+    tag: choice.tag,
     tag2,
   });
-  return { id, tag: verdict, src, site: site.id, tag2, created: Date.now() };
+  return {
+    id,
+    tag: choice.tag,
+    src,
+    site: site.id,
+    option: choice.tag === "swap_choice" ? choice.option.id : undefined,
+    tag2,
+    created: Date.now(),
+  };
 }

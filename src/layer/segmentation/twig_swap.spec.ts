@@ -42,15 +42,28 @@ import {
   swapDecisionOf,
   swapKey,
 } from "#src/layer/segmentation/twig_swap_decisions.js";
+import { verdictLabel } from "#src/layer/segmentation/twig_swap_pane.js";
 import {
+  SITE_FIELD_3D_MAX_NM,
+  SITE_FIELD_3D_MIN_NM,
   markAnnotations,
+  offcut,
+  optionLabels,
   parseSwapResult,
   shortSwapId,
+  siteField3d,
   swapCatalogEntries,
   swapMarks,
+  zoomFor,
 } from "#src/layer/segmentation/twig_swap_result.js";
 import { TwigSwapSession } from "#src/layer/segmentation/twig_swap_session.js";
+import {
+  SWAP_PIECE_LAYER,
+  SwapView,
+  swapPieceSpec,
+} from "#src/layer/segmentation/twig_swap_view.js";
 import { WatchableValue } from "#src/trackable_value.js";
+import { Uint64Map } from "#src/uint64_map.js";
 import { NullarySignal } from "#src/util/signal.js";
 
 const EXAMPLE = path.resolve(
@@ -60,6 +73,10 @@ const EXAMPLE = path.resolve(
 const NAME = "swap_brain_and_nerve_cord_20261203.json";
 const OTHER = "swap_brain_and_nerve_cord_20261202.json";
 const TEXT = readFileSync(path.join(EXAMPLE, NAME), "utf8");
+/** Contract 2: sites with several options. */
+const NAME2 = "swap_brain_and_nerve_cord_20261205.json";
+const TEXT2 = readFileSync(path.join(EXAMPLE, NAME2), "utf8");
+const SRC2 = NAME2.replace(".json", "");
 const INDEX = readFileSync(path.join(EXAMPLE, "index.json"), "utf8");
 const CATALOG = "https://example.org/twigcapture_banc/swap/";
 const BANC =
@@ -73,6 +90,12 @@ const IDS = [
 /** As written from the stand-in layer, whose roots are the file's + 1000. */
 const TAG2 =
   `src=${SRC};site=${IDS[0]};kind=swap;cut=1` +
+  ";keep=76561197960265730;off=76561197960265731" +
+  ";obj1=720575941234568891;obj2=720575941234568893" +
+  ";file1=720575941234567891;file2=720575941234567893";
+/** A pick of the one option of the first site, as written now. */
+const CHOICE_TAG2 =
+  `src=${SRC};site=${IDS[0]};kind=swap;opt=1;opt_kind=swap;cut=1` +
   ";keep=76561197960265730;off=76561197960265731" +
   ";obj1=720575941234568891;obj2=720575941234568893" +
   ";file1=720575941234567891;file2=720575941234567893";
@@ -95,15 +118,25 @@ describe("swap files", () => {
     const r = parseSwapResult(NAME, TEXT);
     expect(r.src).toBe(SRC);
     expect(r.sites.map((s) => s.id)).toEqual(IDS);
-    expect(r.sites.map((s) => s.cutObject)).toEqual([1, 2, 2]);
+    // One option per site, the swap.
+    expect(r.sites.map((s) => optionLabels(s))).toEqual([
+      ["Cut 1, merge"],
+      ["Cut 2, merge"],
+      ["Cut 2, merge"],
+    ]);
     expect(r.dropped.count).toBe(0);
     const s = r.sites[0];
     // Above 2^53, where a JS number would be another id.
     expect(String(Number(s.object_1))).not.toBe(s.object_1);
     expect(s.object_1).toBe("720575941234567891");
-    expect(s.point_1.supervoxel_id).toBe("76561197960265729");
-    expect(s.cuts).toEqual([
+    const o = s.options[0];
+    expect(o.id).toBe("1");
+    expect(o.join?.point_1.supervoxel_id).toBe("76561197960265729");
+    expect(s.anchor_1?.supervoxel_id).toBe("76561197960265729");
+    expect(s.anchor_2?.supervoxel_id).toBe("76561197960265739");
+    expect(o.cuts).toEqual([
       {
+        object: 1,
         keep: {
           nm: [409872, 161208, 137250],
           supervoxel_id: "76561197960265730",
@@ -112,13 +145,14 @@ describe("swap files", () => {
           nm: [409872, 161288, 137295],
           supervoxel_id: "76561197960265731",
         },
+        offSupervoxels: ["76561197960265731"],
       },
     ]);
   });
 
   it.each([
     ["another mode", (d: Json) => (d.mode = "split")],
-    ["another contract", (d: Json) => (d.contract = 2)],
+    ["another contract", (d: Json) => (d.contract = 3)],
     ["no contract", (d: Json) => delete d.contract],
     ["no dataset", (d: Json) => delete d.dataset],
     ["no sites", (d: Json) => delete d.sites],
@@ -195,7 +229,7 @@ describe("swap files", () => {
   });
 
   it("places the points in the source's own coordinates", () => {
-    const marks = swapMarks(parseSwapResult(NAME, TEXT).sites[0]);
+    const marks = swapMarks(parseSwapResult(NAME, TEXT).sites[0].options[0]);
     const drawn = markAnnotations(marks, [16e-9, 16e-9, 45e-9]);
     expect(drawn.join.map((a: Json) => Array.from(a.point))).toEqual([
       [25613, 10055.5, 3050],
@@ -205,6 +239,167 @@ describe("swap files", () => {
     const line = drawn.cuts[2] as Json;
     expect(Array.from(line.pointA)).toEqual([25617, 10075.5, 3050]);
     expect(Array.from(line.pointB)).toEqual([25617, 10080.5, 3051]);
+  });
+
+  it("reads contract 2: options in the file's order, labelled by what they do", () => {
+    const r = parseSwapResult(NAME2, TEXT2);
+    expect(r.dropped.count).toBe(0);
+    const [s, t] = r.sites;
+    expect(s.options.map((o) => o.id)).toEqual([
+      "k3",
+      "q7",
+      "a1",
+      "m2",
+      "z9",
+      "b5",
+    ]);
+    expect(optionLabels(s)).toEqual([
+      "Cut 2, merge",
+      "Merge",
+      "Cut both, merge",
+      "Cut 1",
+      "Cut 1, merge (a)",
+      "Cut 1, merge (b)",
+    ]);
+    expect(s.options[3].join).toBeUndefined();
+    // Every supervoxel taken off, once, in the file's order.
+    expect(offcut(s.options[2])).toEqual([
+      "76561197960295731",
+      "76561197960295732",
+      "76561197960295741",
+    ]);
+    expect(offcut(s.options[1])).toEqual([]);
+    expect(offcut(undefined)).toEqual([]);
+    expect(swapMarks(s.options[3])).toEqual({
+      join: [],
+      cuts: [{ keep: [409872, 161208, 137250], off: [409872, 161288, 137295] }],
+    });
+    // A site whose only option is a cut on object 2: no point on object 1.
+    expect(t.anchor_1).toBeUndefined();
+    expect(t.anchor_2?.supervoxel_id).toBe("76561197960305740");
+  });
+
+  it.each<[string, (s: Json) => void, RegExp]>([
+    ["no options", (s) => (s.options = []), /no options/],
+    ["an unknown kind", (s) => (s.options[0].kind = "glue"), /kind/],
+    [
+      "a merge with a cut",
+      (s) => s.options[1].cuts.push(s.options[0].cuts[0]),
+      /fit "merge"/,
+    ],
+    [
+      "a split with a join",
+      (s) => (s.options[3].join = s.options[0].join),
+      /split with a join/,
+    ],
+    [
+      "a swap without a join",
+      (s) => (s.options[0].join = null),
+      /join point 1/,
+    ],
+    [
+      "a one-sided cut called two-sided",
+      (s) => s.options[2].cuts.pop(),
+      /fit "swap_two_sided"/,
+    ],
+    ["an option id twice", (s) => (s.options[1].id = "k3"), /used twice/],
+    ["a bad option id", (s) => (s.options[1].id = "a;b"), /malformed/],
+    [
+      "a numeric offcut id",
+      (s) => (s.options[0].cuts[0].off_supervoxel_ids = [7]),
+      /number/,
+    ],
+  ])("drops a contract 2 site with %s", (_what, edit, reason) => {
+    const d = JSON.parse(TEXT2);
+    edit(d.sites[0]);
+    const r = parseSwapResult(NAME2, JSON.stringify(d));
+    expect(r.sites.map((x) => x.id)).toEqual(["c2site02"]);
+    expect(r.dropped.reasons[0]).toMatch(reason);
+  });
+
+  it("takes a twig dataset key for its datastack", () => {
+    const of = (dataset: string) =>
+      parseSwapResult(
+        NAME,
+        file((d) => (d.dataset = dataset)),
+      ).dataset;
+    expect(of("banc")).toBe("brain_and_nerve_cord");
+    expect(of("crantb")).toBe("kronauer_ant");
+    expect(of("aedes")).toBe("wclee_aedes_brain");
+    expect(of("brain_and_nerve_cord")).toBe("brain_and_nerve_cord");
+    expect(of("other")).toBe("other");
+  });
+
+  it("frames a site: 2.5 um in 2D, every point in 3D within bounds", () => {
+    const s = parseSwapResult(NAME2, TEXT2).sites[0];
+    // The farthest point is about 400 nm from the centre: the minimum.
+    expect(siteField3d(s)).toBe(SITE_FIELD_3D_MIN_NM);
+    const far = {
+      ...s,
+      center_nm: [409872, 160888, 117250] as [number, number, number],
+    };
+    expect(siteField3d(far)).toBe(SITE_FIELD_3D_MAX_NM);
+    const mid = {
+      ...s,
+      center_nm: [409872, 162888, 137250] as [number, number, number],
+    };
+    expect(siteField3d(mid, s.options[1])).toBeCloseTo(
+      3 * Math.hypot(64, 2000),
+    );
+    // 8 nm canonical voxels, a 500 x 400 px panel.
+    const z = zoomFor(2500, 8e-9, { width: 500, height: 400 })!;
+    expect(z.crossSection * 400 * 8).toBeCloseTo(2500);
+    expect(z.projection * 8).toBeCloseTo(2500);
+    // Narrower than tall: the width holds the field.
+    const tall = zoomFor(2500, 8e-9, { width: 200, height: 400 })!;
+    expect(tall.crossSection * 200 * 8).toBeCloseTo(2500);
+    expect((tall.projection * 8 * 200) / 400).toBeCloseTo(2500);
+    expect(zoomFor(2500, 8e-9, { width: 0, height: 400 })).toBeUndefined();
+  });
+
+  it("the piece layer is the watershed with the piece's supervoxels only", () => {
+    const url =
+      "precomputed://gs://zetta_lee_fly_cns_001_segmentation/v1_sharded";
+    const spec = swapPieceSpec(url, ["76561197960295731"]);
+    expect(spec).toMatchObject({
+      type: "segmentation",
+      source: { url, subsources: { mesh: false } },
+      segments: ["76561197960295731"],
+      ignoreNullVisibleSet: false,
+    });
+    expect(JSON.stringify(spec)).not.toMatch(/graphene|middleauth/);
+    expect(SWAP_PIECE_LAYER).toBe("swap piece");
+  });
+
+  it("the view colours two objects, puts colours back, restores the null set", () => {
+    const colors = new Uint64Map();
+    colors.set(5n, 77n);
+    const ignore = { value: true };
+    const layer = {
+      dataSources: [{ spec: { url: "precomputed://gs://x" } }],
+      displayState: {
+        segmentStatedColors: { value: colors },
+        ignoreNullVisibleSet: ignore,
+      },
+    } as unknown as SegmentationUserLayer;
+    const keys = () =>
+      [...colors].map(([k]) => k).sort((a, b) => Number(a - b));
+    const view = new SwapView(layer);
+    view.colorObjects(1n, 2n);
+    expect(keys()).toEqual([1n, 2n, 5n]);
+    expect(colors.get(1n)).not.toBe(colors.get(2n));
+    view.colorObjects(3n, undefined);
+    expect(keys()).toEqual([3n, 5n]);
+    view.hideUnselected(true);
+    view.hideUnselected(true);
+    expect(ignore.value).toBe(false);
+    view.hideUnselected(false);
+    expect(ignore.value).toBe(true);
+    // No twig dataset: no watershed to show a piece on.
+    expect(view.showPiece(["1"])).toBe(false);
+    expect(view.showPiece([])).toBe(true);
+    view.clear();
+    expect(keys()).toEqual([5n]);
   });
 
   it("shortens an id to its end", () => {
@@ -237,21 +432,53 @@ describe("decision rows", () => {
 
   it("records the roots shown, and the file's only when they differ", () => {
     const s = site();
+    const pick = { tag: "swap_choice", option: s.options[0] } as const;
     const same = { obj1: s.object_1, obj2: s.object_2 };
-    expect(buildSwapTag2(SRC, s, same)).toBe(
-      `src=${SRC};site=${IDS[0]};kind=swap;cut=1` +
+    expect(buildSwapTag2(SRC, s, pick, same)).toBe(
+      `src=${SRC};site=${IDS[0]};kind=swap;opt=1;opt_kind=swap;cut=1` +
         ";keep=76561197960265730;off=76561197960265731" +
         ";obj1=720575941234567891;obj2=720575941234567893",
     );
     // One differs: both of the file's are written.
     const moved = { ...same, obj2: "18446744073709551614" };
-    expect(buildSwapTag2(SRC, s, moved)).toBe(
-      `src=${SRC};site=${IDS[0]};kind=swap;cut=1` +
-        ";keep=76561197960265730;off=76561197960265731" +
+    expect(buildSwapTag2(SRC, s, { tag: "swap_leave" }, moved)).toBe(
+      `src=${SRC};site=${IDS[0]};kind=swap` +
         ";obj1=720575941234567891;obj2=18446744073709551614" +
         ";file1=720575941234567891;file2=720575941234567893",
     );
-    expect(() => buildSwapTag2(SRC, s, { ...same, obj1: "" })).toThrow();
+    expect(() => buildSwapTag2(SRC, s, pick, { ...same, obj1: "" })).toThrow();
+  });
+
+  it("names the option picked, its kind and its cuts; a merge has none", () => {
+    const s = parseSwapResult(NAME2, TEXT2).sites[0];
+    const shown = { obj1: s.object_1, obj2: s.object_2 };
+    const tag2 = (id: string) =>
+      buildSwapTag2(
+        SRC2,
+        s,
+        { tag: "swap_choice", option: s.options.find((o) => o.id === id)! },
+        shown,
+      );
+    expect(tag2("q7")).toBe(
+      `src=${SRC2};site=c2site01;kind=swap;opt=q7;opt_kind=merge` +
+        ";obj1=720575941234567901;obj2=720575941234567903",
+    );
+    expect(tag2("a1")).toContain(
+      ";opt=a1;opt_kind=swap_two_sided;cut=1,2" +
+        ";keep=76561197960295730,76561197960295740" +
+        ";off=76561197960295731,76561197960295741;",
+    );
+    expect(tag2("m2")).toContain(";opt=m2;opt_kind=split;cut=1;");
+    const row = swapDecisionOf({ id: 1, tag: "swap_choice", tag2: tag2("a1") });
+    expect(row).toMatchObject({ site: "c2site01", option: "a1" });
+    expect(verdictLabel(s, row!)).toBe("Cut both, merge");
+    // An old row, and a verdict that picks nothing.
+    expect(verdictLabel(s, { ...row!, tag: "swap_wrong_cut" })).toBe(
+      "Join, wrong cut",
+    );
+    expect(verdictLabel(s, { ...row!, tag: "swap_other" })).toBe(
+      "Something else",
+    );
   });
 
   it("names every cut's supervoxels, in the file's order", () => {
@@ -265,7 +492,12 @@ describe("decision rows", () => {
       }),
     );
     const s = r.sites[0];
-    const tag2 = buildSwapTag2(SRC, s, { obj1: s.object_1, obj2: s.object_2 });
+    const tag2 = buildSwapTag2(
+      SRC,
+      s,
+      { tag: "swap_choice", option: s.options[0] },
+      { obj1: s.object_1, obj2: s.object_2 },
+    );
     expect(tag2).toContain(
       ";keep=76561197960265730,18446744073709551601" +
         ";off=76561197960265731,18446744073709551602;",
@@ -279,10 +511,17 @@ describe("decision rows", () => {
     const s = site();
     const long = "a".repeat(80);
     const max = "18446744073709551615";
-    s.cuts = Array.from({ length: 3 }, () => ({
-      keep: { nm: [0, 0, 0], supervoxel_id: max },
-      off: { nm: [0, 0, 0], supervoxel_id: max },
-    }));
+    const option = {
+      ...s.options[0],
+      id: long,
+      kind: "swap_two_sided" as const,
+      cuts: Array.from({ length: 3 }, (_, i) => ({
+        object: (1 + (i % 2)) as 1 | 2,
+        keep: { nm: [0, 0, 0] as [number, number, number], supervoxel_id: max },
+        off: { nm: [0, 0, 0] as [number, number, number], supervoxel_id: max },
+        offSupervoxels: [],
+      })),
+    };
     s.object_1 = max;
     s.object_2 = "18446744073709551614";
     const tag2 = buildSwapTag2(
@@ -291,6 +530,7 @@ describe("decision rows", () => {
         ...s,
         id: long,
       },
+      { tag: "swap_choice", option },
       { obj1: "1", obj2: "2" },
     );
     expect(tag2.length).toBeLessThan(500);
@@ -365,9 +605,14 @@ function world(options: { state?: object; url?: string; rows?: Json[] } = {}) {
     multicutCompleted: new NullarySignal(),
   };
   const roots = new Map<string, bigint>();
-  for (const s of parseSwapResult(NAME, TEXT).sites) {
-    roots.set(s.point_1.supervoxel_id, BigInt(s.object_1) + 1000n);
-    roots.set(s.point_2.supervoxel_id, BigInt(s.object_2) + 1000n);
+  for (const s of [
+    ...parseSwapResult(NAME, TEXT).sites,
+    ...parseSwapResult(NAME2, TEXT2).sites,
+  ]) {
+    if (s.anchor_1)
+      roots.set(s.anchor_1.supervoxel_id, BigInt(s.object_1) + 1000n);
+    if (s.anchor_2)
+      roots.set(s.anchor_2.supervoxel_id, BigInt(s.object_2) + 1000n);
   }
   const getRoot = vi.fn(async (sv: bigint) => {
     const root = roots.get(String(sv));
@@ -456,6 +701,15 @@ function world(options: { state?: object; url?: string; rows?: Json[] } = {}) {
     liveQuery: vi.fn(async () => table),
   };
   const marks = { draw: vi.fn((_marks: Json) => true), clear: vi.fn() };
+  const view = {
+    colorObjects: vi.fn(),
+    showPiece: vi.fn((_svs: string[]) => true),
+    zoom: vi.fn(),
+    hideUnselected: vi.fn(),
+    clear: vi.fn(),
+  };
+  /** The supervoxels of the piece on screen. */
+  const piece = () => view.showPiece.mock.calls.at(-1)?.[0] ?? [];
   class Splitter extends TwigSplitterSession {
     protected makeStore() {
       return store as unknown as DecisionStore;
@@ -469,7 +723,7 @@ function world(options: { state?: object; url?: string; rows?: Json[] } = {}) {
   const notify = (text: string) => messages.push(text);
   const l = layer as unknown as Json;
   l.twigSplitterSession = new Splitter(layer, notify);
-  l.twigSwapSession = new Swap(layer, marks, notify);
+  l.twigSwapSession = new Swap(layer, marks, notify, view);
   const open = () => {
     const tab = new TwigSplitterTab(layer);
     document.body.appendChild(tab.element);
@@ -517,6 +771,12 @@ function world(options: { state?: object; url?: string; rows?: Json[] } = {}) {
     posted,
     table,
     marks,
+    view,
+    piece,
+    options: (row: HTMLElement) =>
+      Array.from(
+        row.querySelectorAll<HTMLElement>(".neuroglancer-twig-swap-option"),
+      ),
     rows,
     button,
     marked,
@@ -549,44 +809,199 @@ afterEach(() => {
 });
 
 const opened = { state: { file: NAME } };
+const opened2 = { state: { file: NAME2 } };
+/** Serve the contract 2 file as well. */
+const withBoth = () => {
+  files.set(NAME2, TEXT2);
+  files.set(
+    "index.json",
+    JSON.stringify({ results: [{ file: NAME2 }, { file: NAME }] }),
+  );
+};
 
 describe("the swap list", () => {
-  it("opens a file: selects the two objects, flies there, draws the points", async () => {
+  it("opens a file: the first site framed, both objects coloured, no piece yet", async () => {
     const w = world(opened);
     await settle();
     expect(w.rows()).toHaveLength(3);
     expect(w.marked()).toBe(0);
-    // Today's roots of the join supervoxels.
+    // Today's roots of a supervoxel on each object.
     expect(w.shown).toEqual([720575941234568891n, 720575941234568893n]);
-    expect(Array.from(w.position)).toEqual([102468, 40222, 3050]);
-    expect(w.marks.draw).toHaveBeenCalledTimes(1);
-    expect(w.marks.draw.mock.calls[0][0]).toEqual(
-      swapMarks(parseSwapResult(NAME, TEXT).sites[0]),
+    expect(w.view.colorObjects).toHaveBeenLastCalledWith(
+      720575941234568891n,
+      720575941234568893n,
     );
+    expect(Array.from(w.position)).toEqual([102468, 40222, 3050]);
+    expect(w.view.zoom).toHaveBeenLastCalledWith(2500, SITE_FIELD_3D_MIN_NM);
+    expect(w.view.hideUnselected).toHaveBeenCalledWith(true);
+    // The site as it is: no option, no points, no piece.
+    expect(w.marks.draw).not.toHaveBeenCalled();
+    expect(w.piece()).toEqual([]);
     expect(w.posted).toEqual([]);
     expect(w.getRoot).toHaveBeenCalledTimes(2);
     w.noEdits();
     w.tab.dispose();
   });
 
-  it("rows show the short id, the cut's object and four verdicts", async () => {
-    const w = world(opened);
+  it("opens the first file of the catalogue when the link names none", async () => {
+    withBoth();
+    const w = world();
     await settle();
+    expect(w.state.file).toBe(NAME2);
+    expect(w.rows()).toHaveLength(2);
+    expect(w.marked()).toBe(0);
+    w.tab.dispose();
+  });
+
+  it("the site on screen lists its options and the site's verdicts", async () => {
+    withBoth();
+    const w = world(opened2);
+    await settle();
+    const text = (e: Element) => e.textContent;
+    const [first, second] = w.rows();
+    expect(w.options(first).map((o) => o.firstChild!.textContent)).toEqual([
+      "Cut 2, merge",
+      "Merge",
+      "Cut both, merge",
+      "Cut 1",
+      "Cut 1, merge (a)",
+      "Cut 1, merge (b)",
+    ]);
+    for (const o of w.options(first)) {
+      expect(Array.from(o.querySelectorAll("button")).map(text)).toEqual([
+        "Correct",
+      ]);
+    }
+    const own = Array.from(first.querySelectorAll("button"))
+      .filter((b) => !b.closest(".neuroglancer-twig-swap-option"))
+      .map(text);
+    expect(own).toEqual(["Leave as is", "Something else", "Unsure"]);
+    // Another site: its row only.
+    expect(w.options(second)).toEqual([]);
+    expect(second.querySelectorAll("button")).toHaveLength(0);
+    expect(Array.from(second.querySelectorAll("span")).map(text)).toEqual([
+      "c2site02",
+      "1 option",
+    ]);
+    w.tab.dispose();
+  });
+
+  it("an option shown: its points, its piece, the 3D framed on it", async () => {
+    withBoth();
+    const w = world(opened2);
+    await settle();
+    const s = parseSwapResult(NAME2, TEXT2).sites[0];
+    w.options(w.rows()[0])[2].click();
+    await settle();
+    expect(w.session.shownOption).toBe("a1");
+    expect(w.marks.draw).toHaveBeenLastCalledWith(swapMarks(s.options[2]));
+    expect(w.piece()).toEqual(offcut(s.options[2]));
+    expect(w.view.zoom).toHaveBeenLastCalledWith(
+      2500,
+      siteField3d(s, s.options[2]),
+    );
     expect(
       w
-        .rows()
-        .map((r) =>
-          Array.from(r.querySelectorAll("span, button")).map(
-            (e) => e.textContent,
-          ),
+        .options(w.rows()[0])
+        .map((o) =>
+          o.classList.contains("neuroglancer-twig-swap-option-shown"),
         ),
-    ).toEqual(
-      [
-        ["…60265739", "cut on object 1"],
-        ["…60275739", "cut on object 2"],
-        ["…60285739", "cut on object 2"],
-      ].map((x) => [...x, "Swap", "Join, wrong cut", "Not a swap", "Unsure"]),
+    ).toEqual([false, false, true, false, false, false]);
+    // A merge takes nothing off.
+    w.options(w.rows()[0])[1].click();
+    await settle();
+    expect(w.piece()).toEqual([]);
+    expect(w.marks.draw.mock.calls.at(-1)![0].join).toHaveLength(2);
+    // The row itself: the site as it is again.
+    w.rows()[0].click();
+    await settle();
+    expect(w.session.shownOption).toBe("");
+    expect(w.piece()).toEqual([]);
+    expect(w.posted).toEqual([]);
+    w.noEdits();
+    w.tab.dispose();
+  });
+
+  it("Correct on an option not shown shows it; the next press records it", async () => {
+    withBoth();
+    const w = world(opened2);
+    await settle();
+    const correct = (i: number) =>
+      w.options(w.rows()[0])[i].querySelector("button")!;
+    correct(3).click();
+    await settle();
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.session.shownOption).toBe("m2");
+    correct(3).click();
+    await settle();
+    expect(w.posted).toEqual([
+      {
+        pt: [409808, 160888, 137250],
+        pt2: [409936, 160888, 137250],
+        tag: "swap_choice",
+        tag2:
+          `src=${SRC2};site=c2site01;kind=swap;opt=m2;opt_kind=split;cut=1` +
+          ";keep=76561197960295730;off=76561197960295731" +
+          ";obj1=720575941234568901;obj2=720575941234568903" +
+          ";file1=720575941234567901;file2=720575941234567903",
+      },
+    ]);
+    // On to the next site still to be judged.
+    expect(w.state.site).toBe("c2site02");
+    w.tab.dispose();
+  });
+
+  it("the writer refuses an option that is not the one on screen", async () => {
+    withBoth();
+    const w = world(opened2);
+    await settle();
+    const r = parseSwapResult(NAME2, TEXT2);
+    const [s] = r.sites;
+    await w.session.show(r, s, s.options[0]);
+    const pick = { tag: "swap_choice", option: s.options[1] } as const;
+    expect(await w.session.record(r, s, pick)).toBe(false);
+    expect(w.messages.join()).toContain("that option is not shown");
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    w.tab.dispose();
+  });
+
+  it("a site with no point on one object takes the file's id for it", async () => {
+    withBoth();
+    const w = world(opened2);
+    await settle();
+    w.rows()[1].click();
+    await settle();
+    expect(w.shown).toEqual([720575941234567905n, 720575941234568907n]);
+    w.tab.dispose();
+  });
+
+  it("the verdict shows as the option's label, latest standing", async () => {
+    withBoth();
+    const s = parseSwapResult(NAME2, TEXT2).sites[0];
+    const shown = { obj1: s.object_1, obj2: s.object_2 };
+    const tag2 = buildSwapTag2(
+      SRC2,
+      s,
+      { tag: "swap_choice", option: s.options[4] },
+      shown,
     );
+    const w = world({
+      state: { file: NAME2, review: "any" },
+      rows: [
+        swapRow(1, "swap_unsure", tag2.replace(/;opt=.*?;obj1/, ";obj1")),
+        swapRow(2, "swap_choice", tag2),
+      ],
+    });
+    await settle();
+    const tags = w.rows()[0].querySelectorAll(".neuroglancer-twig-capture-tag");
+    expect(tags[1]?.textContent).toBe("Cut 1, merge (a)");
+    expect(
+      w
+        .options(w.rows()[0])
+        .map((o) =>
+          o.classList.contains("neuroglancer-twig-swap-option-chosen"),
+        ),
+    ).toEqual([false, false, false, false, true, false]);
     w.tab.dispose();
   });
 
@@ -631,7 +1046,7 @@ describe("the swap list", () => {
       }
     }
     expect(w.rows().map((r) => r.title.split("\n")[0])).toEqual(
-      IDS.map((id) => `swap ${id}`),
+      IDS.map((id) => `site ${id}`),
     );
     w.tab.dispose();
   });
@@ -640,14 +1055,17 @@ describe("the swap list", () => {
     const w = world(opened);
     await settle();
     expect(w.posted).toEqual([]);
-    w.button(w.rows()[0], "Join, wrong cut").click();
+    w.button(w.rows()[0], "Something else").click();
     await settle();
     expect(w.posted).toEqual([
       {
         pt: [409808, 160888, 137250],
         pt2: [409936, 160888, 137250],
-        tag: "swap_wrong_cut",
-        tag2: TAG2,
+        tag: "swap_other",
+        tag2:
+          `src=${SRC};site=${IDS[0]};kind=swap` +
+          ";obj1=720575941234568891;obj2=720575941234568893" +
+          ";file1=720575941234567891;file2=720575941234567893",
       },
     ]);
     expect(w.posted[0].tag2).not.toContain("cand=");
@@ -656,14 +1074,17 @@ describe("the swap list", () => {
     expect(w.state.site).toBe(IDS[1]);
     expect(w.marked()).toBe(0);
     expect(w.shown).toEqual([720575941234568895n, 720575941234568897n]);
-    for (const label of ["Swap", "Not a swap"]) {
-      w.button(w.rows()[0], label).click();
-      await settle();
-    }
+    w.button(w.rows()[0], "Leave as is").click();
+    await settle();
+    // An option: shown by the first press, recorded by the second.
+    w.button(w.rows()[0], "Correct").click();
+    await settle();
+    w.button(w.rows()[0], "Correct").click();
+    await settle();
     expect(w.posted.map((r) => r.tag)).toEqual([
-      "swap_wrong_cut",
-      "swap_correct",
-      "swap_wrong",
+      "swap_other",
+      "swap_leave",
+      "swap_choice",
     ]);
     expect(w.rows()).toHaveLength(0);
     w.noEdits();
@@ -685,7 +1106,7 @@ describe("the swap list", () => {
     const w = world(opened);
     await settle();
     w.roots.clear();
-    w.button(w.rows()[0], "Swap").click();
+    w.button(w.rows()[0], "Unsure").click();
     await settle();
     expect(w.store.postRow).not.toHaveBeenCalled();
     expect(w.messages.join()).toContain("could not look up the two objects");
@@ -693,38 +1114,48 @@ describe("the swap list", () => {
     w.tab.dispose();
   });
 
-  it("an edit since the swap was shown: nothing written, the new roots shown", async () => {
+  it("an edit since the site was shown: nothing written, the new roots shown", async () => {
     const w = world(opened);
     await settle();
     const r = parseSwapResult(NAME, TEXT);
-    w.roots.set(r.sites[0].point_1.supervoxel_id, BigInt(r.sites[0].object_1));
-    w.roots.set(r.sites[0].point_2.supervoxel_id, BigInt(r.sites[0].object_2));
-    w.button(w.rows()[0], "Not a swap").click();
+    const [s] = r.sites;
+    w.options(w.rows()[0])[0].click();
+    await settle();
+    w.roots.set(s.anchor_1!.supervoxel_id, BigInt(s.object_1));
+    w.roots.set(s.anchor_2!.supervoxel_id, BigInt(s.object_2));
+    w.button(w.rows()[0], "Correct").click();
     await settle();
     expect(w.store.postRow).not.toHaveBeenCalled();
     expect(w.messages).toContain("the objects were edited since; look again.");
     expect(w.shown).toEqual([720575941234567891n, 720575941234567893n]);
     expect(w.state.site).toBe(IDS[0]);
     // The next press records what is now on screen, without the file's.
-    w.button(w.rows()[0], "Not a swap").click();
+    w.button(w.rows()[0], "Correct").click();
     await settle();
     expect(w.posted[0].tag2).toBe(
-      `src=${SRC};site=${IDS[0]};kind=swap;cut=1` +
+      `src=${SRC};site=${IDS[0]};kind=swap;opt=1;opt_kind=swap;cut=1` +
         ";keep=76561197960265730;off=76561197960265731" +
         ";obj1=720575941234567891;obj2=720575941234567893",
     );
     w.tab.dispose();
   });
 
-  it("a press on a swap not on screen shows it and writes nothing", async () => {
+  it("a press on a site not on screen shows it and writes nothing", async () => {
     const w = world(opened);
     await settle();
-    w.button(w.rows()[2], "Swap").click();
+    w.button(w.rows()[0], "Unsure"); // the current site's buttons exist
+    w.rows()[2].click();
     await settle();
-    expect(w.store.postRow).not.toHaveBeenCalled();
     expect(w.state.site).toBe(IDS[2]);
     expect(w.shown).toEqual([720575941234568891n, 720575941234568899n]);
-    w.button(w.rows()[2], "Swap").click();
+    // The session moved on underneath: a press shows the site again.
+    const r = parseSwapResult(NAME, TEXT);
+    await w.session.show(r, r.sites[0]);
+    w.button(w.rows()[2], "Unsure").click();
+    await settle();
+    expect(w.store.postRow).not.toHaveBeenCalled();
+    expect(w.session.shown).toBe(swapKey(SRC, IDS[2]));
+    w.button(w.rows()[2], "Unsure").click();
     await settle();
     expect(w.posted.map((p) => p.tag2.split(";")[1])).toEqual([
       `site=${IDS[2]}`,
@@ -732,13 +1163,15 @@ describe("the swap list", () => {
     w.tab.dispose();
   });
 
-  it("a swap whose objects could not be selected is not recorded", async () => {
+  it("a site whose objects could not be selected is not recorded", async () => {
     const w = world();
     const r = parseSwapResult(NAME, TEXT);
     w.multicutState.focusSegment.value = 5n;
     await w.session.show(r, r.sites[0]);
     w.multicutState.focusSegment.value = undefined;
-    expect(await w.session.record(r, r.sites[0], "swap_wrong")).toBe(false);
+    expect(await w.session.record(r, r.sites[0], { tag: "swap_unsure" })).toBe(
+      false,
+    );
     expect(w.store.postRow).not.toHaveBeenCalled();
     expect(w.messages.join()).toContain("not shown");
     w.tab.dispose();
@@ -748,7 +1181,7 @@ describe("the swap list", () => {
     const w = world(opened);
     await settle();
     w.store.postRow.mockRejectedValueOnce(new Error("no"));
-    w.button(w.rows()[0], "Swap").click();
+    w.button(w.rows()[0], "Leave as is").click();
     await settle();
     expect(w.rows()).toHaveLength(3);
     expect(w.state.site).toBe(IDS[0]);
@@ -756,7 +1189,7 @@ describe("the swap list", () => {
     w.tab.dispose();
   });
 
-  it("restores verdicts on a reload, the latest standing", async () => {
+  it("restores verdicts on a reload, the latest standing; old rows read", async () => {
     const w = world({
       state: { file: NAME, review: "any" },
       rows: [swapRow(1, "swap_correct"), swapRow(2, "swap_wrong")],
@@ -771,7 +1204,9 @@ describe("the swap list", () => {
     w.review("none");
     expect(w.rows()).toHaveLength(2);
     // Another reviewer rules; the reload button reads it.
-    w.table.push(swapRow(3, "swap_unsure", TAG2.replace(IDS[0], IDS[1])));
+    w.table.push(
+      swapRow(3, "swap_choice", CHOICE_TAG2.replace(IDS[0], IDS[1])),
+    );
     Array.from(w.tab.element.querySelectorAll("button"))
       .find((b) => b.textContent === "↻")!
       .click();
@@ -790,6 +1225,8 @@ describe("the swap list", () => {
     const w = world(opened);
     await settle();
     w.rows()[2].click();
+    await settle();
+    w.options(w.rows()[2])[0].click();
     await settle();
     w.tab.dispose();
     const draws = w.marks.draw.mock.calls.length;
@@ -819,7 +1256,7 @@ describe("the swap list", () => {
     // A verdict belongs to its file: the same id in the other is untouched.
     w.rows()[3].click();
     await settle();
-    w.button(w.rows()[3], "Swap").click();
+    w.button(w.rows()[3], "Unsure").click();
     await settle();
     expect(w.posted[0].tag2).toContain(`src=${OTHER.slice(0, -5)};`);
     expect(w.rows()).toHaveLength(5);
@@ -835,13 +1272,12 @@ describe("the swap list", () => {
     );
     const w = world();
     await settle();
+    // The first file opens by itself; it has no sites.
+    expect(w.state.file).toBe(OTHER);
     expect(w.rows()).toHaveLength(0);
     const next = Array.from(w.tab.element.querySelectorAll("button")).find(
       (b) => b.textContent === "File ›",
     )!;
-    next.click();
-    await settle();
-    expect(w.state.file).toBe(OTHER);
     next.click();
     await settle();
     expect(w.state.file).toBe(NAME);
@@ -865,7 +1301,9 @@ describe("the swap list", () => {
     expect(w.rows()[0].querySelector("button")).toBeNull();
     const r = parseSwapResult(NAME, files.get(NAME)!);
     // The writer asks again, whatever the buttons do.
-    expect(await w.session.record(r, r.sites[0], "swap_correct")).toBe(false);
+    expect(await w.session.record(r, r.sites[0], { tag: "swap_leave" })).toBe(
+      false,
+    );
     expect(w.store.postRow).not.toHaveBeenCalled();
     if (dataset) {
       expect(w.getRoot).not.toHaveBeenCalled();
@@ -879,7 +1317,7 @@ describe("the swap list", () => {
     const w = world();
     w.multicutState.focusSegment.value = 5n;
     const r = parseSwapResult(NAME, TEXT);
-    await w.session.show(r, r.sites[0]);
+    await w.session.show(r, r.sites[0], r.sites[0].options[0]);
     expect(w.shown).toEqual([]);
     expect(w.messages.join()).toContain("multicut is in progress");
     w.noEdits();
@@ -889,18 +1327,19 @@ describe("the swap list", () => {
   it("a failed lookup leaves the view; one root is shown once", async () => {
     const w = world();
     const r = parseSwapResult(NAME, TEXT);
+    const [s] = r.sites;
     w.shown.push(1n);
     w.roots.clear();
-    await w.session.show(r, r.sites[0]);
+    await w.session.show(r, s);
     expect(w.shown).toEqual([1n]);
-    w.roots.set(r.sites[0].point_1.supervoxel_id, 9n);
-    w.roots.set(r.sites[0].point_2.supervoxel_id, 9n);
-    await w.session.show(r, r.sites[0]);
+    w.roots.set(s.anchor_1!.supervoxel_id, 9n);
+    w.roots.set(s.anchor_2!.supervoxel_id, 9n);
+    await w.session.show(r, s);
     expect(w.shown).toEqual([9n]);
     w.tab.dispose();
   });
 
-  it("a split list ignores swap rows, and is whole again after swaps", async () => {
+  it("a split list ignores swap rows; the swap view goes with the swap list", async () => {
     const same = `src=${SPLIT_SRC};site=${SPLIT_ID};kind=swap;cut=1;obj1=1;obj2=2`;
     const w = world({ ...opened, rows: [swapRow(1, "swap_correct", same)] });
     await settle();
@@ -910,8 +1349,10 @@ describe("the swap list", () => {
     expect(w.rows()).toHaveLength(4);
     expect(w.splitter.verdict(SPLIT_SRC, SPLIT_ID)).toBeUndefined();
     expect(w.tab.element.textContent).toContain("4 of 4 site(s)");
-    // The points went with the swap list.
+    // The points, the piece and the colours went with the swap list.
     expect(w.marks.clear).toHaveBeenCalled();
+    expect(w.view.clear).toHaveBeenCalled();
+    expect(w.view.hideUnselected).toHaveBeenLastCalledWith(false);
     expect(w.session.shown).toBe("");
     w.tab.dispose();
   });
@@ -936,15 +1377,22 @@ describe("the swap list", () => {
       "#src/layer/segmentation/twig_swap_decisions.js"
     );
     const r = parseSwapResult(NAME, TEXT);
-    await postSwapDecision(store, r.src, r.sites[0], "swap_correct", shown);
+    const [s] = r.sites;
+    await postSwapDecision(
+      store,
+      r.src,
+      s,
+      { tag: "swap_choice", option: s.options[0] },
+      shown,
+    );
     expect(post).toHaveBeenCalledTimes(1);
     expect(JSON.parse(post.mock.calls[0][1].body as string)).toEqual({
       annotations: [
         {
           pt: { position: [409808, 160888, 137250] },
           pt2: { position: [409936, 160888, 137250] },
-          tag: "swap_correct",
-          tag2: TAG2,
+          tag: "swap_choice",
+          tag2: CHOICE_TAG2,
         },
       ],
     });

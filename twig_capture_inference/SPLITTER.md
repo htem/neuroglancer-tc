@@ -921,74 +921,97 @@ root; a real check needs a file written for a real neuron.
 
 ---
 
-## 6. Swap review (contract 1)
+## 6. Swap review (contracts 1 and 2)
 
-A **swap** is a cut on one object followed by a join of the kept piece to
-another object. The pane lists suggested swaps for a blinded review: it records
-verdicts and edits nothing. Code: `twig_swap_{result,decisions,marks,session,pane}.ts`;
-tests: `twig_swap.spec.ts`.
+A **site** is a place where two objects meet. It has one or more **options**,
+each a candidate fix: join the two objects (`merge`), cut one first (`swap`),
+cut both first (`swap_two_sided`), or cut without a join (`split`). The pane
+lists sites for a blinded review; the reviewer looks at each option and picks
+the right one, or none. It records verdicts and edits nothing. Code:
+`twig_swap_{result,decisions,marks,view,session,pane}.ts`; tests:
+`twig_swap.spec.ts`, fixtures in `testdata/twig_swap/`.
 
 **Files.** A served folder of its own, with `index.json` and
 `swap_<dataset>_<YYYYmmdd>[_<HHMMSS>].json`. Each `results` entry of the index
 has `file`, and optionally `mode: "swap"`, `timestamp` and `site_count`.
 
 ```
-{"mode": "swap", "contract": 1, "dataset", "timestamp", "sites": [
-  {"id", "object_1", "object_2",
-   "join": {"point_1": {"nm": [x,y,z], "supervoxel_id"}, "point_2": {...}},
-   "cuts": [{"object": 1 | 2, "keep": {"nm", "supervoxel_id"},
-             "off": {"nm", "supervoxel_id"},
-             "keep_supervoxel_ids": [..], "off_supervoxel_ids": [..]}],
-   "center_nm"}]}
+{"mode": "swap", "contract": 2, "dataset", "timestamp", "sites": [
+  {"id", "object_1", "object_2", "center_nm",
+   "options": [
+     {"id", "kind": "merge" | "swap" | "swap_two_sided" | "split",
+      "join": {"point_1": {"nm": [x,y,z], "supervoxel_id"}, "point_2": {...}}
+              | null,
+      "cuts": [{"object": 1 | 2, "keep": {"nm", "supervoxel_id"},
+                "off": {"nm", "supervoxel_id"},
+                "keep_supervoxel_ids": [..], "off_supervoxel_ids": [..]}]}]}]}
 ```
 
-Every id is a string; site ids follow 1.3. The header's `mode`, `contract` and
-`dataset` are required. All cuts of a site are on one object, since `cut=` names
-one. A site that breaks a rule is dropped and counted. Fields not listed here are
-not read, and the list is in the file's order.
+Every id is a string; site and option ids follow 1.3 (option ids unique in
+their site). `dataset` is the CAVE datastack; a twig key (`banc`, `crantb`,
+`aedes`, ...) is read as its datastack. A `merge` has no cuts; a `swap` has
+cuts on one object; a `swap_two_sided` on both; a `split` has cuts and no
+join, every other kind a join (point 1 on object 1). Options are in the
+file's order, which should be a seeded random one with ids not derived from
+scores. A site or option that breaks a rule drops the site, counted. Fields
+not listed here are not read.
 
-**What a row shows.** Going to a swap selects the roots, in the state the layer
-shows, of the two join supervoxels, flies to `center_nm` and draws the join
-points (blue) and each cut's keep and off points with a line (red). The supervoxel
-lists are checked and not drawn. Nothing is selected while a multicut is in
-progress.
+Contract 1 had `join` and `cuts` on the site itself, all cuts on one object:
+it is read as a site with the one option `"1"` of kind `swap`.
+
+**What is shown.** A site row expands, when it is the current one, to its
+options, labelled by what they do ("Merge", "Cut 1, merge", "Cut both, merge",
+"Cut 1"; a label used twice gets "(a)", "(b)"), the object numbers in the
+objects' colours. Clicking the site row shows the site as it is: the roots, in
+the state the layer shows, of a point on each object (the first an option
+gives; else the file's id), object 1 blue and object 2 green, the view at
+`center_nm`, the 2D cross-section 2.5 um across, the 3D zoomed to three times
+the farthest drawn point (4 to 20 um). Clicking an option also draws its join
+points (blue) and each cut's keep and off points with a line (red), and shows
+its `off_supervoxel_ids` in magenta in a helper layer "swap piece": the
+dataset's watershed (`TwigDataset.supervoxelUrl`, precomputed, mesh
+subsource off, so 2D only), never serialised, removed when the swap list
+goes. While the swap list is up and nothing is shown, no segment is drawn
+(`ignoreNullVisibleSet` off, restored after). Nothing is selected while a
+multicut is in progress, and nothing is ever put into the multicut tool.
 
 **Rows.** In `twig_capture_decisions`, through `DecisionStore.postRow`, after
-`splitWriteRefusal`, on a press only:
+`splitWriteRefusal`, on a press only. One verdict per site:
 
 | button | `tag` |
 |---|---|
-| Swap | `swap_correct` |
-| Join, wrong cut | `swap_wrong_cut` |
-| Not a swap | `swap_wrong` |
+| Correct (on an option) | `swap_choice` |
+| Leave as is | `swap_leave` |
+| Something else | `swap_other` |
 | Unsure | `swap_unsure` |
 
-- `pt`, `pt2`: join points 1 and 2, in nm.
-- `tag2`: `src=<file stem>;site=<id>;kind=swap;cut=<1|2>;keep=<sv>;off=<sv>;obj1=<root>;obj2=<root>[;file1=<root>;file2=<root>]`.
+- `pt`, `pt2`: the points on objects 1 and 2, in nm (`center_nm` if none).
+- `tag2`: `src=<file stem>;site=<id>;kind=swap[;opt=<id>;opt_kind=<kind>[;cut=<1|2|1,2>;keep=<sv>;off=<sv>]];obj1=<root>;obj2=<root>[;file1=<root>;file2=<root>]`.
   No `cand=` and no `ctr=`.
-  - `keep`, `off`: the supervoxels of the cut's keep and off points; with
-    more than one cut, comma-separated in the file's order.
-  - `obj1`, `obj2`: the roots shown, those of join points 1 and 2, looked up
-    again at the press in the state the layer shows. If either lookup fails
-    nothing is written. If they are not the roots selected when the swap
-    was shown, nothing is written, the new roots are selected and the pane
-    says "the objects were edited since; look again"; the next press records
-    them. A press on a swap not on screen shows it and writes nothing.
+  - `opt`, `opt_kind`: the option picked (`swap_choice` only); `cut`,
+    `keep`, `off`: its cuts' objects and the supervoxels of their keep and
+    off points, comma-separated in the file's order; none for a merge.
+  - `obj1`, `obj2`: the roots shown, looked up again at the press. If either
+    lookup fails nothing is written. If they are not the roots selected when
+    the site was shown, nothing is written, the new roots are selected and the
+    pane says "the objects were edited since; look again"; the next press
+    records them. A press on a site or an option not on screen shows it and
+    writes nothing; an option is recorded only while it is the one shown.
   - `file1`, `file2`: the file's `object_1` and `object_2`, only when either
     differs from `obj1` / `obj2`.
-  - Length: 200 to 240 characters for a typical site (a split row: about 140), under 500 at the
-    contract's limits with three cuts. The table's `tag2` is a string column;
-    no length limit was found on the viewer side, and none was checked on
-    the server.
+  - Length: under 500 characters at the contract's limits.
 
-The latest row per `src` and `site` stands (2.7). Split lists query and read
-split tags only; swap lists query and read swap tags with `kind=swap` only.
+Rows of contract 1 (`swap_correct` "Swap", `swap_wrong_cut` "Join, wrong
+cut", `swap_wrong` "Not a swap"; `cut=` without `opt=`) are still read and
+shown. The latest row per `src` and `site` stands (2.7). Split lists query
+and read split tags only; swap lists query and read swap tags with
+`kind=swap` only.
 
 **How to open.** Enter the folder's URL in the Twig Splitter tab and press
 Connect. A folder that also holds split files lists those; its swap files then
-open by a link that names one. A local example is `testdata/twig_swap/` (three
-sites, invented ids): serve that folder with
-`Access-Control-Allow-Origin` and connect to it.
+open by a link that names one. A link to a swap folder that names no file
+opens its first file. A local example is `testdata/twig_swap/` (contract 1:
+three sites; contract 2: two sites, six and one options; invented ids).
 
-Not verified in a browser: the drawn points, the layout, and a post or read of
-the new tags against CAVE.
+Not verified in a browser: the drawn points, the piece layer, the zoom, the
+layout, and a post or read of the new tags against CAVE.
