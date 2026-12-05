@@ -81,6 +81,17 @@ export interface SwapOption {
   cuts: SwapCut[];
 }
 
+/** Where an option is looked at: the first piece cut off, else the join. */
+export function optionFocusNm(
+  option: SwapOption,
+): readonly number[] | undefined {
+  const cut = option.cuts[0];
+  if (cut !== undefined) return cut.off.nm;
+  const j = option.join;
+  if (j === undefined) return undefined;
+  return j.point_1.nm.map((x, i) => (x + j.point_2.nm[i]) / 2);
+}
+
 export interface SwapSite {
   id: string;
   /** The objects' roots when the file was written, as text. */

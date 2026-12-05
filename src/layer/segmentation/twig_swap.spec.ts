@@ -1398,3 +1398,38 @@ describe("the swap list", () => {
     });
   });
 });
+
+describe("optionFocusNm", () => {
+  const p = (x: number) => ({
+    nm: [x, x, x] as [number, number, number],
+    supervoxel_id: "1",
+  });
+  it("goes to the first piece cut off, else the join's middle", async () => {
+    const { optionFocusNm } = await import(
+      "#src/layer/segmentation/twig_swap_result.js"
+    );
+    const cut = {
+      object: 1 as const,
+      keep: p(1),
+      off: p(5),
+      offSupervoxels: [],
+    };
+    expect(
+      optionFocusNm({
+        id: "a",
+        kind: "swap",
+        join: { point_1: p(0), point_2: p(2) },
+        cuts: [cut],
+      }),
+    ).toEqual([5, 5, 5]);
+    expect(
+      optionFocusNm({
+        id: "b",
+        kind: "merge",
+        join: { point_1: p(0), point_2: p(2) },
+        cuts: [],
+      }),
+    ).toEqual([1, 1, 1]);
+    expect(optionFocusNm({ id: "c", kind: "split", cuts: [] })).toBeUndefined();
+  });
+});

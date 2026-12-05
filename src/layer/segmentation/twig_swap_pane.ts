@@ -44,6 +44,7 @@ import type {
   SwapSite,
 } from "#src/layer/segmentation/twig_swap_result.js";
 import {
+  optionFocusNm,
   optionLabels,
   parseSwapResult,
   shortSwapId,
@@ -414,7 +415,8 @@ export class SwapPane {
     const { host } = this;
     host.state.site = row.site.id;
     host.publish();
-    if (!flyToNm(host.layer, row.site.center_nm)) {
+    const at = (option && optionFocusNm(option)) ?? row.site.center_nm;
+    if (!flyToNm(host.layer, at)) {
       host.message(
         "the viewer's coordinate space is not in metres; cannot navigate.",
         4000,
