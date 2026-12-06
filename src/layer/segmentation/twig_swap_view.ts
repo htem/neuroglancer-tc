@@ -16,8 +16,10 @@
 
 /**
  * What a swap review draws besides the points: the two objects in fixed
- * colours, the piece an option takes off in a colour of its own, and the
- * zoom onto the site.
+ * colours, the pieces an option cuts off in colours of their own, and the
+ * zoom onto the site. AFTER shows the option done: the joined objects in one
+ * colour and the pieces cut off in grey. Everything comes from the file and
+ * the watershed in the browser; nothing is computed ahead for a site.
  *
  * The piece is a helper segmentation layer on the dataset's watershed
  * (precomputed, no graph), so nothing it shows can become an edit. It is
@@ -35,12 +37,33 @@ import { vec3 } from "#src/util/geom.js";
 
 export const SWAP_PIECE_LAYER = "swap piece";
 
-/** Object 1, object 2 and the piece taken off. */
+/** The colours a review draws in, and the words labels use for them. */
 export const SWAP_COLORS = {
+  /** Object 1 and the piece cut off it. */
   object1: "#3d9cff",
+  piece1: "#ff2fd0",
+  /** Object 2 and the piece cut off it. */
   object2: "#38c96a",
-  piece: "#ff2fd0",
+  piece2: "#ff9a1f",
+  /** After: the joined object, and a piece cut off. */
+  joined: "#ffd23d",
+  loose: "#a0a0a0",
 } as const;
+
+export const SWAP_COLOR_WORDS: Record<string, string> = {
+  blue: SWAP_COLORS.object1,
+  magenta: SWAP_COLORS.piece1,
+  green: SWAP_COLORS.object2,
+  orange: SWAP_COLORS.piece2,
+  yellow: SWAP_COLORS.joined,
+  grey: SWAP_COLORS.loose,
+};
+
+/** The supervoxels an option cuts off each object, as text. */
+export interface SwapPieces {
+  off1: string[];
+  off2: string[];
+}
 
 /** "#rrggbb" as a packed colour, without a canvas. */
 function packHex(hex: string): bigint {
@@ -56,7 +79,7 @@ function packHex(hex: string): bigint {
   );
 }
 
-/** The helper layer's state: the watershed, the piece's supervoxels only. */
+/** The helper layer's state: the watershed, the pieces' supervoxels only. */
 export function swapPieceSpec(supervoxelUrl: string, segments: string[]) {
   return {
     type: "segmentation",
@@ -67,8 +90,8 @@ export function swapPieceSpec(supervoxelUrl: string, segments: string[]) {
       enableDefaultSubsources: false,
     },
     segments,
-    segmentDefaultColor: SWAP_COLORS.piece,
-    selectedAlpha: 0.7,
+    segmentDefaultColor: SWAP_COLORS.piece1,
+    selectedAlpha: 0.85,
     notSelectedAlpha: 0,
     ignoreNullVisibleSet: false,
     hoverHighlight: false,
@@ -78,10 +101,19 @@ export function swapPieceSpec(supervoxelUrl: string, segments: string[]) {
 
 /** What the session asks of the view; stubbed in the specs. */
 export interface SwapViewLike {
-  /** Colour the two objects; undefined for one clears its colour. */
-  colorObjects(object1: bigint | undefined, object2: bigint | undefined): void;
-  /** Show these supervoxels as the piece; none removes the layer. */
-  showPiece(supervoxels: string[]): boolean;
+  /**
+   * Colour the two objects, or both in the joined colour; undefined for one
+   * clears its colour.
+   */
+  colorObjects(
+    object1: bigint | undefined,
+    object2: bigint | undefined,
+    joined?: boolean,
+  ): void;
+  /** Show the pieces, or all in grey once cut off; none removes the layer. */
+  showPieces(pieces: SwapPieces, after?: boolean): boolean;
+  /** The section planes in 3D, so the pieces show there too. */
+  sections(on: boolean): void;
   /** 2D and 3D onto a field of these sizes, in nm. */
   zoom(fieldNm: number, field3dNm: number): void;
   /** Show no segment while the swap list is up and nothing is shown. */
@@ -92,6 +124,7 @@ export interface SwapViewLike {
 interface Panel {
   element: HTMLElement;
   sliceView?: unknown;
+  viewer?: { showSliceViews?: { value: boolean } };
   navigationState?: {
     zoomFactor?: { value: number; canonicalVoxelPhysicalSize: number };
   };
@@ -102,10 +135,16 @@ export class SwapView implements SwapViewLike {
   private piece: ManagedUserLayer | undefined;
   /** ignoreNullVisibleSet as it was before the list hid everything. */
   private savedIgnoreNull: boolean | undefined;
+  /** Each 3D panel's Sections setting before the review turned it on. */
+  private savedSections = new Map<{ value: boolean }, boolean>();
 
   constructor(private layer: SegmentationUserLayer) {}
 
-  colorObjects(object1: bigint | undefined, object2: bigint | undefined) {
+  colorObjects(
+    object1: bigint | undefined,
+    object2: bigint | undefined,
+    joined = false,
+  ) {
     const colors = this.layer.displayState.segmentStatedColors.value;
     for (const id of this.colored) colors.delete(id);
     this.colored = [];
@@ -114,11 +153,16 @@ export class SwapView implements SwapViewLike {
       colors.set(id, packHex(color));
       this.colored.push(id);
     };
-    set(object1, SWAP_COLORS.object1);
-    if (object2 !== object1) set(object2, SWAP_COLORS.object2);
+    set(object1, joined ? SWAP_COLORS.joined : SWAP_COLORS.object1);
+    if (object2 !== object1) {
+      set(object2, joined ? SWAP_COLORS.joined : SWAP_COLORS.object2);
+    }
   }
 
-  showPiece(supervoxels: string[]): boolean {
+  showPieces(pieces: SwapPieces, after = false): boolean {
+    const off1 = pieces.off1.map((sv) => BigInt(sv));
+    const off2 = pieces.off2.map((sv) => BigInt(sv));
+    const supervoxels = [...new Set([...off1, ...off2])];
     if (supervoxels.length === 0) {
       this.removePiece();
       return true;
@@ -134,11 +178,11 @@ export class SwapView implements SwapViewLike {
       const group = seg?.displayState?.segmentationGroupState.value;
       if (group !== undefined) {
         // In one call each: a piece can hold thousands of supervoxels.
-        const ids = supervoxels.map((sv) => BigInt(sv));
         group.visibleSegments.clear();
         group.selectedSegments.clear();
-        group.selectedSegments.add(ids);
-        group.visibleSegments.set(ids, true);
+        group.selectedSegments.add(supervoxels);
+        group.visibleSegments.set(supervoxels, true);
+        this.paintPieces(seg!, off1, off2, after);
         return true;
       }
       this.removePiece();
@@ -146,12 +190,60 @@ export class SwapView implements SwapViewLike {
     const { root } = this.layer.manager;
     const { layerManager } = root;
     const name = layerManager.getUniqueLayerName(SWAP_PIECE_LAYER);
-    const managed = makeLayer(root, name, swapPieceSpec(url, supervoxels));
+    const managed = makeLayer(
+      root,
+      name,
+      swapPieceSpec(
+        url,
+        supervoxels.map((sv) => sv.toString()),
+      ),
+    );
     // Not in the link, as a drag target's place is not.
     managed.toJSON = () => undefined;
     layerManager.addManagedLayer(managed);
     this.piece = managed;
+    const seg = managed.layer as SegmentationUserLayer | null;
+    if (seg?.displayState !== undefined) {
+      this.paintPieces(seg, off1, off2, after);
+    }
     return true;
+  }
+
+  private paintPieces(
+    seg: SegmentationUserLayer,
+    off1: bigint[],
+    off2: bigint[],
+    after: boolean,
+  ) {
+    const colors = seg.displayState.segmentStatedColors.value;
+    colors.clear();
+    const paint = (ids: bigint[], hex: string) => {
+      const c = packHex(hex);
+      for (const id of ids) colors.set(id, c);
+    };
+    paint(off1, after ? SWAP_COLORS.loose : SWAP_COLORS.piece1);
+    paint(off2, after ? SWAP_COLORS.loose : SWAP_COLORS.piece2);
+  }
+
+  sections(on: boolean) {
+    if (!on) {
+      for (const [value, was] of this.savedSections) value.value = was;
+      this.savedSections.clear();
+      return;
+    }
+    const panels = this.layer.manager?.root?.display?.panels as
+      | Set<unknown>
+      | undefined;
+    for (const raw of panels ?? []) {
+      const value = (raw as Panel).viewer?.showSliceViews;
+      if (value === undefined || (raw as Panel).sliceView !== undefined) {
+        continue;
+      }
+      if (!this.savedSections.has(value)) {
+        this.savedSections.set(value, value.value);
+      }
+      value.value = true;
+    }
   }
 
   private removePiece() {
@@ -197,5 +289,6 @@ export class SwapView implements SwapViewLike {
   clear() {
     this.colorObjects(undefined, undefined);
     this.removePiece();
+    this.sections(false);
   }
 }

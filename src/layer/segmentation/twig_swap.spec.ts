@@ -48,6 +48,7 @@ import {
   SITE_FIELD_3D_MIN_NM,
   markAnnotations,
   offcut,
+  offcutOf,
   optionLabels,
   parseSwapResult,
   shortSwapId,
@@ -120,9 +121,9 @@ describe("swap files", () => {
     expect(r.sites.map((s) => s.id)).toEqual(IDS);
     // One option per site, the swap.
     expect(r.sites.map((s) => optionLabels(s))).toEqual([
-      ["Cut 1, merge"],
-      ["Cut 2, merge"],
-      ["Cut 2, merge"],
+      ["Cut magenta off blue, then join"],
+      ["Cut orange off green, then join"],
+      ["Cut orange off green, then join"],
     ]);
     expect(r.dropped.count).toBe(0);
     const s = r.sites[0];
@@ -254,12 +255,12 @@ describe("swap files", () => {
       "b5",
     ]);
     expect(optionLabels(s)).toEqual([
-      "Cut 2, merge",
-      "Merge",
-      "Cut both, merge",
-      "Cut 1",
-      "Cut 1, merge (a)",
-      "Cut 1, merge (b)",
+      "Cut orange off green, then join",
+      "Join blue and green",
+      "Cut magenta off blue and orange off green, then join",
+      "Cut magenta off blue",
+      "Cut magenta off blue, then join (a)",
+      "Cut magenta off blue, then join (b)",
     ]);
     expect(s.options[3].join).toBeUndefined();
     // Every supervoxel taken off, once, in the file's order.
@@ -396,8 +397,10 @@ describe("swap files", () => {
     view.hideUnselected(false);
     expect(ignore.value).toBe(true);
     // No twig dataset: no watershed to show a piece on.
-    expect(view.showPiece(["1"])).toBe(false);
-    expect(view.showPiece([])).toBe(true);
+    view.colorObjects(1n, 2n, true);
+    expect(colors.get(1n)).toBe(colors.get(2n));
+    expect(view.showPieces({ off1: ["1"], off2: [] })).toBe(false);
+    expect(view.showPieces({ off1: [], off2: [] })).toBe(true);
     view.clear();
     expect(keys()).toEqual([5n]);
   });
@@ -471,7 +474,9 @@ describe("decision rows", () => {
     expect(tag2("m2")).toContain(";opt=m2;opt_kind=split;cut=1;");
     const row = swapDecisionOf({ id: 1, tag: "swap_choice", tag2: tag2("a1") });
     expect(row).toMatchObject({ site: "c2site01", option: "a1" });
-    expect(verdictLabel(s, row!)).toBe("Cut both, merge");
+    expect(verdictLabel(s, row!)).toBe(
+      "Cut magenta off blue and orange off green, then join",
+    );
     // An old row, and a verdict that picks nothing.
     expect(verdictLabel(s, { ...row!, tag: "swap_wrong_cut" })).toBe(
       "Join, wrong cut",
@@ -703,13 +708,19 @@ function world(options: { state?: object; url?: string; rows?: Json[] } = {}) {
   const marks = { draw: vi.fn((_marks: Json) => true), clear: vi.fn() };
   const view = {
     colorObjects: vi.fn(),
-    showPiece: vi.fn((_svs: string[]) => true),
+    showPieces: vi.fn(
+      (_p: { off1: string[]; off2: string[] }, _after?: boolean) => true,
+    ),
+    sections: vi.fn(),
     zoom: vi.fn(),
     hideUnselected: vi.fn(),
     clear: vi.fn(),
   };
   /** The supervoxels of the piece on screen. */
-  const piece = () => view.showPiece.mock.calls.at(-1)?.[0] ?? [];
+  const piece = () => {
+    const p = view.showPieces.mock.calls.at(-1)?.[0];
+    return p === undefined ? [] : [...new Set([...p.off1, ...p.off2])];
+  };
   class Splitter extends TwigSplitterSession {
     protected makeStore() {
       return store as unknown as DecisionStore;
@@ -830,7 +841,9 @@ describe("the swap list", () => {
     expect(w.view.colorObjects).toHaveBeenLastCalledWith(
       720575941234568891n,
       720575941234568893n,
+      false,
     );
+    expect(w.view.sections).toHaveBeenLastCalledWith(true);
     expect(Array.from(w.position)).toEqual([102468, 40222, 3050]);
     expect(w.view.zoom).toHaveBeenLastCalledWith(2500, SITE_FIELD_3D_MIN_NM);
     expect(w.view.hideUnselected).toHaveBeenCalledWith(true);
@@ -860,12 +873,12 @@ describe("the swap list", () => {
     const text = (e: Element) => e.textContent;
     const [first, second] = w.rows();
     expect(w.options(first).map((o) => o.firstChild!.textContent)).toEqual([
-      "Cut 2, merge",
-      "Merge",
-      "Cut both, merge",
-      "Cut 1",
-      "Cut 1, merge (a)",
-      "Cut 1, merge (b)",
+      "Cut orange off green, then join",
+      "Join blue and green",
+      "Cut magenta off blue and orange off green, then join",
+      "Cut magenta off blue",
+      "Cut magenta off blue, then join (a)",
+      "Cut magenta off blue, then join (b)",
     ]);
     for (const o of w.options(first)) {
       expect(Array.from(o.querySelectorAll("button")).map(text)).toEqual([
@@ -907,6 +920,23 @@ describe("the swap list", () => {
           o.classList.contains("neuroglancer-twig-swap-option-shown"),
         ),
     ).toEqual([false, false, true, false, false, false]);
+    // Each object's piece apart, in its own colour.
+    expect(w.view.showPieces).toHaveBeenLastCalledWith(
+      { off1: offcutOf(s.options[2], 1), off2: offcutOf(s.options[2], 2) },
+      false,
+    );
+    // The result: one colour for the joined objects, the pieces grey.
+    const box = w.tab.element.querySelector<HTMLInputElement>(
+      ".neuroglancer-twig-capture-filters input[type=checkbox]",
+    )!;
+    box.checked = true;
+    box.dispatchEvent(new Event("change"));
+    expect(w.session.after).toBe(true);
+    expect(w.view.colorObjects.mock.calls.at(-1)?.[2]).toBe(true);
+    expect(w.view.showPieces.mock.calls.at(-1)?.[1]).toBe(true);
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    expect(w.view.colorObjects.mock.calls.at(-1)?.[2]).toBe(false);
     // A merge takes nothing off.
     w.options(w.rows()[0])[1].click();
     await settle();
@@ -994,7 +1024,7 @@ describe("the swap list", () => {
     });
     await settle();
     const tags = w.rows()[0].querySelectorAll(".neuroglancer-twig-capture-tag");
-    expect(tags[1]?.textContent).toBe("Cut 1, merge (a)");
+    expect(tags[1]?.textContent).toBe("Cut magenta off blue, then join (a)");
     expect(
       w
         .options(w.rows()[0])

@@ -51,7 +51,7 @@ import {
   swapReviewFilter,
 } from "#src/layer/segmentation/twig_swap_result.js";
 import type { TwigSwapSession } from "#src/layer/segmentation/twig_swap_session.js";
-import { SWAP_COLORS } from "#src/layer/segmentation/twig_swap_view.js";
+import { SWAP_COLOR_WORDS } from "#src/layer/segmentation/twig_swap_view.js";
 import { removeChildren } from "#src/util/dom.js";
 
 const VERDICT_HELP: Record<SwapSiteVerdict | "swap_choice", string> = {
@@ -68,14 +68,19 @@ export function verdictLabel(site: SwapSite, d: SwapDecision): string {
   return i < 0 ? SWAP_VERDICT_LABELS.swap_choice : optionLabels(site)[i];
 }
 
-/** A label with the object numbers in the objects' colours. */
+const COLOR_WORD = new RegExp(
+  `\\b(${Object.keys(SWAP_COLOR_WORDS).join("|")})\\b`,
+);
+
+/** A label with each colour word in its colour. */
 function labelElement(text: string): HTMLElement {
   const el = document.createElement("span");
-  for (const part of text.split(/\b([12])\b/)) {
-    if (part === "1" || part === "2") {
+  for (const part of text.split(COLOR_WORD)) {
+    const color = SWAP_COLOR_WORDS[part];
+    if (color !== undefined) {
       const n = document.createElement("span");
       n.textContent = part;
-      n.style.color = part === "1" ? SWAP_COLORS.object1 : SWAP_COLORS.object2;
+      n.style.color = color;
       n.style.fontWeight = "bold";
       el.appendChild(n);
     } else if (part !== "") {
@@ -188,6 +193,17 @@ export class SwapPane {
     });
     wrap.appendChild(reviewSelect);
     filters.appendChild(wrap);
+    const resultWrap = document.createElement("label");
+    resultWrap.title =
+      "Show the option done: the joined objects in yellow, what is cut off in grey.";
+    const result = document.createElement("input");
+    result.type = "checkbox";
+    result.checked = host.session.after;
+    result.addEventListener("change", () =>
+      host.session.setAfter(result.checked),
+    );
+    resultWrap.append(result, "show result");
+    filters.appendChild(resultWrap);
 
     this.summary.classList.add(
       "neuroglancer-twig-capture-summary",

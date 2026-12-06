@@ -59,7 +59,7 @@ import type {
 } from "#src/layer/segmentation/twig_swap_result.js";
 import {
   SITE_FIELD_NM,
-  offcut,
+  offcutOf,
   siteField3d,
   swapMarks,
 } from "#src/layer/segmentation/twig_swap_result.js";
@@ -84,6 +84,12 @@ export class TwigSwapSession extends RefCounted {
   shownOption = "";
   /** The roots selected for the swap on screen; undefined until they are. */
   private selected: bigint[] | undefined;
+  /** Show options done: the joined objects in one colour, pieces grey. */
+  after = false;
+  /** What is painted now, to paint again when AFTER flips. */
+  private painted:
+    | { roots: (bigint | undefined)[]; option?: SwapOption }
+    | undefined;
 
   private shows = 0;
   private decisionStore: DecisionStore | undefined;
@@ -303,8 +309,9 @@ export class TwigSwapSession extends RefCounted {
     this.shown = swapKey(result.src, site.id);
     this.shownOption = option?.id ?? "";
     this.selected = undefined;
+    this.painted = undefined;
     this.marks.clear();
-    this.view.showPiece([]);
+    this.view.showPieces({ off1: [], off2: [] });
     const datastack = this.layerDatastack();
     if (datastack !== undefined && result.dataset !== datastack) {
       this.notify(
@@ -350,13 +357,35 @@ export class TwigSwapSession extends RefCounted {
       this.notify(`the two objects are one cell now (${known[0]}).`, 6000);
     }
     showOnly(this.layer, [...new Set(known)]);
-    this.view.colorObjects(roots[0], roots[1]);
     if (known.length === 2) this.selected = known;
-    const piece = offcut(option);
-    if (!this.view.showPiece(piece)) {
+    this.view.sections(true);
+    this.painted = { roots, option };
+    this.paint();
+    return true;
+  }
+
+  /** Flip between the site as it is and the shown option done. */
+  setAfter(on: boolean) {
+    if (this.after === on) return;
+    this.after = on;
+    this.paint();
+    this.changed.dispatch();
+  }
+
+  private paint() {
+    const p = this.painted;
+    if (p === undefined) return;
+    const { roots, option } = p;
+    const after = this.after && option !== undefined;
+    this.view.colorObjects(
+      roots[0],
+      roots[1],
+      after && option.join !== undefined,
+    );
+    const pieces = { off1: offcutOf(option, 1), off2: offcutOf(option, 2) };
+    if (!this.view.showPieces(pieces, after)) {
       this.notify("the piece cannot be shown on this layer.", 5000);
     }
-    return true;
   }
 
   /** The swap list is up: no segment shows until a site does. */
@@ -370,6 +399,7 @@ export class TwigSwapSession extends RefCounted {
     this.shown = "";
     this.shownOption = "";
     this.selected = undefined;
+    this.painted = undefined;
     this.marks.clear();
     this.view.clear();
     this.view.hideUnselected(false);

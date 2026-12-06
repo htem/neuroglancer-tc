@@ -390,17 +390,30 @@ export function offcut(o: SwapOption | undefined): string[] {
   return [...new Set(o?.cuts.flatMap((c) => c.offSupervoxels) ?? [])];
 }
 
-/** What an option does, plainly: "Merge", "Cut 1, merge", "Cut both". */
+/** The supervoxels an option cuts off one object, once each. */
+export function offcutOf(o: SwapOption | undefined, object: 1 | 2): string[] {
+  return [
+    ...new Set(
+      o?.cuts
+        .filter((c) => c.object === object)
+        .flatMap((c) => c.offSupervoxels) ?? [],
+    ),
+  ];
+}
+
+/**
+ * What an option does, in the colours it is drawn in: "Join blue and
+ * green", "Cut magenta off blue, then join". A join is always between what
+ * the cuts keep.
+ */
 export function optionLabel(o: SwapOption): string {
   const objects = new Set(o.cuts.map((c) => c.object));
-  const cut =
-    objects.size === 2
-      ? "Cut both"
-      : objects.size === 1
-        ? `Cut ${[...objects][0]}`
-        : "";
+  const parts: string[] = [];
+  if (objects.has(1)) parts.push("magenta off blue");
+  if (objects.has(2)) parts.push("orange off green");
+  const cut = parts.length === 0 ? "" : `Cut ${parts.join(" and ")}`;
   if (o.join === undefined) return cut;
-  return cut === "" ? "Merge" : `${cut}, merge`;
+  return cut === "" ? "Join blue and green" : `${cut}, then join`;
 }
 
 /** The labels of a site's options; one used twice gets (a), (b), ... */
