@@ -42,13 +42,16 @@ import type {
 } from "#src/layer/segmentation/twig_splitter_prefill.js";
 import { multicutInUse } from "#src/layer/segmentation/twig_splitter_prefill.js";
 import type {
+  OptionRuling,
   SwapChoice,
   SwapDecision,
 } from "#src/layer/segmentation/twig_swap_decisions.js";
 import {
   fetchSwapDecisions,
   foldSwapDecision,
+  optionRuling,
   postSwapDecision,
+  siteReviewed,
   swapKey,
 } from "#src/layer/segmentation/twig_swap_decisions.js";
 import type { SwapMarkLayer } from "#src/layer/segmentation/twig_swap_marks.js";
@@ -178,8 +181,23 @@ export class TwigSwapSession extends RefCounted {
     }
   }
 
+  /** The latest row on the whole site, if any. */
   verdict(result: SwapResult, site: SwapSite): SwapDecision | undefined {
     return this.decisions.get(swapKey(result.src, site.id));
+  }
+
+  /** How one option stands: its own ruling, or a later one on the site. */
+  ruling(
+    result: SwapResult,
+    site: SwapSite,
+    option: SwapOption,
+  ): OptionRuling | undefined {
+    return optionRuling(this.decisions, result.src, site.id, option.id);
+  }
+
+  /** A site row, or a ruling on every option. */
+  reviewed(result: SwapResult, site: SwapSite): boolean {
+    return siteReviewed(this.decisions, result.src, site);
   }
 
   isPosting(result: SwapResult, site: SwapSite): boolean {
@@ -224,10 +242,7 @@ export class TwigSwapSession extends RefCounted {
         );
         return false;
       }
-      if (
-        choice.tag === "swap_choice" &&
-        this.shownOption !== choice.option.id
-      ) {
+      if ("option" in choice && this.shownOption !== choice.option.id) {
         this.notify("that option is not shown; nothing was written.", 6000);
         return false;
       }
@@ -243,7 +258,7 @@ export class TwigSwapSession extends RefCounted {
       });
       if (this.decisionsFor === forStore) {
         this.ownPosts.push({ at: Date.now(), row });
-        this.decisions.set(key, row);
+        foldSwapDecision(this.decisions, row);
       }
       return true;
     } catch (e) {

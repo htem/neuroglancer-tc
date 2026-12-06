@@ -194,8 +194,26 @@
   background-color: #2c2c3a;
 }
 
-.neuroglancer-twig-swap-option-chosen {
+.neuroglancer-twig-swap-option-right {
   font-weight: bold;
+}
+
+.neuroglancer-twig-swap-option-wrong > span:first-child {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+.neuroglancer-twig-swap-rulings {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.neuroglancer-twig-swap-rulings button {
+  min-width: 22px;
+}
+
+.neuroglancer-twig-swap-ruling-on {
+  outline: 2px solid #ffd23d;
 }
 
 .neuroglancer-twig-capture-row-failed {

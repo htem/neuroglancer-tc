@@ -39,10 +39,12 @@ import {
   SWAP_TAGS,
   buildSwapTag2,
   foldSwapRows,
+  optionRuling,
+  siteReviewed,
   swapDecisionOf,
   swapKey,
 } from "#src/layer/segmentation/twig_swap_decisions.js";
-import { verdictLabel } from "#src/layer/segmentation/twig_swap_pane.js";
+import { siteSummary } from "#src/layer/segmentation/twig_swap_pane.js";
 import {
   SITE_FIELD_3D_MAX_NM,
   SITE_FIELD_3D_MIN_NM,
@@ -431,6 +433,35 @@ const splitRow = (id: number, tag: string): Json => ({
 });
 
 describe("decision rows", () => {
+  it("an option stands as its latest ruling, or a later one on the site", () => {
+    const s = parseSwapResult(NAME2, TEXT2).sites[0];
+    const at = (id: number, tag: string, opt?: string) => ({
+      id,
+      tag,
+      created: new Date(Date.UTC(2026, 11, 6, 0, 0, id)).toISOString(),
+      tag2:
+        `src=${SRC2};site=${s.id};kind=swap` +
+        (opt === undefined ? "" : `;opt=${opt};opt_kind=swap`) +
+        ";obj1=1;obj2=2",
+    });
+    const of = (rows: object[], opt: string) =>
+      optionRuling(foldSwapRows(rows), SRC2, s.id, opt);
+    // Leave as is, then one option ruled right after it.
+    const rows = [at(1, "swap_leave"), at(2, "swap_choice", "q7")];
+    expect(of(rows, "q7")).toBe("right");
+    expect(of(rows, "k3")).toBe("wrong");
+    expect(siteReviewed(foldSwapRows(rows), SRC2, s)).toBe(true);
+    // An option ruled twice: the latest stands; the site is not done.
+    const two = [at(1, "swap_choice", "k3"), at(2, "swap_opt_unsure", "k3")];
+    expect(of(two, "k3")).toBe("unsure");
+    expect(of(two, "q7")).toBeUndefined();
+    expect(siteReviewed(foldSwapRows(two), SRC2, s)).toBe(false);
+    // A site verdict after the option's ruling stands over it.
+    expect(of([at(1, "swap_choice", "k3"), at(2, "swap_unsure")], "k3")).toBe(
+      "unsure",
+    );
+  });
+
   const site = () => parseSwapResult(NAME, TEXT).sites[0];
 
   it("records the roots shown, and the file's only when they differ", () => {
@@ -474,16 +505,17 @@ describe("decision rows", () => {
     expect(tag2("m2")).toContain(";opt=m2;opt_kind=split;cut=1;");
     const row = swapDecisionOf({ id: 1, tag: "swap_choice", tag2: tag2("a1") });
     expect(row).toMatchObject({ site: "c2site01", option: "a1" });
-    expect(verdictLabel(s, row!)).toBe(
-      "Cut magenta off blue and orange off green, then join",
+    // A site stands as its options counted, or as its site verdict.
+    expect(siteSummary(undefined, ["right", "wrong", undefined])).toBe(
+      "1 right, 1 wrong",
     );
-    // An old row, and a verdict that picks nothing.
-    expect(verdictLabel(s, { ...row!, tag: "swap_wrong_cut" })).toBe(
-      "Join, wrong cut",
-    );
-    expect(verdictLabel(s, { ...row!, tag: "swap_other" })).toBe(
+    expect(siteSummary(row, ["right"])).toBe("1 right");
+    expect(siteSummary({ ...row!, tag: "swap_other" }, ["wrong"])).toBe(
       "Something else",
     );
+    expect(
+      siteSummary({ ...row!, tag: "swap_unsure" }, ["right", "unsure"]),
+    ).toBe("Unsure: 1 right, 1 unsure");
   });
 
   it("names every cut's supervoxels, in the file's order", () => {
@@ -882,7 +914,9 @@ describe("the swap list", () => {
     ]);
     for (const o of w.options(first)) {
       expect(Array.from(o.querySelectorAll("button")).map(text)).toEqual([
-        "Correct",
+        "✓",
+        "✗",
+        "?",
       ]);
     }
     const own = Array.from(first.querySelectorAll("button"))
@@ -952,7 +986,7 @@ describe("the swap list", () => {
     w.tab.dispose();
   });
 
-  it("Correct on an option not shown shows it; the next press records it", async () => {
+  it("a ruling on an option not shown shows it; the next press records it", async () => {
     withBoth();
     const w = world(opened2);
     await settle();
@@ -976,7 +1010,23 @@ describe("the swap list", () => {
           ";file1=720575941234567901;file2=720575941234567903",
       },
     ]);
-    // On to the next site still to be judged.
+    // On to the site's next option still to rule.
+    expect(w.state.site).toBe("c2site01");
+    expect(w.session.shownOption).toBe("z9");
+    // Each option ruled: the site is reviewed, and the next site shows.
+    const wrong = (i: number) =>
+      w.options(w.rows()[0])[i].querySelectorAll("button")[1];
+    for (const id of ["z9", "b5", "k3", "q7", "a1"]) {
+      expect(w.session.shownOption).toBe(id);
+      const i = ["k3", "q7", "a1", "m2", "z9", "b5"].indexOf(id);
+      wrong(i).click();
+      await settle();
+    }
+    expect(w.posted.map((p) => p.tag)).toEqual([
+      "swap_choice",
+      ...Array(5).fill("swap_opt_wrong"),
+    ]);
+    expect(w.posted[1].tag2).toContain(";opt=z9;");
     expect(w.state.site).toBe("c2site02");
     w.tab.dispose();
   });
@@ -1005,7 +1055,7 @@ describe("the swap list", () => {
     w.tab.dispose();
   });
 
-  it("the verdict shows as the option's label, latest standing", async () => {
+  it("each option shows its ruling; a later one stands over the site's", async () => {
     withBoth();
     const s = parseSwapResult(NAME2, TEXT2).sites[0];
     const shown = { obj1: s.object_1, obj2: s.object_2 };
@@ -1024,14 +1074,23 @@ describe("the swap list", () => {
     });
     await settle();
     const tags = w.rows()[0].querySelectorAll(".neuroglancer-twig-capture-tag");
-    expect(tags[1]?.textContent).toBe("Cut magenta off blue, then join (a)");
-    expect(
-      w
-        .options(w.rows()[0])
-        .map((o) =>
-          o.classList.contains("neuroglancer-twig-swap-option-chosen"),
-        ),
-    ).toEqual([false, false, false, false, true, false]);
+    expect(tags[1]?.textContent).toBe("Unsure: 1 right, 5 unsure");
+    const ruled = (o: Element) =>
+      ["right", "wrong", "unsure"].find((r) =>
+        o.classList.contains(`neuroglancer-twig-swap-option-${r}`),
+      );
+    expect(w.options(w.rows()[0]).map(ruled)).toEqual([
+      "unsure",
+      "unsure",
+      "unsure",
+      "unsure",
+      "right",
+      "unsure",
+    ]);
+    const on = w
+      .options(w.rows()[0])[4]
+      .querySelector(".neuroglancer-twig-swap-ruling-on");
+    expect(on?.textContent).toBe("✓");
     w.tab.dispose();
   });
 
@@ -1107,9 +1166,9 @@ describe("the swap list", () => {
     w.button(w.rows()[0], "Leave as is").click();
     await settle();
     // An option: shown by the first press, recorded by the second.
-    w.button(w.rows()[0], "Correct").click();
+    w.button(w.rows()[0], "✓").click();
     await settle();
-    w.button(w.rows()[0], "Correct").click();
+    w.button(w.rows()[0], "✓").click();
     await settle();
     expect(w.posted.map((r) => r.tag)).toEqual([
       "swap_other",
@@ -1153,14 +1212,14 @@ describe("the swap list", () => {
     await settle();
     w.roots.set(s.anchor_1!.supervoxel_id, BigInt(s.object_1));
     w.roots.set(s.anchor_2!.supervoxel_id, BigInt(s.object_2));
-    w.button(w.rows()[0], "Correct").click();
+    w.button(w.rows()[0], "✓").click();
     await settle();
     expect(w.store.postRow).not.toHaveBeenCalled();
     expect(w.messages).toContain("the objects were edited since; look again.");
     expect(w.shown).toEqual([720575941234567891n, 720575941234567893n]);
     expect(w.state.site).toBe(IDS[0]);
     // The next press records what is now on screen, without the file's.
-    w.button(w.rows()[0], "Correct").click();
+    w.button(w.rows()[0], "✓").click();
     await settle();
     expect(w.posted[0].tag2).toBe(
       `src=${SRC};site=${IDS[0]};kind=swap;opt=1;opt_kind=swap;cut=1` +

@@ -15,24 +15,28 @@
  */
 
 /**
- * Swap verdicts: the third family of rows in twig_capture_decisions. One
- * verdict per site: the option the reviewer picked, or none of them.
+ * Swap verdicts: the third family of rows in twig_capture_decisions. Each
+ * option of a site is ruled on by itself (right, wrong, unsure), or the
+ * whole site at once (leave as is, something else, unsure).
  *
  *   pt    a point on object 1, in NANOMETRES (the site's centre if none)
  *   pt2   a point on object 2
- *   tag   swap_choice | swap_leave | swap_other | swap_unsure
+ *   tag   swap_choice | swap_opt_wrong | swap_opt_unsure   (one option)
+ *         swap_leave | swap_other | swap_unsure            (the site)
  *   tag2  src=<file stem>;site=<id>;kind=swap
  *         [;opt=<option id>;opt_kind=<kind>[;cut=<1|2|1,2>;keep=<sv>;off=<sv>]]
  *         ;obj1=<root>;obj2=<root>[;file1=<root>;file2=<root>]
  *
- * opt= and opt_kind= name the option of a swap_choice; cut, keep and off
+ * opt= and opt_kind= name the option of an option row; cut, keep and off
  * are its cuts' objects and the supervoxels of their points, comma-separated
  * in the file's order. What the reviewer saw: obj1 and obj2 are the roots of
  * a supervoxel on each object looked up at the press, the ones on screen.
  * file1 and file2 are the file's roots, written when they differ from those.
  * NO cand=, so the merge pane skips these rows; the splitter skips them by
  * their tag. A swap list reads rows with a swap tag and kind=swap. Per src +
- * site the LATEST WINS, by `created`, ties broken by `id`.
+ * site, and per src + site + option, the LATEST WINS, by `created`, ties
+ * broken by `id`. A site row stands for every option ruled on before it:
+ * Leave as is and Something else as wrong, Unsure as unsure.
  *
  * Rows of the one-swap review (swap_correct, swap_wrong_cut, swap_wrong;
  * cut=, keep= and off= without opt=) are still read.
@@ -59,8 +63,18 @@ export const SWAP_SITE_TAGS = [
   "swap_unsure",
 ] as const;
 
+/** The rulings on one option, in the order of the buttons. */
+export const SWAP_OPTION_TAGS = [
+  "swap_choice",
+  "swap_opt_wrong",
+  "swap_opt_unsure",
+] as const;
+
 /** Every tag written now. */
-export const SWAP_WRITTEN_TAGS = ["swap_choice", ...SWAP_SITE_TAGS] as const;
+export const SWAP_WRITTEN_TAGS = [
+  ...SWAP_OPTION_TAGS,
+  ...SWAP_SITE_TAGS,
+] as const;
 
 /** Every tag read: those written now and the one-swap review's. */
 export const SWAP_TAGS = [
@@ -72,9 +86,12 @@ export const SWAP_TAGS = [
 
 export type SwapTag = (typeof SWAP_TAGS)[number];
 export type SwapSiteVerdict = (typeof SWAP_SITE_TAGS)[number];
+export type SwapOptionTag = (typeof SWAP_OPTION_TAGS)[number];
 
 export const SWAP_VERDICT_LABELS: Record<SwapTag, string> = {
-  swap_choice: "Correct",
+  swap_choice: "Right",
+  swap_opt_wrong: "Wrong",
+  swap_opt_unsure: "Unsure",
   swap_leave: "Leave as is",
   swap_other: "Something else",
   swap_unsure: "Unsure",
@@ -87,17 +104,24 @@ export function isSwapTag(tag: unknown): tag is SwapTag {
   return (SWAP_TAGS as readonly unknown[]).includes(tag);
 }
 
-/** What a press records: an option, or a verdict that picks none. */
+export function isOptionTag(tag: unknown): tag is SwapOptionTag {
+  return (SWAP_OPTION_TAGS as readonly unknown[]).includes(tag);
+}
+
+/** What a press records: a ruling on one option, or on the whole site. */
 export type SwapChoice =
-  | { tag: "swap_choice"; option: SwapOption }
+  | { tag: SwapOptionTag; option: SwapOption }
   | { tag: SwapSiteVerdict };
+
+/** How an option stands. */
+export type OptionRuling = "right" | "wrong" | "unsure";
 
 export interface SwapDecision {
   id: number;
   tag: SwapTag;
   src: string;
   site: string;
-  /** The option picked, for swap_choice. */
+  /** The option ruled on, for an option row. */
   option?: string;
   tag2: string;
   created: number;
@@ -105,6 +129,68 @@ export interface SwapDecision {
 
 /** src + site; the same key as a split verdict's, in a map of its own. */
 export const swapKey = splitKey;
+
+/** src + site + option: where an option row folds. */
+export function swapOptionKey(src: string, site: string, option: string) {
+  return `${swapKey(src, site)}\u0000${option}`;
+}
+
+/** The key a row folds under: its option's, or its site's. */
+function foldKey(row: SwapDecision): string {
+  return row.option !== undefined && isOptionTag(row.tag)
+    ? swapOptionKey(row.src, row.site, row.option)
+    : swapKey(row.src, row.site);
+}
+
+const later = (a: SwapDecision, b: SwapDecision | undefined) =>
+  b === undefined ||
+  a.created > b.created ||
+  (a.created === b.created && a.id > b.id);
+
+/** An option's ruling: its own row, or a later row on the whole site. */
+export function optionRuling(
+  rows: ReadonlyMap<string, SwapDecision>,
+  src: string,
+  site: string,
+  option: string,
+): OptionRuling | undefined {
+  const own = rows.get(swapOptionKey(src, site, option));
+  const whole = rows.get(swapKey(src, site));
+  if (whole !== undefined && later(whole, own)) {
+    switch (whole.tag) {
+      case "swap_leave":
+      case "swap_other":
+      case "swap_wrong":
+        return "wrong";
+      case "swap_unsure":
+        return "unsure";
+      case "swap_correct":
+      case "swap_wrong_cut":
+        // The one-swap review: its one option.
+        return option === "1"
+          ? whole.tag === "swap_correct"
+            ? "right"
+            : "wrong"
+          : undefined;
+    }
+  }
+  if (own === undefined) return undefined;
+  return own.tag === "swap_choice"
+    ? "right"
+    : own.tag === "swap_opt_wrong"
+      ? "wrong"
+      : "unsure";
+}
+
+/** A site is reviewed once it has a site row or every option a ruling. */
+export function siteReviewed(
+  rows: ReadonlyMap<string, SwapDecision>,
+  src: string,
+  site: SwapSite,
+): boolean {
+  if (rows.has(swapKey(src, site.id))) return true;
+  return site.options.every((o) => rows.has(swapOptionKey(src, site.id, o.id)));
+}
 
 /** The roots on screen at the press, as text. */
 export interface ShownRoots {
@@ -118,7 +204,7 @@ export function buildSwapTag2(
   choice: SwapChoice,
   shown: ShownRoots,
 ): string {
-  const option = choice.tag === "swap_choice" ? choice.option : undefined;
+  const option = "option" in choice ? choice.option : undefined;
   for (const value of [src, site.id, ...(option ? [option.id] : [])]) {
     if (value === "" || /[;=,]/.test(value)) {
       throw new Error(
@@ -179,20 +265,13 @@ export function swapDecisionOf(row: {
   };
 }
 
-/** Add a row to the verdict that stands for its site. */
+/** Add a row under its option, or its site: the latest stands. */
 export function foldSwapDecision(
   into: Map<string, SwapDecision>,
   row: SwapDecision,
 ) {
-  const key = swapKey(row.src, row.site);
-  const prev = into.get(key);
-  if (
-    prev === undefined ||
-    row.created > prev.created ||
-    (row.created === prev.created && row.id > prev.id)
-  ) {
-    into.set(key, row);
-  }
+  const key = foldKey(row);
+  if (later(row, into.get(key))) into.set(key, row);
 }
 
 export function foldSwapRows(
@@ -256,7 +335,7 @@ export async function postSwapDecision(
     tag: choice.tag,
     src,
     site: site.id,
-    option: choice.tag === "swap_choice" ? choice.option.id : undefined,
+    option: "option" in choice ? choice.option.id : undefined,
     tag2,
     created: Date.now(),
   };

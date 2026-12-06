@@ -976,19 +976,28 @@ goes. While the swap list is up and nothing is shown, no segment is drawn
 multicut is in progress, and nothing is ever put into the multicut tool.
 
 **Rows.** In `twig_capture_decisions`, through `DecisionStore.postRow`, after
-`splitWriteRefusal`, on a press only. One verdict per site:
+`splitWriteRefusal`, on a press only. Each option is ruled on by itself, or
+the whole site at once:
 
 | button | `tag` |
 |---|---|
-| Correct (on an option) | `swap_choice` |
+| ✓ (on an option): a right fix | `swap_choice` |
+| ✗ (on an option): wrong | `swap_opt_wrong` |
+| ? (on an option): unsure | `swap_opt_unsure` |
 | Leave as is | `swap_leave` |
 | Something else | `swap_other` |
 | Unsure | `swap_unsure` |
 
+Per option, and per site, the latest row stands. A site row stands for every
+option ruled before it: Leave as is and Something else as wrong, Unsure as
+unsure. A site is reviewed once it has a site row or every option a ruling.
+After an option is ruled the pane shows the site's next option still to rule,
+then the next site.
+
 - `pt`, `pt2`: the points on objects 1 and 2, in nm (`center_nm` if none).
 - `tag2`: `src=<file stem>;site=<id>;kind=swap[;opt=<id>;opt_kind=<kind>[;cut=<1|2|1,2>;keep=<sv>;off=<sv>]];obj1=<root>;obj2=<root>[;file1=<root>;file2=<root>]`.
   No `cand=` and no `ctr=`.
-  - `opt`, `opt_kind`: the option picked (`swap_choice` only); `cut`,
+  - `opt`, `opt_kind`: the option ruled on (option rows only); `cut`,
     `keep`, `off`: its cuts' objects and the supervoxels of their keep and
     off points, comma-separated in the file's order; none for a merge.
   - `obj1`, `obj2`: the roots shown, looked up again at the press. If either
