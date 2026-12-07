@@ -474,6 +474,19 @@
   color: #ff5cff;
   opacity: 1;
 }
+/* A cell's buttons take its colour, so New neuron and Split needed name
+   their cell: green for the neuron or seed, magenta for the candidate. */
+.neuroglancer-twig-capture-side:has(.neuroglancer-twig-capture-role-seed)
+  > button {
+  color: #7dff00;
+}
+.neuroglancer-twig-capture-side:has(.neuroglancer-twig-capture-role-candidate)
+  > button {
+  color: #ff5cff;
+}
+.neuroglancer-twig-capture-side > button:disabled {
+  opacity: 0.45;
+}
 
 /*
  * Twig Splitter (twig_splitter_tab.ts). It reuses the classes above for its
