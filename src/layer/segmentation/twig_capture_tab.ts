@@ -288,18 +288,11 @@ export class TwigCaptureState {
  * neuron-first), "seed" (the orphan being grown, orphan-first), "via" (a
  * chain intermediate) and "candidate".
  *
- *   split_needed:neuron  Neuron-first, the cell under review is already a
- *                        proofread cell. It is not what a reviewer is being
- *                        asked to call broken -- the twig is what carries a
- *                        false merge -- and a "Split needed" button beside
- *                        the neuron invited a verdict about the wrong
- *                        object. Kept for seed and via, where the cell
- *                        genuinely may need splitting; the CANDIDATE's is
- *                        not here but promoted to the main verdict row.
+ * Empty since 2026-12-07: the user asked for New neuron and Split needed on
+ * both sides of every pair, the neuron under review included (it can carry
+ * a false merge too). It hid split_needed:neuron before.
  */
-const HIDDEN_SIDED_BUTTONS: ReadonlySet<string> = new Set<string>([
-  "split_needed:neuron",
-]);
+const HIDDEN_SIDED_BUTTONS: ReadonlySet<string> = new Set<string>([]);
 
 /**
  * Draw the per-candidate synapse line ("syn  orphan total 7  .  wide T 3/1
@@ -3589,7 +3582,7 @@ export class TwigCaptureTab extends Tab {
           "contains a false merge, to split later.",
         ],
       ];
-      if (role === "seed") {
+      {
         verdicts.unshift([
           "new_neuron",
           "New neuron",
@@ -5069,24 +5062,14 @@ export class TwigCaptureTab extends Tab {
         status === "done" ||
         status === "merging" ||
         status === "queued";
-      // Split needed is PROMOTED here from the per-cell line, and always
-      // means the candidate. Neuron-first, the cell under review is already
-      // proofread -- it is not the thing a reviewer is being asked to call
-      // broken -- so the twig is the only side the verdict can sensibly be
-      // about, and asking which side was a question with one answer.
+      // Split needed and New neuron are on each cell's own line below,
+      // for both sides, so the button says which cell it is about.
       //
       // Unsure moves the other way, into the overflow: it is pressed far
       // less than the other three, and a fourth button on every row to
       // carry it cost more than it was worth. It is HIDDEN, not removed.
       for (const [verdict, label, help, where] of [
         ["no_merge", "Not a merge", "these are different neurons.", "row"],
-        [
-          "split_needed",
-          "Split needed",
-          "the candidate contains a false merge, to split before this pair " +
-            "is judged.",
-          "row",
-        ],
         ["unsure", "Unsure", "this one needs a second opinion.", "overflow"],
       ] as [Verdict, string, string, "row" | "overflow"][]) {
         const b = document.createElement("button");
@@ -5135,20 +5118,13 @@ export class TwigCaptureTab extends Tab {
         [
           "new_neuron",
           "New neuron",
-          // A neuron under review is already a neuron; only an orphan side
-          // can be newly found to be one.
-          orph ? ["sink", "source"] : ["source"],
+          ["sink", "source"],
           "is a whole neuron. The pair still needs Merge or Not a merge.",
         ],
         [
-          // SINK ONLY. The candidate's Split needed is on the main verdict
-          // row above; a second one here would write the same row from two
-          // places. What is left is the seed (orphan-first) and the via
-          // cell of a chain, which really can need splitting -- and the
-          // neuron under review, which HIDDEN_SIDED_BUTTONS then drops.
           "split_needed",
           "Split needed",
-          ["sink"],
+          ["sink", "source"],
           "contains a false merge, to split before this pair is judged.",
         ],
       ];
@@ -5172,11 +5148,9 @@ export class TwigCaptureTab extends Tab {
             : candidate.merge_source?.supervoxel_id,
           side === "sink" && !candidate.via_root ? candidate._file : undefined,
         );
-        // new_neuron goes to the overflow, every other sided verdict stays
-        // on this cell's line.
-        const onLine = mine.filter(([verdict]) => verdict !== "new_neuron");
-        const inOverflow = mine.filter(([verdict]) => verdict === "new_neuron");
-        if (onLine.length === 0 && inOverflow.length === 0) continue;
+        // Every sided verdict is on its cell's line, which names the cell.
+        const onLine = mine;
+        if (onLine.length === 0) continue;
         const group = document.createElement("div");
         group.classList.add("neuroglancer-twig-capture-side");
         const who = document.createElement("span");
@@ -5191,19 +5165,11 @@ export class TwigCaptureTab extends Tab {
           `${role === "candidate" ? "The candidate" : role === "seed" ? "The seed being grown" : "The neuron under review"}: ` +
           `${root}. The buttons beside it are about this cell only.`;
         group.appendChild(who);
-        const makeSided = (
-          verdict: Verdict,
-          label: string,
-          which: readonly ("sink" | "source")[],
-          help: string,
-        ) => {
+        const makeSided = (verdict: Verdict, label: string, help: string) => {
           const b = document.createElement("button");
           b.classList.add("neuroglancer-twig-capture-merge");
-          // Away from its cell's line a bare "New neuron" no longer says
-          // WHICH cell, so it carries the role wherever both sides can take
-          // the verdict (orphan-first: the seed can be a new neuron too).
-          const named = which.length > 1 ? `${label} (${role})` : label;
-          b.textContent = pending ? "\u2026" : named;
+          // The cell's line names the role, so the label stays plain.
+          b.textContent = pending ? "\u2026" : label;
           // A cell already in the proofreading table is already a neuron:
           // "new neuron" would be a false label (and a no_merge for
           // training that the table itself contradicts).
@@ -5215,11 +5181,7 @@ export class TwigCaptureTab extends Tab {
           const already =
             verdict === "new_neuron" &&
             (decided?.newNeuron?.includes(root) ?? false);
-          if (already)
-            b.textContent =
-              which.length > 1
-                ? `New neuron \u2713 (${role})`
-                : "New neuron \u2713";
+          if (already) b.textContent = "New neuron \u2713";
           b.disabled = pending || blockedByJoin || known || already;
           b.title = blockedByJoin
             ? "Already part of the neuron. Undo the merge first if it was wrong."
@@ -5243,13 +5205,8 @@ export class TwigCaptureTab extends Tab {
           return b;
         };
 
-        // The overflow first: it must be filled even when the cell's own
-        // line is not drawn at all (no tag, no other verdict).
-        for (const [verdict, label, which, help] of inOverflow) {
-          overflowBox.appendChild(makeSided(verdict, label, which, help));
-        }
-        for (const [verdict, label, which, help] of onLine) {
-          group.appendChild(makeSided(verdict, label, which, help));
+        for (const [verdict, label, , help] of onLine) {
+          group.appendChild(makeSided(verdict, label, help));
         }
         if (group.childElementCount > 1 || onLine.length > 0) {
           sidesBox.appendChild(group);
