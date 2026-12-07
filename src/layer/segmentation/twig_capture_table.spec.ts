@@ -83,6 +83,27 @@ describe("candidate table", () => {
     expect(rows.map((r) => r.gap_contact)).toEqual([false, true, false]);
   });
 
+  it("reads the optional chain columns, ids as strings", () => {
+    const { rows } = rowsFromTable({
+      ...TABLE,
+      hop: [1, 3, null],
+      dep: [1, 2, null],
+      par: ["576460752730258505", "576460752680626465", null],
+    });
+    expect(rows[1]).toMatchObject({
+      hop: 3,
+      depth: 2,
+      parent_root: "576460752680626465",
+    });
+    expect(rows[2].parent_root).toBeUndefined();
+    expect(rows[2].hop).toBeUndefined();
+  });
+
+  it("reads a table without chain columns as no chains", () => {
+    const { rows } = rowsFromTable(TABLE);
+    expect(rows.some((r) => r.parent_root !== undefined)).toBe(false);
+  });
+
   it("rejects a table of another version or with short columns", () => {
     expect(() => rowsFromTable({ ...TABLE, version: 2 })).toThrow();
     expect(() => rowsFromTable({ ...TABLE, p: [0.1] })).toThrow();

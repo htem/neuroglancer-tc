@@ -54,6 +54,17 @@
  */
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
+import type { Lineage } from "#src/layer/segmentation/twig_capture_branches.js";
+import {
+  branchIds,
+  branchKey,
+  buildLineage,
+  descendantsOf,
+  groupBranches,
+  isDeeperRow,
+  rejectedAncestor,
+  wholeBranches,
+} from "#src/layer/segmentation/twig_capture_branches.js";
 import type {
   DecisionRow,
   DecisionTarget,
@@ -327,6 +338,19 @@ function ref0Seed(
   // The row's own neuron first: in a combined list the active result's
   // root_id is not this row's neuron.
   return candidate._root ?? active?.root_id ?? candidate.parent_root ?? "";
+}
+
+/**
+ * Is this candidate's merge_sink on the neuron (or seed) itself? Not for a
+ * level-2+ row: its sink is on the suggestion (via_root) or chain link
+ * (parent_root) it attaches to. Orphan-first, a merged row attached to the
+ * seed (depth set) or any hop-1 row; a later report row may touch the grown
+ * object anywhere.
+ */
+function sinkOnNeuron(c: TwigCandidate): boolean {
+  if (c.via_root) return false;
+  if (c.parent_root === undefined) return (c.hop ?? 1) <= 1;
+  return !isDeeperRow(c) && (c.depth != null || (c.hop ?? 1) <= 1);
 }
 
 /** One candidate as run_twigcapture.py emits it. */
@@ -2135,6 +2159,40 @@ export class TwigCaptureTab extends Tab {
       ids,
       ids.map((_, i) => (i === ids.length - 1 ? "candidate" : "seed")),
     );
+    // An All-list row from a table without chain columns: the branch is in
+    // the seed's own file.
+    if (
+      candidate._lite &&
+      candidate.parent_root === undefined &&
+      (candidate._file ?? "").startsWith("orph_")
+    ) {
+      void this.showBranchFromFile(candidate);
+    }
+  }
+
+  /** Show a row's whole branch, read from its result file. */
+  private async showBranchFromFile(row: TwigCandidate) {
+    const ref = await this.ensureFull(row);
+    const full = ref?.candidate;
+    if (full === undefined || !isDeeperRow(full)) return;
+    // Still the row being looked at?
+    if (this.layer.twigCapture.candidate !== row.target_segment_id) return;
+    if (this.activeStage() !== undefined) return;
+    const lineage = buildLineage(ref!.result.candidates);
+    let ids: bigint[];
+    try {
+      ids = branchIds(
+        full,
+        lineage.parents.get(full._file ?? ""),
+        full._root,
+      ).map((x) => BigInt(x));
+    } catch {
+      return;
+    }
+    void this.showSegments(
+      ids,
+      ids.map((_, i) => (i === ids.length - 1 ? "candidate" : "seed")),
+    );
   }
 
   /**
@@ -3092,17 +3150,24 @@ export class TwigCaptureTab extends Tab {
         : await this.neuronRootConsensus(result, candidate);
       // A level-2 row attaches to an earlier suggestion: until that is
       // merged its contact is on the suggestion, which is not a split.
-      const parent = candidate.via_root;
+      // Orphan-first likewise: a deeper row's contact is on its parent, and
+      // merging it before the parent joins the two and leaves the seed out.
+      // Refused outright when the seed's root cannot be established.
+      const deeper = isDeeperRow(candidate);
+      const parent =
+        candidate.via_root ?? (deeper ? candidate.parent_root : undefined);
+      const seedRoot =
+        !batch && deeper && neuron === undefined
+          ? await this.neuronRootToday(result)
+          : neuron?.root;
       if (
         !batch &&
         parent !== undefined &&
-        neuron !== undefined &&
-        neuron.root !== sinkRoot
+        (seedRoot !== undefined ? seedRoot !== sinkRoot : deeper)
       ) {
         StatusMessage.showTemporaryMessage(
           `Twig Capture: NOT merged. ${candidate.target_segment_id} attaches to ` +
-            `suggestion ${parent}, which is not merged into the neuron yet. ` +
-            "Merge that one first.",
+            `${parent}, which is not merged in yet. Merge that one first.`,
           8000,
         );
         this.mergeStatus.delete(key);
@@ -3343,7 +3408,7 @@ export class TwigCaptureTab extends Tab {
     const svs = [
       ...new Set(
         result.candidates
-          .filter((c) => !c.via_root && (c.hop ?? 1) <= 1)
+          .filter(sinkOnNeuron)
           .map((c) => c.merge_sink?.supervoxel_id)
           .filter((sv): sv is string => !!sv && sv !== own),
       ),
@@ -3400,11 +3465,12 @@ export class TwigCaptureTab extends Tab {
    * What Stage all would take: the listed candidates of the open neuron that
    * can still be merged. Leaves out rows already joined, rows someone has
    * judged "no_merge", "new_neuron" or "split_needed", and rows without
-   * merge endpoints.
+   * merge endpoints. Orphan-first chains are taken as whole branches, parent
+   * first: a deeper row only when its parent is merged or taken too.
    */
   private stageable(): TwigCandidate[] {
     if (this.active === undefined) return [];
-    return this.filtered().filter(
+    const rows = this.filtered().filter(
       (c) =>
         !this.isJoined(c) &&
         !isNotAMerge(this.decisionFor(c)?.tag) &&
@@ -3412,6 +3478,7 @@ export class TwigCaptureTab extends Tab {
         !!c.merge_sink &&
         !!c.merge_source,
     );
+    return wholeBranches(rows, (c) => this.parentJoined(c));
   }
 
   /** Staged, still ticked, and not merged yet. */
@@ -3863,17 +3930,27 @@ export class TwigCaptureTab extends Tab {
   private toggleStaged(c: TwigCandidate, on: boolean) {
     const stage = this.activeStage();
     if (stage === undefined) return;
-    const key = rowKey(c);
-    if (on) stage.selected.add(key);
-    else stage.selected.delete(key);
-    const root = stage.roots.get(key);
-    if (
-      root !== undefined &&
-      !isStagedNeuron(stage, root) &&
-      !this.isJoined(c)
-    ) {
-      if (on) this.showSegment(root);
-      else this.hideSegment(root);
+    // Whole branches only: unticking a row unticks the rows beneath it, and
+    // ticking a row ticks the staged rows it hangs from.
+    const rows = on
+      ? [
+          c,
+          ...stage.rows.filter((r) => descendantsOf(r, stage.rows).includes(c)),
+        ]
+      : [c, ...descendantsOf(c, stage.rows)];
+    for (const r of rows) {
+      const key = rowKey(r);
+      if (on) stage.selected.add(key);
+      else stage.selected.delete(key);
+      const root = stage.roots.get(key);
+      if (
+        root !== undefined &&
+        !isStagedNeuron(stage, root) &&
+        !this.isJoined(r)
+      ) {
+        if (on) this.showSegment(root);
+        else this.hideSegment(root);
+      }
     }
     this.render();
   }
@@ -4101,7 +4178,7 @@ export class TwigCaptureTab extends Tab {
       for (const file of result.members) {
         const own = await this.resultForFile(file);
         const sink = own?.candidates.find(
-          (c) => c.merge_sink && !c.via_root && (c.hop ?? 1) <= 1,
+          (c) => c.merge_sink && sinkOnNeuron(c),
         )?.merge_sink;
         const root = sink
           ? await graph.getRoot(BigInt(sink.supervoxel_id))
@@ -4156,7 +4233,7 @@ export class TwigCaptureTab extends Tab {
     const graph = this.graphene();
     if (graph?.getRoot === undefined) return undefined;
     const sink = result.candidates.find(
-      (c) => c.merge_sink && !c.via_root && (c.hop ?? 1) <= 1,
+      (c) => c.merge_sink && sinkOnNeuron(c),
     )?.merge_sink;
     try {
       return await graph.getRoot(BigInt(sink?.supervoxel_id ?? result.root_id));
@@ -4305,7 +4382,8 @@ export class TwigCaptureTab extends Tab {
       }
       return (b.contact_voxels ?? 0) - (a.contact_voxels ?? 0);
     });
-    return rows;
+    // Orphan-first chains: each deeper row directly under its parent row.
+    return groupBranches(rows);
   }
 
   private render() {
@@ -4585,18 +4663,29 @@ export class TwigCaptureTab extends Tab {
   }
 
   /**
-   * The chain's ancestry links, target -> parent, for the active file.
-   *
-   * Rebuilt per render rather than cached: a merge changes nothing here (the
-   * file is fixed) but switching files changes everything, and a stale map
-   * would silently mis-parent rows.
+   * Every chain link of the rows being listed (the open file's candidates,
+   * or the whole All-list table), by file. Rebuilt when that source changes.
    */
-  private parentOf(): Map<string, string> {
-    const m = new Map<string, string>();
-    for (const c of this.active?.candidates ?? []) {
-      if (c.parent_root) m.set(c.target_segment_id, c.parent_root);
+  private lineageCache:
+    | { source: TwigCandidate[]; lineage: Lineage<TwigCandidate> }
+    | undefined;
+
+  private lineage(): Lineage<TwigCandidate> {
+    const source = this.sourceRows();
+    if (this.lineageCache?.source !== source) {
+      this.lineageCache = { source, lineage: buildLineage(source) };
     }
-    return m;
+    return this.lineageCache.lineage;
+  }
+
+  /** target -> parent for the file this candidate came from. */
+  private parentsFor(c: TwigCandidate): Map<string, string> | undefined {
+    return this.lineage().parents.get(c._file ?? "");
+  }
+
+  /** The listed rows of `segment` in `c`'s file. */
+  private rowsOfSegment(c: TwigCandidate, segment: string): TwigCandidate[] {
+    return this.lineage().rows.get(branchKey(c._file, segment)) ?? [];
   }
 
   /**
@@ -4607,23 +4696,38 @@ export class TwigCaptureTab extends Tab {
    * probability means nothing. Such rows are shown struck through rather than
    * hidden, so the reviewer can see WHY they stopped mattering.
    */
-  private blockedBy(
-    candidate: TwigCandidate,
-    parents: Map<string, string>,
-  ): string | undefined {
-    let cur = candidate.parent_root;
-    const seen = new Set<string>();
-    while (cur !== undefined && !seen.has(cur)) {
-      seen.add(cur);
-      const d = findDecision(
-        this.decisions,
-        candidate._root ?? this.active?.root_id,
-        cur,
-      );
-      if (d && d.tag === "no_merge") return cur;
-      cur = parents.get(cur);
-    }
-    return undefined;
+  private blockedBy(candidate: TwigCandidate): string | undefined {
+    const decisions = candidate._lite ? this.allDecisions : this.decisions;
+    return rejectedAncestor(
+      candidate,
+      this.parentsFor(candidate),
+      (segment) =>
+        findDecision(
+          decisions,
+          candidate._root ?? this.active?.root_id,
+          segment,
+        )?.tag === "no_merge",
+    );
+  }
+
+  /**
+   * A deeper row whose parent is not part of the seed yet: not merged here,
+   * not found merged on load, not recorded as a merge, and not staged.
+   * Merging it now would join it to the parent alone. Returns the parent.
+   */
+  private parentPending(c: TwigCandidate): string | undefined {
+    if (!isDeeperRow(c) || this.parentJoined(c)) return undefined;
+    const stage = this.activeStage();
+    const parents = this.rowsOfSegment(c, c.parent_root!);
+    if (parents.some((p) => stage?.selected.has(rowKey(p)))) return undefined;
+    return c.parent_root;
+  }
+
+  /** A deeper row's parent is part of the seed: merged, found or recorded. */
+  private parentJoined(c: TwigCandidate): boolean {
+    return this.rowsOfSegment(c, c.parent_root ?? "").some(
+      (p) => this.isJoined(p) || this.decisionFor(p)?.tag === "merge",
+    );
   }
 
   /**
@@ -4636,18 +4740,11 @@ export class TwigCaptureTab extends Tab {
    * The whole branch has to be on screen for the question to make sense.
    */
   private chainIds(candidate: TwigCandidate): string[] {
-    const parents = this.parentOf();
-    const out: string[] = [candidate.target_segment_id];
-    const seen = new Set<string>(out);
-    let cur = candidate.parent_root;
-    while (cur !== undefined && !seen.has(cur)) {
-      seen.add(cur);
-      out.push(cur);
-      cur = parents.get(cur);
-    }
-    const seed = this.active?.seed_id;
-    if (seed && !seen.has(seed)) out.push(seed);
-    return out.reverse(); // seed first, candidate last
+    return branchIds(
+      candidate,
+      this.parentsFor(candidate),
+      candidate._root ?? this.active?.seed_id,
+    );
   }
 
   private makeRow(candidate: TwigCandidate): HTMLElement {
@@ -4717,7 +4814,8 @@ export class TwigCaptureTab extends Tab {
     // --- chain position, for orphan-first files only ---------------------
     // Keyed on parent_root too: in-browser results carry hop on every row.
     if (candidate.hop !== undefined && candidate.parent_root !== undefined) {
-      const depth = candidate.depth ?? 1;
+      const depth =
+        candidate.depth ?? Math.max(1, this.chainIds(candidate).length - 1);
       // Indent by ancestry depth so a branch reads as a branch. Capped: a
       // 10-hop chain indented 10 times would push the probability off-row.
       row.style.marginLeft = `${Math.min(depth - 1, 4) * 14}px`;
@@ -4762,7 +4860,7 @@ export class TwigCaptureTab extends Tab {
         main.appendChild(tag);
       }
 
-      const blocker = this.blockedBy(candidate, this.parentOf());
+      const blocker = this.blockedBy(candidate);
       if (blocker !== undefined) {
         row.classList.add("neuroglancer-twig-capture-row-blocked");
         const tag = document.createElement("span");
@@ -5024,6 +5122,12 @@ export class TwigCaptureTab extends Tab {
               : status === "failed"
                 ? "Retry"
                 : "Merge";
+    // A deeper row's merge points are on its parent: until the parent is in
+    // (merged or staged), merging would join the two and leave the seed out.
+    const waitsFor =
+      status === undefined || status === "failed" || status === "skipped"
+        ? this.parentPending(candidate)
+        : undefined;
     // Also while a staged run is going: merges must be strictly one at a
     // time, since each changes the neuron's root.
     merge.disabled =
@@ -5031,11 +5135,14 @@ export class TwigCaptureTab extends Tab {
       status === "merging" ||
       status === "queued" ||
       status === "already" ||
+      waitsFor !== undefined ||
       this.batch !== undefined;
     merge.title =
-      "Join this candidate to the neuron in the shared segmentation, under " +
-      "your name." +
-      (allowed ? " Also records a merge in twig_capture_decisions." : "");
+      waitsFor !== undefined
+        ? `Merge ${waitsFor} first.`
+        : "Join this candidate to the neuron in the shared segmentation, " +
+          "under your name." +
+          (allowed ? " Also records a merge in twig_capture_decisions." : "");
     merge.addEventListener("click", (event: MouseEvent) => {
       event.stopPropagation();
       void this.doMerge(candidate);
