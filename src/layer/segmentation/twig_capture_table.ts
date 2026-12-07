@@ -31,7 +31,10 @@
  * where every array has length n and `f` indexes `files`. `gap` (1/0) is
  * optional and newer: 1 when the candidate was found only through the
  * runner's --contact_gap (it does not touch the neuron at 32 nm). A table
- * without it reads as no gap rows. Ids are strings:
+ * without it reads as no gap rows. `hop`, `dep` and `par` are optional and
+ * newer still, for orphan-first files: the candidate's hop, its depth from
+ * the seed and its parent_root (null on neuron-first rows). A table without
+ * them lists orphan-first rows without their chains. Ids are strings:
  * they exceed 2^53.
  */
 
@@ -61,6 +64,10 @@ export interface TableCandidate {
   gap_contact: boolean;
   cand_synapses_total: number | null;
   coordinate_nm: [number, number, number];
+  /** Orphan-first only: the hop, depth and parent of the chain link. */
+  hop?: number;
+  depth?: number;
+  parent_root?: string;
   _file: string;
   _root: string;
   /** Not a full result-file record: act on it via the neuron's file. */
@@ -127,6 +134,9 @@ export function rowsFromTable(obj: unknown): CandidateTable {
   for (let i = 0; i < n; ++i) {
     const file = files[t.f[i]];
     const xyz = t.xyz[i];
+    const hop = col("hop", i);
+    const dep = col("dep", i);
+    const par = col("par", i);
     rows[i] = {
       id: String(t.id[i]),
       target_segment_id: String(t.seg[i]),
@@ -138,6 +148,9 @@ export function rowsFromTable(obj: unknown): CandidateTable {
       gap_contact: col("gap", i) === 1,
       cand_synapses_total: col("syn", i),
       coordinate_nm: Array.isArray(xyz) ? [xyz[0], xyz[1], xyz[2]] : [0, 0, 0],
+      ...(hop == null ? {} : { hop: Number(hop) }),
+      ...(dep == null ? {} : { depth: Number(dep) }),
+      ...(par == null || par === "" ? {} : { parent_root: String(par) }),
       _file: file?.file ?? "",
       _root: file?.root_id ?? "",
       _lite: true,
