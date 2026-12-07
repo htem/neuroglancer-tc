@@ -298,7 +298,8 @@ replacing a file in place would leave browsers scoring with the old copy.
 
 | name | checkpoint | notes |
 |---|---|---|
-| `joint_finetune_20261123_105038_ep8` | Kevin's joint Aedes+BANC fine-tune on reviewer decisions, epoch 8 | the current default (also served as `twigcapture_dev/local_fp32c2d.onnx`) |
+| `joint_finetune_20261123_105038_ep8` | Kevin's joint Aedes+BANC fine-tune on reviewer decisions, epoch 8 | the default until 2026-12-07 (also served as `twigcapture_dev/local_fp32c2d.onnx`) |
+| `base_20261128_ep20` | Kevin's Aedes+BANC+CRANTb run 20261128_171056, checkpoint 20, the base of his ep43 | the default since 2026-12-07 |
 
 ## For developers
 

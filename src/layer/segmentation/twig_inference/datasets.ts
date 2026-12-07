@@ -72,12 +72,13 @@ export interface TwigDataset {
 }
 
 /**
- * Default model: Kevin's combined Aedes+BANC classifier, fine-tuned on
- * reviewer decisions (joint_finetune_20261123_105038 ep8), exported to ONNX
- * and rewritten so every Conv3d runs as Conv2d (conv3d_as_conv2d.py concat).
+ * Default model: Kevin's Aedes+BANC+CRANTb classifier, run 20261128_171056
+ * checkpoint 20, the base his ep43 fine-tune started from. It scored above
+ * ep43 on every ground-truth set. Exported to ONNX and rewritten so every
+ * Conv3d runs as Conv2d (conv3d_as_conv2d.py concat).
  */
 export const DEFAULT_MODEL_URL =
-  "https://radagast.hms.harvard.edu/twigcapture_dev/local_fp32c2d.onnx";
+  "https://radagast.hms.harvard.edu/twigcapture_dev/models/base_20261128_ep20/local_fp32c2d.onnx";
 
 /**
  * The split model: a fused splitter2_hard (ep 10). Its directory also holds
