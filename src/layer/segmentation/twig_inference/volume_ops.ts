@@ -180,7 +180,8 @@ export function touchingLabelsCenter(
   opts: {
     border: number;
     minContact: number;
-    maxContact: number;
+    /** Optional cap on contact voxels; the viewer runs without one. */
+    maxContact?: number;
     minSegment: number;
     /**
      * contact_gap_voxels (runner `CONTACT_GAP`): pieces up to this many
@@ -267,7 +268,7 @@ export function touchingLabelsCenter(
   for (const [l, ct] of [...contact].sort((a, b) => a[0] - b[0])) {
     const sz2 = sizes.get(l) ?? 0;
     if (ct < opts.minContact) rejects.set(l, ["contact_below_min", ct, sz2]);
-    else if (ct > opts.maxContact)
+    else if (opts.maxContact !== undefined && ct > opts.maxContact)
       rejects.set(l, ["contact_above_max", ct, sz2]);
     else if (opts.minSegment > 0 && sz2 < opts.minSegment)
       rejects.set(l, ["segment_too_small", ct, sz2]);

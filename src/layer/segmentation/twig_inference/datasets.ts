@@ -203,7 +203,6 @@ export const TWIG_PARAMS = {
   cutout: [200, 200, 120] as [number, number, number],
   border: 20,
   minContactVoxels: 1,
-  maxContactVoxels: 1500,
   minSegmentVoxels: 22,
   maxCandidateL2: 20,
   maxContactSites: 8,

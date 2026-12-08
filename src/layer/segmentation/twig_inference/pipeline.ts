@@ -897,7 +897,6 @@ export async function runTwigCapture(
         {
           border: P.border,
           minContact: P.minContactVoxels,
-          maxContact: P.maxContactVoxels,
           minSegment: P.minSegmentVoxels,
           gap,
           gapMode,
@@ -1503,7 +1502,7 @@ export async function runTwigCapture(
     binned_regions_total: regionsTotal,
     filters: {
       min_contact_voxels: P.minContactVoxels,
-      max_contact_voxels: P.maxContactVoxels,
+      max_contact_voxels: null,
       max_contact_sites: opts.maxSites,
       min_contact_blob_voxels: P.minContactBlob,
       min_segment_voxels: P.minSegmentVoxels,
