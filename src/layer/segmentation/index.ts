@@ -16,6 +16,7 @@
 
 import "#src/layer/segmentation/style.css";
 import "#src/layer/segmentation/twig_capture.css";
+import "#src/layer/segmentation/twig_linkage.css";
 
 import type { CoordinateTransformSpecification } from "#src/coordinate_transform.js";
 import { emptyValidCoordinateSpace } from "#src/coordinate_transform.js";
@@ -45,6 +46,11 @@ import {
   TwigCaptureState,
   TwigCaptureTab,
 } from "#src/layer/segmentation/twig_capture_tab.js";
+import {
+  TWIG_LINKAGE_JSON_KEY,
+  TwigLinkageState,
+  TwigLinkageTab,
+} from "#src/layer/segmentation/twig_linkage_tab.js";
 import {
   LocalSplitResults,
   LocalTwigResults,
@@ -659,6 +665,12 @@ export class SegmentationUserLayer extends Base {
   localSplitResults = new LocalSplitResults();
   /** Twig Selector queue and settings; per browser, never serialised. */
   twigSelector = new TwigSelectorState(this);
+  /**
+   * Shareable Twig Linkage state. A SEPARATE object from twigCapture, under
+   * its own JSON key, because the two tabs read different result files and a
+   * shared key would make opening one of them silently retarget the other.
+   */
+  twigLinkage = new TwigLinkageState();
   sliceViewRenderScaleHistogram = new RenderScaleHistogram();
   sliceViewRenderScaleTarget = trackableRenderScaleTarget(1);
   codeVisible = new TrackableBoolean(true);
@@ -829,6 +841,19 @@ export class SegmentationUserLayer extends Base {
       label: "Twig Selector",
       order: -19,
       getter: () => new TwigSelectorTab(this),
+      hidden: hideGraphTab,
+    });
+    // Twig Linkage reviews orphan-first CHAINS (run_twigcapture_v2_orph.py):
+    // a walk outward from a seed fragment, where each hop attaches to the
+    // previous one rather than to the seed. It is a separate tab rather than
+    // a mode of Twig Capture because the unit of review differs -- a branch
+    // back to the seed, not a single pair -- and mixing the two would make
+    // every row ambiguous about what it is adjacent to.
+    this.twigLinkage.changed.add(this.specificationChanged.dispatch);
+    this.tabs.add("twigLinkage", {
+      label: "Twig Linkage",
+      order: -18.5,
+      getter: () => new TwigLinkageTab(this),
       hidden: hideGraphTab,
     });
     this.tabs.default = "rendering";
@@ -1120,6 +1145,7 @@ export class SegmentationUserLayer extends Base {
     this.twigCapture.restoreState(specification[TWIG_CAPTURE_JSON_KEY]);
     this.twigSplitter.restoreState(specification[TWIG_SPLITTER_JSON_KEY]);
     this.mvbReview.restoreState(specification[MVB_REVIEW_JSON_KEY]);
+    this.twigLinkage.restoreState(specification[TWIG_LINKAGE_JSON_KEY]);
     this.displayState.selectedAlpha.restoreState(
       specification[json_keys.SELECTED_ALPHA_JSON_KEY],
     );
@@ -1234,6 +1260,8 @@ export class SegmentationUserLayer extends Base {
     if (splitter !== undefined) x[TWIG_SPLITTER_JSON_KEY] = splitter;
     const mvb = this.mvbReview.toJSON();
     if (mvb !== undefined) x[MVB_REVIEW_JSON_KEY] = mvb;
+    const linkage = this.twigLinkage.toJSON();
+    if (linkage !== undefined) x[TWIG_LINKAGE_JSON_KEY] = linkage;
     x[json_keys.EQUIVALENCES_JSON_KEY] =
       this.displayState.originalSegmentationGroupState.localGraph.toJSON();
     if (linkedSegmentationGroup.root.value === this) {
