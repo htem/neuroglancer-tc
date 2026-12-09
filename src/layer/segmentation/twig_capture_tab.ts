@@ -105,6 +105,7 @@ import type { CandidateTable } from "#src/layer/segmentation/twig_capture_table.
 import {
   CANDIDATE_TABLE_FILE,
   fetchCandidateTable,
+  passesBound,
   passesProb,
 } from "#src/layer/segmentation/twig_capture_table.js";
 import {
@@ -168,6 +169,9 @@ export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
  *   probOp       ">=" (default) or "<=": which side of minProb is shown.
  *                "<=" is for low-probability fragments that carry many
  *                synapses, which a reviewer may still want to look at.
+ *   l2, l2Op, syn, synOp
+ *                bounds on the candidate's L2 node count and its synapses
+ *                (cand_synapses_total); absent means no bound.
  *   minProb, mito, gap, review, sortKey
  *                five scalars that decide WHICH rows are shown and in what
  *                order. Share "the top one by orphan synapses" without the
@@ -212,6 +216,12 @@ export class TwigCaptureState {
    */
   review = "none";
   sortKey = "prob";
+  /** Bound on the candidate's L2 nodes; null = none. */
+  l2: number | null = null;
+  l2Op: ">=" | "<=" = "<=";
+  /** Bound on the candidate's synapses; null = none. */
+  syn: number | null = null;
+  synOp: ">=" | "<=" = "<=";
   /** SeaTable neuron filters: field -> value; absent means any. */
   neuron: NeuronFilters = {};
 
@@ -229,6 +239,10 @@ export class TwigCaptureState {
     if (this.gap !== "any") x.gap = this.gap;
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "prob") x.sortKey = this.sortKey;
+    if (this.l2 !== null) x.l2 = this.l2;
+    if (this.l2Op !== "<=") x.l2Op = this.l2Op;
+    if (this.syn !== null) x.syn = this.syn;
+    if (this.synOp !== "<=") x.synOp = this.synOp;
     if (hasNeuronFilters(this.neuron)) {
       const n: { [k: string]: string } = {};
       for (const f of NEURON_FIELDS) if (this.neuron[f]) n[f] = this.neuron[f]!;
@@ -273,6 +287,12 @@ export class TwigCaptureState {
       : "none";
     if (["prob", "size", "contact", "synapses"].includes(o.sortKey))
       this.sortKey = o.sortKey;
+    const bound = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) ? v : null;
+    this.l2 = bound(o.l2);
+    this.l2Op = o.l2Op === ">=" ? ">=" : "<=";
+    this.syn = bound(o.syn);
+    this.synOp = o.synOp === ">=" ? ">=" : "<=";
     // Only known fields with string values; anything else is dropped.
     const neuron: NeuronFilters = {};
     if (o.neuron !== null && typeof o.neuron === "object") {
@@ -962,6 +982,11 @@ export class TwigCaptureTab extends Tab {
   private gap = "any";
   private review = "none";
   private sortKey: "prob" | "size" | "contact" | "synapses" = "prob";
+  private l2: number | null = null;
+  private l2Op: ">=" | "<=" = "<=";
+  private syn: number | null = null;
+  private synOp: ">=" | "<=" = "<=";
+  private boundControls: (() => void)[] = [];
 
   /**
    * Copy the tab's shareable fields onto the layer, so a link carries them.
@@ -980,6 +1005,10 @@ export class TwigCaptureTab extends Tab {
     t.gap = this.gap;
     t.review = this.review;
     t.sortKey = this.sortKey;
+    t.l2 = this.l2;
+    t.l2Op = this.l2Op;
+    t.syn = this.syn;
+    t.synOp = this.synOp;
     t.neuron = { ...this.neuronFilters };
     t.changed.dispatch();
   }
@@ -995,6 +1024,10 @@ export class TwigCaptureTab extends Tab {
     this.gap = saved.gap;
     this.review = saved.review;
     this.sortKey = saved.sortKey as typeof this.sortKey;
+    this.l2 = saved.l2;
+    this.l2Op = saved.l2Op;
+    this.syn = saved.syn;
+    this.synOp = saved.synOp;
     this.neuronFilters = { ...saved.neuron };
     const { element } = this;
     element.classList.add("neuroglancer-twig-capture-tab");
@@ -1845,6 +1878,72 @@ export class TwigCaptureTab extends Tab {
       },
       "Merge probability threshold",
     );
+    // Bounds on the candidate's size and synapses: an op, then a number;
+    // empty = no bound.
+    const addBound = (
+      label: string,
+      title: string,
+      get: () => [">=" | "<=", number | null],
+      set: (op: ">=" | "<=", v: number | null) => void,
+    ) => {
+      const wrap = document.createElement("label");
+      wrap.textContent = label;
+      wrap.title = title;
+      const op = document.createElement("select");
+      for (const [value, text] of [
+        ["<=", "≤"],
+        [">=", "≥"],
+      ]) {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = text;
+        op.appendChild(opt);
+      }
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "0";
+      input.step = "1";
+      input.classList.add("neuroglancer-twig-capture-bound");
+      const sync = () => {
+        const [o, v] = get();
+        op.value = o;
+        input.value = v === null ? "" : String(v);
+      };
+      sync();
+      const apply = () => {
+        const v = input.value.trim() === "" ? null : Number(input.value);
+        set(
+          op.value === ">=" ? ">=" : "<=",
+          v === null || !Number.isFinite(v) ? null : v,
+        );
+        this.publish();
+        this.render();
+      };
+      op.addEventListener("change", apply);
+      input.addEventListener("change", apply);
+      wrap.appendChild(op);
+      wrap.appendChild(input);
+      row.appendChild(wrap);
+      this.boundControls.push(sync);
+    };
+    addBound(
+      "L2",
+      "Candidate size in L2 nodes",
+      () => [this.l2Op, this.l2],
+      (o, v) => {
+        this.l2Op = o;
+        this.l2 = v;
+      },
+    );
+    addBound(
+      "syn",
+      "Candidate synapses (orphan synapses, total)",
+      () => [this.synOp, this.syn],
+      (o, v) => {
+        this.synOp = o;
+        this.syn = v;
+      },
+    );
     // Two facets, each a SELECT rather than checkboxes.
     //
     // hide-mito and mito-only were a pair of booleans that could both be
@@ -2289,6 +2388,7 @@ export class TwigCaptureTab extends Tab {
     if (this.mitoSelect !== undefined) this.mitoSelect.value = this.mito;
     if (this.gapSelect !== undefined) this.gapSelect.value = this.gap;
     if (this.probOpSelect !== undefined) this.probOpSelect.value = this.probOp;
+    for (const sync of this.boundControls) sync();
     if (this.reviewSelect !== undefined) {
       // With no decisions to filter on the filter is skipped (see
       // filterAndSort), so show "any" rather than a "not reviewed" that is
@@ -4301,6 +4401,10 @@ export class TwigCaptureTab extends Tab {
       const filterKey = JSON.stringify([
         this.probOp,
         this.minProb,
+        this.l2Op,
+        this.l2,
+        this.synOp,
+        this.syn,
         this.mito,
         this.gap,
         this.review,
@@ -4333,11 +4437,9 @@ export class TwigCaptureTab extends Tab {
       // Neuron filters pick neurons, so they apply to the all-neurons list
       // only; an opened neuron was chosen explicitly.
       if (c._lite && !this.neuronPasses(c._root ?? "")) return false;
-      // No L2-node filter. Cluster results are capped at
-      // max_candidate_l2_nodes (20); browser results are not, and their
-      // larger partners carry a "large merge" tag rather than being hidden.
-      // num_l2_nodes is shown on every row, and the changed-hands dialog
-      // still quotes it.
+      if (!passesBound(c.num_l2_nodes, this.l2Op, this.l2)) return false;
+      if (!passesBound(c.cand_synapses_total, this.synOp, this.syn))
+        return false;
       const mito = c.likely_mito === true;
       if (this.mito === "hide" && mito) return false;
       if (this.mito === "only" && !mito) return false;

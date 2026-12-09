@@ -44,6 +44,10 @@
   border: 1px solid #444;
 }
 
+.neuroglancer-twig-capture-filters input.neuroglancer-twig-capture-bound {
+  width: 5em;
+}
+
 .neuroglancer-twig-capture-url {
   flex: 1;
   min-width: 8em;

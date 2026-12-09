@@ -133,3 +133,13 @@ describe("TwigCaptureState neuron filters", () => {
     expect(restored({ neuron: "descending" }).neuron).toEqual({});
   });
 });
+
+describe("TwigCaptureState size and synapse bounds", () => {
+  it("round-trips through a link and is absent by default", () => {
+    const s = restored({ l2: 200, syn: 5000, synOp: ">=" });
+    expect([s.l2, s.l2Op, s.syn, s.synOp]).toEqual([200, "<=", 5000, ">="]);
+    expect(s.toJSON()).toEqual({ l2: 200, syn: 5000, synOp: ">=" });
+    expect(new TwigCaptureState().toJSON()).toBeUndefined();
+    expect(restored({ l2: "big" }).l2).toBeNull();
+  });
+});

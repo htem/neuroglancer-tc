@@ -6,6 +6,7 @@ import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   decodeTableBytes,
+  passesBound,
   passesProb,
   rowsFromTable,
 } from "#src/layer/segmentation/twig_capture_table.js";
@@ -115,5 +116,15 @@ describe("candidate table", () => {
     expect(passesProb(0.49, ">=", 0.5)).toBe(false);
     expect(passesProb(0.5, "<=", 0.5)).toBe(true);
     expect(passesProb(0.51, "<=", 0.5)).toBe(false);
+  });
+
+  it("bounds size and synapses inclusively; no limit passes all", () => {
+    expect(passesBound(200, "<=", 200)).toBe(true);
+    expect(passesBound(201, "<=", 200)).toBe(false);
+    expect(passesBound(5, ">=", 5)).toBe(true);
+    expect(passesBound(4, ">=", 5)).toBe(false);
+    expect(passesBound(1e6, "<=", null)).toBe(true);
+    expect(passesBound(null, "<=", 100)).toBe(true);
+    expect(passesBound(null, ">=", 100)).toBe(false);
   });
 });

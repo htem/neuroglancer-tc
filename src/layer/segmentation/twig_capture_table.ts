@@ -185,3 +185,17 @@ export function passesProb(
 ): boolean {
   return op === "<=" ? p <= threshold : p >= threshold;
 }
+
+/**
+ * A size or synapse bound: `v >= limit` or `v <= limit`; no limit passes all.
+ * A missing value (a run without synapse counts) passes "<=" and fails ">=".
+ */
+export function passesBound(
+  v: number | null | undefined,
+  op: ">=" | "<=",
+  limit: number | null,
+): boolean {
+  if (limit === null) return true;
+  if (v === null || v === undefined || Number.isNaN(v)) return op === "<=";
+  return op === "<=" ? v <= limit : v >= limit;
+}
