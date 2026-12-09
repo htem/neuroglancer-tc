@@ -43,6 +43,10 @@ import {
   logEvent,
   mainThreadMs,
 } from "#src/layer/segmentation/twig_inference/diagnostics.js";
+import {
+  l2EndPoints,
+  selectRegions,
+} from "#src/layer/segmentation/twig_inference/endpoints.js";
 import type { MergeModel } from "#src/layer/segmentation/twig_inference/model.js";
 import type { HostStats } from "#src/layer/segmentation/twig_inference/precomputed_reader.js";
 import {
@@ -51,6 +55,7 @@ import {
   PrecomputedVolume,
   hostStats,
 } from "#src/layer/segmentation/twig_inference/precomputed_reader.js";
+import { parseGraphJson } from "#src/layer/segmentation/twig_inference/split/graph_requests.js";
 import type {
   Shape,
   findContactSites,
@@ -79,8 +84,10 @@ export interface RunOptions {
    * Refresh button picks up the newer copies.
    */
   onPartial?: (partial: LocalResultJson) => void;
-  /** Region cap per level. */
+  /** Region cap per level. End-point regions are searched first. */
   maxRegions: number;
+  /** Search only the regions at end points of the L2 skeleton. */
+  endPointsOnly?: boolean;
   /**
    * 1: merges onto the neuron. 2+: suggestions with p >= chainThreshold are
    * treated as merged and the search repeats around them (as the orphan-first
@@ -598,6 +605,8 @@ export async function runTwigCapture(
       chain_threshold: opts.chainThreshold,
       binned_regions_searched: regionsSearched,
       binned_regions_total: regionsTotal,
+      end_point_regions: endPointRegions,
+      end_points_only: !!opts.endPointsOnly,
       candidate_count: candidates.length,
       candidates,
     });
@@ -641,6 +650,7 @@ export async function runTwigCapture(
   let regionErrors = 0;
   let regionsSearched = 0;
   let regionsTotal = 0;
+  let endPointRegions = 0;
   let totalL2 = 0;
 
   // Coverage (see coverageCentres): the L2 nodes this level searches, and
@@ -651,39 +661,35 @@ export async function runTwigCapture(
   let coverageRegions = 0;
   let coverageErrors = 0;
 
-  /** L2 nodes of `roots` -> binned region centres (first node per bin). */
+  /**
+   * L2 nodes of `roots` -> binned region centres (first node per bin), each
+   * with the longest L2-skeleton branch ending in it (0: no end point).
+   */
   const regionsFor = async (roots: string[], skipBackbone: boolean) => {
-    const all: [number, number, number][] = [];
-    const seen = new Set<string>();
+    const bins = new Map<string, Binned>();
     keptL2 = new Set<bigint>();
     for (const r of roots) {
       const leaves = await timer.time("l2_graph", () => getLeavesL2(graph, r));
       totalL2 += leaves.length;
       check();
-      const attrs = await timer.time("l2_graph", () =>
-        getL2Attributes(graph, leaves),
+      const [attrs, edges] = await timer.time("l2_graph", () =>
+        Promise.all([getL2Attributes(graph, leaves), getL2Edges(graph, r)]),
       );
       check();
       for (const id of keptL2Ids(leaves, attrs, skipBackbone))
         keptL2.add(BigInt(id));
-      for (const c of binL2(
+      // One region per bin across all roots (first seen wins), as before.
+      for (const b of binRegions(
         leaves,
         attrs,
+        edges,
         ds.supervoxelResolution,
         skipBackbone,
       )) {
-        const key = c.join(",");
-        if (!seen.has(key)) {
-          seen.add(key);
-          all.push(c);
-        }
+        const had = bins.get(b.key);
+        if (had === undefined) bins.set(b.key, b);
+        else had.tip = Math.max(had.tip, b.tip);
       }
-    }
-    // One region per bin across all roots (first seen wins), as before.
-    const bins = new Map<string, [number, number, number]>();
-    for (const c of all) {
-      const key = `${Math.floor(c[0] / P.binXY)},${Math.floor(c[1] / P.binXY)},${Math.floor(c[2] / P.binZ)}`;
-      if (!bins.has(key)) bins.set(key, c);
     }
     return [...bins.values()];
   };
@@ -1345,8 +1351,15 @@ export async function runTwigCapture(
     prog.phase = `level ${hop}: L2 graph`;
     report();
     const all = await regionsFor(frontier, hop === 1);
-    const regions = spreadRegions(all, opts.maxRegions);
-    regionsTotal += all.length;
+    const ends = all.filter((b) => b.tip > 0).length;
+    const regions = selectRegions(
+      all.map((b) => b.c),
+      all.map((b) => b.tip),
+      opts.maxRegions,
+      !!opts.endPointsOnly,
+    ).map((i) => all[i].c);
+    endPointRegions += ends;
+    regionsTotal += opts.endPointsOnly ? ends : all.length;
     prog.phase = `level ${hop}: regions`;
     prog.done = 0;
     prog.total = regions.length;
@@ -1500,6 +1513,8 @@ export async function runTwigCapture(
     total_l2_nodes_searched: totalL2,
     binned_regions_searched: regionsSearched,
     binned_regions_total: regionsTotal,
+    end_point_regions: endPointRegions,
+    end_points_only: !!opts.endPointsOnly,
     filters: {
       min_contact_voxels: P.minContactVoxels,
       max_contact_voxels: null,
@@ -1575,61 +1590,6 @@ export async function runTwigCapture(
 }
 
 /**
- * At most `max` regions, spread over the whole neuron.
- *
- * Bins come in chunkedgraph leaf order, which is spatially clustered, so
- * taking the first `max` searched one end of a big neuron and none of the
- * rest. Farthest-point sampling instead: start from the first bin, then
- * repeatedly add the bin farthest (in nm, z scaled by its resolution as the
- * bins are) from every bin picked so far. Deterministic, and with `max` at
- * or above the count it returns every bin unchanged.
- */
-export function spreadRegions(
-  all: [number, number, number][],
-  max: number,
-): [number, number, number][] {
-  if (all.length <= max) return all;
-  if (max <= 0) return [];
-  const n = all.length;
-  // Bin coordinates are bin units (16 nm; FANC 17.2) in x/y and z slices;
-  // compare in bin units,
-  // which is what the search windows are sized in.
-  const key = (c: [number, number, number]) => [
-    c[0] / 70,
-    c[1] / 70,
-    c[2] / 28,
-  ];
-  const pts = all.map(key);
-  const dist = new Float64Array(n).fill(Infinity);
-  const picked: number[] = [0];
-  const update = (j: number) => {
-    const q = pts[j];
-    for (let i = 0; i < n; ++i) {
-      const d =
-        (pts[i][0] - q[0]) ** 2 +
-        (pts[i][1] - q[1]) ** 2 +
-        (pts[i][2] - q[2]) ** 2;
-      if (d < dist[i]) dist[i] = d;
-    }
-  };
-  update(0);
-  while (picked.length < max) {
-    let best = -1;
-    let bestD = -1;
-    for (let i = 0; i < n; ++i) {
-      if (dist[i] > bestD) {
-        bestD = dist[i];
-        best = i;
-      }
-    }
-    if (best < 0 || bestD === 0) break;
-    picked.push(best);
-    update(best);
-  }
-  return picked.map((i) => all[i]);
-}
-
-/**
  * Region centres for a set of L2 nodes, one per bin, exactly as a run picks
  * them: backbone/soma nodes (max_dt or size above the runner's limits) are
  * skipped when `skipBackbone`, coordinates are in bin units (half the
@@ -1664,6 +1624,63 @@ export function binL2(
     if (!bins.has(key)) bins.set(key, c);
   }
   return [...bins.values()];
+}
+
+/** A search region: its centre (binL2 units), bin key, and end-point branch. */
+export interface Binned {
+  c: [number, number, number];
+  key: string;
+  /** Longest L2-skeleton branch ending in this bin, nm + 1; 0 when none. */
+  tip: number;
+}
+
+/**
+ * binL2, keeping each bin's key and the longest branch of an L2-skeleton end
+ * point (l2EndPoints over the whole root) among the bin's kept nodes.
+ */
+export function binRegions(
+  leaves: string[],
+  attrs: Record<string, any>,
+  edges: [string, string][],
+  svRes: [number, number, number],
+  skipBackbone: boolean,
+): Binned[] {
+  const P = TWIG_PARAMS;
+  const binNm = svRes[0] / 2;
+  const zRes = svRes[2];
+  const coords = new Map<string, [number, number, number]>();
+  for (const id of leaves) {
+    const c = attrs[id]?.rep_coord_nm;
+    if (c) coords.set(id, [c[0], c[1], c[2]]);
+  }
+  const ends = l2EndPoints(coords, edges);
+  const bins = new Map<string, Binned>();
+  for (const id of keptL2Ids(leaves, attrs, skipBackbone)) {
+    const r = attrs[id].rep_coord_nm;
+    const c: [number, number, number] = [
+      Math.floor(r[0] / binNm),
+      Math.floor(r[1] / binNm),
+      Math.floor(r[2] / zRes),
+    ];
+    const key = `${Math.floor(c[0] / P.binXY)},${Math.floor(c[1] / P.binXY)},${Math.floor(c[2] / P.binZ)}`;
+    let b = bins.get(key);
+    if (b === undefined) bins.set(key, (b = { c, key, tip: 0 }));
+    b.tip = Math.max(b.tip, ends.get(id) ?? 0);
+  }
+  return [...bins.values()];
+}
+
+/** The root's L2 graph edges (chunkedgraph lvl2_graph). */
+export async function getL2Edges(
+  g: GraphAccess,
+  root: string,
+): Promise<[string, string][]> {
+  const r = await g.fetchGraph(`/node/${root}/lvl2_graph?int64_as_str=1`);
+  const j = parseGraphJson(await r.text());
+  return (j.edge_graph ?? []).map((e: unknown[]) => [
+    String(e[0]),
+    String(e[1]),
+  ]);
 }
 
 /** The L2 nodes a run searches around: binL2's filter, without the binning. */
@@ -1750,11 +1767,16 @@ export async function neuronSize(
   graph: GraphAccess,
   root: string,
   svRes: [number, number, number],
-): Promise<{ l2: number; regions: number }> {
+): Promise<{ l2: number; regions: number; endRegions: number }> {
   const leaves = await getLeavesL2(graph, root);
-  const attrs = await getL2Attributes(graph, leaves);
+  const [attrs, edges] = await Promise.all([
+    getL2Attributes(graph, leaves),
+    getL2Edges(graph, root),
+  ]);
+  const bins = binRegions(leaves, attrs, edges, svRes, true);
   return {
     l2: leaves.length,
-    regions: binL2(leaves, attrs, svRes, true).length,
+    regions: bins.length,
+    endRegions: bins.filter((b) => b.tip > 0).length,
   };
 }

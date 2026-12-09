@@ -113,6 +113,8 @@ export interface SelectorSettings {
   gpuPrecision: "f32" | "f16";
   /** Stop scoring a pair's sites at the first with p >= EARLY_STOP_P. */
   earlyStop: boolean;
+  /** Search only the regions at end points of the L2 skeleton. */
+  endPointsOnly: boolean;
   backend: Backend;
   modelUrl: string;
   splitModelUrl: string;
@@ -134,6 +136,7 @@ const DEFAULT_SETTINGS: SelectorSettings = {
   contactGap: TWIG_PARAMS.contactGap,
   gpuPrecision: "f32",
   earlyStop: false,
+  endPointsOnly: false,
   backend: "auto",
   modelUrl: DEFAULT_MODEL_URL,
   splitModelUrl: DEFAULT_SPLIT_MODEL_URL,
@@ -183,7 +186,7 @@ interface QueueItem {
   /** Message and stack of a failure, for the copied report. */
   errorDetail?: string;
   /** The neuron's size, measured when queued (see neuronSize). */
-  size?: { l2: number; regions: number };
+  size?: { l2: number; regions: number; endRegions?: number };
   /** Set when the root was replaced by its latest version before running. */
   updatedFrom?: string;
   /** Share of the old root's L2 nodes now in the new root (below 1: split). */
@@ -203,7 +206,7 @@ export interface RunPlan {
 const EARLY_STOP_P = 0.9;
 
 /** Region budget per level when chosen automatically. */
-const AUTO_REGIONS_GPU = 300;
+const AUTO_REGIONS_GPU = 60;
 const AUTO_REGIONS_CPU = 3;
 /** Measured on an Apple M-series laptop (BRIEF.md): seconds per region. */
 const SEC_PER_REGION_GPU = 25;
@@ -225,12 +228,16 @@ const SEC_PER_REGION_CPU =
  * one core.
  */
 export function autoPlan(
-  size: { l2: number; regions: number },
+  size: { l2: number; regions: number; endRegions?: number },
   gpu: boolean,
+  endPointsOnly = false,
 ): RunPlan {
   const maxRegions = Math.max(
     1,
-    Math.min(size.regions, gpu ? AUTO_REGIONS_GPU : AUTO_REGIONS_CPU),
+    Math.min(
+      regionCount(size, endPointsOnly),
+      gpu ? AUTO_REGIONS_GPU : AUTO_REGIONS_CPU,
+    ),
   );
   return {
     maxRegions,
@@ -239,6 +246,14 @@ export function autoPlan(
     minutes:
       (maxRegions * (gpu ? SEC_PER_REGION_GPU : SEC_PER_REGION_CPU)) / 60,
   };
+}
+
+/** Regions a run would search with no cap: all, or those at end points. */
+export function regionCount(
+  size: { regions: number; endRegions?: number },
+  endPointsOnly: boolean,
+) {
+  return endPointsOnly ? (size.endRegions ?? size.regions) : size.regions;
 }
 
 const contexts = new Map<string, DatasetContext>();
@@ -271,9 +286,10 @@ export class TwigSelectorState {
   planFor(item: QueueItem): RunPlan | undefined {
     const st = this.settings;
     const gpu = this.gpuKnown ?? true;
-    if (st.auto) return item.size ? autoPlan(item.size, gpu) : undefined;
+    if (st.auto)
+      return item.size ? autoPlan(item.size, gpu, st.endPointsOnly) : undefined;
     const regions = Math.min(
-      item.size?.regions ?? st.maxRegions,
+      item.size ? regionCount(item.size, st.endPointsOnly) : st.maxRegions,
       st.maxRegions,
     );
     return {
@@ -513,6 +529,8 @@ export class TwigSelectorState {
     // Made with early stop on or off when the setting is the other.
     if ((x.early_stop_p ?? null) !== (st.earlyStop ? EARLY_STOP_P : null))
       return undefined;
+    // Searched end points only, when the settings now ask for every region.
+    if (x.end_points_only && !st.endPointsOnly) return undefined;
     // Scored at another GPU precision.
     if (
       (x.model_precision ?? "f32") !== st.gpuPrecision &&
@@ -655,7 +673,7 @@ export class TwigSelectorState {
           );
           const gpu = await this.willUseGpu();
           this.gpuKnown = gpu;
-          return autoPlan(item.size, gpu);
+          return autoPlan(item.size, gpu, this.settings.endPointsOnly);
         },
         {
           signal,
@@ -733,6 +751,7 @@ export class TwigSelectorState {
           level: st.level,
           chainThreshold: st.chainThreshold,
           maxRegions: plan.maxRegions,
+          endPointsOnly: st.endPointsOnly,
           maxSites: plan.maxSites,
           maxCandidateL2: plan.maxCandidateL2,
           contactGap: st.contactGap,
@@ -1043,6 +1062,7 @@ export class TwigSelectorState {
           level: over.level ?? st.level,
           chainThreshold: st.chainThreshold,
           maxRegions: over.maxRegions ?? AUTO_REGIONS_GPU,
+          endPointsOnly: st.endPointsOnly,
           maxSites: over.maxSites ?? 8,
           maxCandidateL2: NO_L2_LIMIT,
           contactGap: over.contactGap ?? st.contactGap,
@@ -1583,8 +1603,21 @@ export class TwigSelectorTab extends Tab {
       "max regions",
       regionsEl,
       "Search windows per level, each 6.4 x 6.4 um; most neurons need " +
-        "30-200. Above the cap, regions are spread evenly over the neuron; " +
-        "on CPU use 1-3.",
+        "30-200. Regions at end points of the L2 skeleton are searched " +
+        "first, then the rest, spread over the neuron; on CPU use 1-3.",
+    );
+    const endsEl = document.createElement("input");
+    endsEl.type = "checkbox";
+    endsEl.checked = st.endPointsOnly;
+    endsEl.addEventListener("change", () => {
+      st.endPointsOnly = endsEl.checked;
+      state.saveSettings();
+    });
+    field(
+      "end points only",
+      endsEl,
+      "Search only the regions where a twig of the L2 skeleton ends " +
+        "(branches under 2 um are ignored).",
     );
     field(
       "candidate L2 ≤",
@@ -1720,14 +1753,17 @@ export class TwigSelectorTab extends Tab {
     const state = this.layer.twigSelector;
     if (!item.size) return undefined;
     const minutes = (m: number) => `~${Math.max(1, Math.round(m))} min`;
-    const { l2, regions } = item.size;
+    const { l2 } = item.size;
+    const ends = state.settings.endPointsOnly;
+    const regions = regionCount(item.size, ends);
     const text = [`${l2} L2`];
     const plans: string[] = [];
     const plan = state.planFor(item);
     if (plan && state.isPending(item, "merge")) {
       text.push(`merge ${minutes(plan.minutes)}`);
       plans.push(
-        `Merge: ${Math.min(regions, plan.maxRegions)} of ${regions} regions, ` +
+        `Merge: ${Math.min(regions, plan.maxRegions)} of ${regions} ` +
+          `${ends ? "end-point regions" : "regions"}, ` +
           `${plan.maxSites} site(s) per pair, partners of ` +
           (plan.maxCandidateL2 >= NO_L2_LIMIT
             ? "any size."
