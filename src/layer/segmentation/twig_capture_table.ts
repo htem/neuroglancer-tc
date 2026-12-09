@@ -63,6 +63,10 @@ export interface TableCandidate {
   /** Found only through --contact_gap: does not touch the neuron at 32 nm. */
   gap_contact: boolean;
   cand_synapses_total: number | null;
+  /** Places the candidate touches the neuron; null in older tables. */
+  contact_sites_found: number | null;
+  /** Mean EM brightness over the candidate; null in older tables. */
+  cand_em_mean: number | null;
   coordinate_nm: [number, number, number];
   /** Orphan-first only: the hop, depth and parent of the chain link. */
   hop?: number;
@@ -147,6 +151,8 @@ export function rowsFromTable(obj: unknown): CandidateTable {
       likely_mito: col("mito", i) === 1,
       gap_contact: col("gap", i) === 1,
       cand_synapses_total: col("syn", i),
+      contact_sites_found: col("sites", i),
+      cand_em_mean: col("em", i),
       coordinate_nm: Array.isArray(xyz) ? [xyz[0], xyz[1], xyz[2]] : [0, 0, 0],
       ...(hop == null ? {} : { hop: Number(hop) }),
       ...(dep == null ? {} : { depth: Number(dep) }),
@@ -177,25 +183,55 @@ export async function fetchCandidateTable(
   return rowsFromTable(await decodeTableBytes(bytes));
 }
 
-/** The probability filter: `p >= threshold` or `p <= threshold`. */
-export function passesProb(
-  p: number,
-  op: ">=" | "<=",
-  threshold: number,
-): boolean {
-  return op === "<=" ? p <= threshold : p >= threshold;
+/** The candidate fields that take a min-max range filter. */
+export const RANGE_KEYS = ["l2", "syn", "sites", "em"] as const;
+export type RangeKey = (typeof RANGE_KEYS)[number];
+/** [min, max]; null = no bound on that side. */
+export type Range = [number | null, number | null];
+
+export function emptyRanges(): Record<RangeKey, Range> {
+  return {
+    l2: [null, null],
+    syn: [null, null],
+    sites: [null, null],
+    em: [null, null],
+  };
+}
+
+/** The value a range filter reads from a candidate. */
+export function rangeValue(
+  c: {
+    num_l2_nodes?: number | null;
+    cand_synapses_total?: number | null;
+    contact_sites_found?: number | null;
+    cand_em_mean?: number | null;
+  },
+  key: RangeKey,
+): number | null | undefined {
+  switch (key) {
+    case "l2":
+      return c.num_l2_nodes;
+    case "syn":
+      return c.cand_synapses_total;
+    case "sites":
+      return c.contact_sites_found;
+    case "em":
+      return c.cand_em_mean;
+  }
 }
 
 /**
- * A size or synapse bound: `v >= limit` or `v <= limit`; no limit passes all.
- * A missing value (a run without synapse counts) passes "<=" and fails ">=".
+ * `min <= v <= max`, either side optional. A missing value (a run without
+ * synapse counts, an older table without sites) passes only when there is no
+ * min, so asking for "at least" never shows rows that were not measured.
  */
-export function passesBound(
+export function passesRange(
   v: number | null | undefined,
-  op: ">=" | "<=",
-  limit: number | null,
+  min: number | null,
+  max: number | null,
 ): boolean {
-  if (limit === null) return true;
-  if (v === null || v === undefined || Number.isNaN(v)) return op === "<=";
-  return op === "<=" ? v <= limit : v >= limit;
+  if (v === null || v === undefined || Number.isNaN(v)) return min === null;
+  if (min !== null && v < min) return false;
+  if (max !== null && v > max) return false;
+  return true;
 }

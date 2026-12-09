@@ -6,8 +6,8 @@ import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   decodeTableBytes,
-  passesBound,
-  passesProb,
+  passesRange,
+  rangeValue,
   rowsFromTable,
 } from "#src/layer/segmentation/twig_capture_table.js";
 
@@ -111,20 +111,30 @@ describe("candidate table", () => {
     expect(() => rowsFromTable(null)).toThrow();
   });
 
-  it("filters p >= and p <= inclusively", () => {
-    expect(passesProb(0.5, ">=", 0.5)).toBe(true);
-    expect(passesProb(0.49, ">=", 0.5)).toBe(false);
-    expect(passesProb(0.5, "<=", 0.5)).toBe(true);
-    expect(passesProb(0.51, "<=", 0.5)).toBe(false);
+  it("filters a range inclusively, either side optional", () => {
+    expect(passesRange(0.5, 0.5, null)).toBe(true);
+    expect(passesRange(0.49, 0.5, null)).toBe(false);
+    expect(passesRange(200, null, 200)).toBe(true);
+    expect(passesRange(201, null, 200)).toBe(false);
+    expect(passesRange(50, 21, 200)).toBe(true);
+    expect(passesRange(20, 21, 200)).toBe(false);
+    expect(passesRange(1e6, null, null)).toBe(true);
   });
 
-  it("bounds size and synapses inclusively; no limit passes all", () => {
-    expect(passesBound(200, "<=", 200)).toBe(true);
-    expect(passesBound(201, "<=", 200)).toBe(false);
-    expect(passesBound(5, ">=", 5)).toBe(true);
-    expect(passesBound(4, ">=", 5)).toBe(false);
-    expect(passesBound(1e6, "<=", null)).toBe(true);
-    expect(passesBound(null, "<=", 100)).toBe(true);
-    expect(passesBound(null, ">=", 100)).toBe(false);
+  it("passes a missing value only when there is no min", () => {
+    expect(passesRange(null, null, 100)).toBe(true);
+    expect(passesRange(undefined, 1, null)).toBe(false);
+    expect(passesRange(NaN, 1, 2)).toBe(false);
+  });
+
+  it("reads sites and EM brightness from table rows", () => {
+    const t = rowsFromTable({
+      ...TABLE,
+      sites: TABLE.p.map(() => 2),
+      em: TABLE.p.map(() => 150),
+    });
+    expect(rangeValue(t.rows[0], "sites")).toBe(2);
+    expect(rangeValue(t.rows[0], "em")).toBe(150);
+    expect(rowsFromTable(TABLE).rows[0].contact_sites_found).toBeNull();
   });
 });

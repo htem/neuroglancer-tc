@@ -101,12 +101,18 @@ import {
   proofreadTables,
   proofreadText,
 } from "#src/layer/segmentation/twig_capture_proofread.js";
-import type { CandidateTable } from "#src/layer/segmentation/twig_capture_table.js";
+import type {
+  CandidateTable,
+  Range,
+  RangeKey,
+} from "#src/layer/segmentation/twig_capture_table.js";
 import {
   CANDIDATE_TABLE_FILE,
   fetchCandidateTable,
-  passesBound,
-  passesProb,
+  emptyRanges,
+  passesRange,
+  RANGE_KEYS,
+  rangeValue,
 } from "#src/layer/segmentation/twig_capture_table.js";
 import {
   MERGE_RESULT_FILE_PATTERN,
@@ -166,12 +172,13 @@ export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
  *                runs, and a followed-forward root means the file may be
  *                named after a successor. This is what makes the tab
  *                non-empty.
- *   probOp       ">=" (default) or "<=": which side of minProb is shown.
- *                "<=" is for low-probability fragments that carry many
- *                synapses, which a reviewer may still want to look at.
- *   l2, l2Op, syn, synOp
- *                bounds on the candidate's L2 node count and its synapses
- *                (cand_synapses_total); absent means no bound.
+ *   maxProb      upper bound on p; with minProb a range. Links made before
+ *                2026-12-09 may carry probOp "<=" instead, read as 0..minProb.
+ *   l2Min, l2Max, synMin, synMax, sitesMin, sitesMax, emMin, emMax
+ *                ranges on the candidate's L2 node count, its synapses
+ *                (cand_synapses_total), the places it touches the neuron
+ *                (contact_sites_found) and its mean EM brightness; absent
+ *                means no bound. Older links' l2/l2Op and syn/synOp are read.
  *   minProb, mito, gap, review, sortKey
  *                five scalars that decide WHICH rows are shown and in what
  *                order. Share "the top one by orphan synapses" without the
@@ -197,14 +204,20 @@ export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
  * The candidate list and the catalog are also absent: both are refetched,
  * and embedding them would bloat every link and go stale.
  */
+function copyRanges(r: Record<RangeKey, Range>): Record<RangeKey, Range> {
+  const out = emptyRanges();
+  for (const k of RANGE_KEYS) out[k] = [r[k][0], r[k][1]];
+  return out;
+}
+
 export class TwigCaptureState {
   changed = new NullarySignal();
   catalogUrl = "";
   file = "";
   candidate = "";
   minProb = 0.75;
-  /** ">=" | "<=": keep candidates at or above minProb, or at or below it. */
-  probOp: ">=" | "<=" = ">=";
+  /** Upper bound on p; null = none. */
+  maxProb: number | null = null;
   /** "any" | "hide" | "only" -- replaced the hideMito/mitoOnly pair. */
   mito = "any";
   /** "any" | "hide" | "only": rows found only through --contact_gap. */
@@ -216,12 +229,8 @@ export class TwigCaptureState {
    */
   review = "none";
   sortKey = "prob";
-  /** Bound on the candidate's L2 nodes; null = none. */
-  l2: number | null = null;
-  l2Op: ">=" | "<=" = "<=";
-  /** Bound on the candidate's synapses; null = none. */
-  syn: number | null = null;
-  synOp: ">=" | "<=" = "<=";
+  /** Min-max ranges on candidate fields; null = no bound on that side. */
+  ranges: Record<RangeKey, Range> = emptyRanges();
   /** SeaTable neuron filters: field -> value; absent means any. */
   neuron: NeuronFilters = {};
 
@@ -234,15 +243,16 @@ export class TwigCaptureState {
     if (this.file) x.file = this.file;
     if (this.candidate) x.candidate = this.candidate;
     if (this.minProb !== 0.75) x.minProb = this.minProb;
-    if (this.probOp !== ">=") x.probOp = this.probOp;
+    if (this.maxProb !== null) x.maxProb = this.maxProb;
     if (this.mito !== "any") x.mito = this.mito;
     if (this.gap !== "any") x.gap = this.gap;
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "prob") x.sortKey = this.sortKey;
-    if (this.l2 !== null) x.l2 = this.l2;
-    if (this.l2Op !== "<=") x.l2Op = this.l2Op;
-    if (this.syn !== null) x.syn = this.syn;
-    if (this.synOp !== "<=") x.synOp = this.synOp;
+    for (const k of RANGE_KEYS) {
+      const [lo, hi] = this.ranges[k];
+      if (lo !== null) x[`${k}Min`] = lo;
+      if (hi !== null) x[`${k}Max`] = hi;
+    }
     if (hasNeuronFilters(this.neuron)) {
       const n: { [k: string]: string } = {};
       for (const f of NEURON_FIELDS) if (this.neuron[f]) n[f] = this.neuron[f]!;
@@ -263,9 +273,15 @@ export class TwigCaptureState {
     if (typeof o.catalogUrl === "string") this.catalogUrl = o.catalogUrl;
     if (typeof o.file === "string") this.file = o.file;
     if (typeof o.candidate === "string") this.candidate = o.candidate;
-    if (typeof o.minProb === "number" && Number.isFinite(o.minProb))
-      this.minProb = o.minProb;
-    this.probOp = o.probOp === "<=" ? "<=" : ">=";
+    const num = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) ? v : null;
+    if (num(o.minProb) !== null) this.minProb = o.minProb;
+    this.maxProb = num(o.maxProb);
+    // Links made before 2026-12-09: probOp "<=" meant p at or below minProb.
+    if (o.probOp === "<=") {
+      this.maxProb = this.minProb;
+      this.minProb = 0;
+    }
     // Links made before 2026-10-06 carry the hideMito/mitoOnly booleans, and
     // those links are already pasted into chats and tickets. Read them, then
     // let the new key win if both somehow appear.
@@ -287,12 +303,17 @@ export class TwigCaptureState {
       : "none";
     if (["prob", "size", "contact", "synapses"].includes(o.sortKey))
       this.sortKey = o.sortKey;
-    const bound = (v: unknown) =>
-      typeof v === "number" && Number.isFinite(v) ? v : null;
-    this.l2 = bound(o.l2);
-    this.l2Op = o.l2Op === ">=" ? ">=" : "<=";
-    this.syn = bound(o.syn);
-    this.synOp = o.synOp === ">=" ? ">=" : "<=";
+    this.ranges = emptyRanges();
+    for (const k of RANGE_KEYS) {
+      this.ranges[k] = [num(o[`${k}Min`]), num(o[`${k}Max`])];
+    }
+    // Links made on 2026-12-09 before ranges: one bound and its side.
+    for (const k of ["l2", "syn"] as const) {
+      const v = num(o[k]);
+      if (v === null) continue;
+      if (o[`${k}Op`] === ">=") this.ranges[k][0] = v;
+      else this.ranges[k][1] = v;
+    }
     // Only known fields with string values; anything else is dropped.
     const neuron: NeuronFilters = {};
     if (o.neuron !== null && typeof o.neuron === "object") {
@@ -406,6 +427,8 @@ interface TwigCandidate {
   em_zero_frac?: number | null;
   enclosure?: number | null;
   cand_em_mean?: number | null;
+  /** Places the candidate touches the neuron. */
+  contact_sites_found?: number | null;
   likely_mito?: boolean;
   /** Found only through the runner's --contact_gap (no 32 nm contact). */
   gap_contact?: boolean;
@@ -810,7 +833,6 @@ export class TwigCaptureTab extends Tab {
   private catalogUrl = "";
   private mitoSelect: HTMLSelectElement | undefined;
   private gapSelect: HTMLSelectElement | undefined;
-  private probOpSelect: HTMLSelectElement | undefined;
   private reviewSelect: HTMLSelectElement | undefined;
   private mergeAllButton = document.createElement("button");
   /** candidate id -> outcome, so a row is not offered twice. */
@@ -977,15 +999,12 @@ export class TwigCaptureTab extends Tab {
 
   // filters
   private minProb = 0.75;
-  private probOp: ">=" | "<=" = ">=";
+  private maxProb: number | null = null;
   private mito = "any";
   private gap = "any";
   private review = "none";
   private sortKey: "prob" | "size" | "contact" | "synapses" = "prob";
-  private l2: number | null = null;
-  private l2Op: ">=" | "<=" = "<=";
-  private syn: number | null = null;
-  private synOp: ">=" | "<=" = "<=";
+  private ranges: Record<RangeKey, Range> = emptyRanges();
   private boundControls: (() => void)[] = [];
 
   /**
@@ -1000,15 +1019,12 @@ export class TwigCaptureTab extends Tab {
     t.catalogUrl = this.catalogUrl;
     t.file = this.active?.name ?? "";
     t.minProb = this.minProb;
-    t.probOp = this.probOp;
+    t.maxProb = this.maxProb;
     t.mito = this.mito;
     t.gap = this.gap;
     t.review = this.review;
     t.sortKey = this.sortKey;
-    t.l2 = this.l2;
-    t.l2Op = this.l2Op;
-    t.syn = this.syn;
-    t.synOp = this.synOp;
+    t.ranges = copyRanges(this.ranges);
     t.neuron = { ...this.neuronFilters };
     t.changed.dispatch();
   }
@@ -1019,15 +1035,12 @@ export class TwigCaptureTab extends Tab {
     // the shared link's values rather than snapping to them afterwards.
     const saved = layer.twigCapture;
     this.minProb = saved.minProb;
-    this.probOp = saved.probOp;
+    this.maxProb = saved.maxProb;
     this.mito = saved.mito;
     this.gap = saved.gap;
     this.review = saved.review;
     this.sortKey = saved.sortKey as typeof this.sortKey;
-    this.l2 = saved.l2;
-    this.l2Op = saved.l2Op;
-    this.syn = saved.syn;
-    this.synOp = saved.synOp;
+    this.ranges = copyRanges(saved.ranges);
     this.neuronFilters = { ...saved.neuron };
     const { element } = this;
     element.classList.add("neuroglancer-twig-capture-tab");
@@ -1811,139 +1824,81 @@ export class TwigCaptureTab extends Tab {
     const row = document.createElement("div");
     row.classList.add("neuroglancer-twig-capture-filters");
 
-    const addNumber = (
+    // Each filter is a range, min then max; an empty box is no bound on
+    // that side. p's min box empty means 0.
+    const addRange = (
       label: string,
-      value: number,
+      title: string,
       step: number,
-      min: number,
-      max: number,
-      onChange: (v: number) => void,
-      title: string,
+      get: () => Range,
+      set: (r: Range) => void,
     ) => {
       const wrap = document.createElement("label");
       wrap.textContent = label;
       wrap.title = title;
-      const input = document.createElement("input");
-      input.type = "number";
-      input.value = String(value);
-      input.step = String(step);
-      input.min = String(min);
-      input.max = String(max);
-      input.addEventListener("change", () => {
-        onChange(Number(input.value));
-        this.render();
-      });
-      wrap.appendChild(input);
-      row.appendChild(wrap);
-    };
-
-    // p, then a >= / <= choice, then the threshold. "<=" finds what the
-    // model doubts but that may still be worth a look -- typically a
-    // low-probability fragment carrying many synapses (sort by synapses).
-    {
-      const wrap = document.createElement("label");
-      wrap.textContent = "p";
-      wrap.title =
-        "Merge probability filter: keep candidates at or above (≥) or " +
-        "at or below (≤) the threshold.";
-      const op = document.createElement("select");
-      for (const [value, text] of [
-        [">=", "≥"],
-        ["<=", "≤"],
-      ]) {
-        const opt = document.createElement("option");
-        opt.value = value;
-        opt.textContent = text;
-        op.appendChild(opt);
-      }
-      op.value = this.probOp;
-      op.addEventListener("change", () => {
-        this.probOp = op.value === "<=" ? "<=" : ">=";
-        this.publish();
-        this.render();
-      });
-      this.probOpSelect = op;
-      wrap.appendChild(op);
-      row.appendChild(wrap);
-    }
-    addNumber(
-      "",
-      this.minProb,
-      0.05,
-      0,
-      1,
-      (v) => {
-        this.minProb = v;
-        this.publish();
-      },
-      "Merge probability threshold",
-    );
-    // Bounds on the candidate's size and synapses: an op, then a number;
-    // empty = no bound.
-    const addBound = (
-      label: string,
-      title: string,
-      get: () => [">=" | "<=", number | null],
-      set: (op: ">=" | "<=", v: number | null) => void,
-    ) => {
-      const wrap = document.createElement("label");
-      wrap.textContent = label;
-      wrap.title = title;
-      const op = document.createElement("select");
-      for (const [value, text] of [
-        ["<=", "≤"],
-        [">=", "≥"],
-      ]) {
-        const opt = document.createElement("option");
-        opt.value = value;
-        opt.textContent = text;
-        op.appendChild(opt);
-      }
-      const input = document.createElement("input");
-      input.type = "number";
-      input.min = "0";
-      input.step = "1";
-      input.classList.add("neuroglancer-twig-capture-bound");
+      const box = (side: string) => {
+        const input = document.createElement("input");
+        input.type = "number";
+        input.min = "0";
+        input.step = String(step);
+        input.placeholder = side;
+        input.classList.add("neuroglancer-twig-capture-bound");
+        return input;
+      };
+      const lo = box("min");
+      const hi = box("max");
+      const dash = document.createElement("span");
+      dash.textContent = "–";
       const sync = () => {
-        const [o, v] = get();
-        op.value = o;
-        input.value = v === null ? "" : String(v);
+        const [a, b] = get();
+        lo.value = a === null ? "" : String(a);
+        hi.value = b === null ? "" : String(b);
       };
       sync();
+      const read = (input: HTMLInputElement) => {
+        if (input.value.trim() === "") return null;
+        const v = Number(input.value);
+        return Number.isFinite(v) ? v : null;
+      };
       const apply = () => {
-        const v = input.value.trim() === "" ? null : Number(input.value);
-        set(
-          op.value === ">=" ? ">=" : "<=",
-          v === null || !Number.isFinite(v) ? null : v,
-        );
+        set([read(lo), read(hi)]);
         this.publish();
         this.render();
       };
-      op.addEventListener("change", apply);
-      input.addEventListener("change", apply);
-      wrap.appendChild(op);
-      wrap.appendChild(input);
+      lo.addEventListener("change", apply);
+      hi.addEventListener("change", apply);
+      wrap.append(lo, dash, hi);
       row.appendChild(wrap);
       this.boundControls.push(sync);
     };
-    addBound(
-      "L2",
-      "Candidate size in L2 nodes",
-      () => [this.l2Op, this.l2],
-      (o, v) => {
-        this.l2Op = o;
-        this.l2 = v;
+    addRange(
+      "p",
+      "Merge probability",
+      0.05,
+      () => [this.minProb, this.maxProb],
+      ([a, b]) => {
+        this.minProb = a ?? 0;
+        this.maxProb = b;
       },
     );
-    addBound(
-      "syn",
-      "Candidate synapses (orphan synapses, total)",
-      () => [this.synOp, this.syn],
-      (o, v) => {
-        this.synOp = o;
-        this.syn = v;
-      },
-    );
+    const RANGE_LABELS: Record<RangeKey, [string, string, number]> = {
+      l2: ["L2", "Candidate size in L2 nodes", 1],
+      syn: ["syn", "Candidate synapses (orphan synapses, total)", 1],
+      sites: ["sites", "Places the candidate touches the neuron", 1],
+      em: ["EM", "Mean EM brightness of the candidate", 5],
+    };
+    for (const k of RANGE_KEYS) {
+      const [label, title, step] = RANGE_LABELS[k];
+      addRange(
+        label,
+        title,
+        step,
+        () => this.ranges[k],
+        (r) => {
+          this.ranges[k] = r;
+        },
+      );
+    }
     // Two facets, each a SELECT rather than checkboxes.
     //
     // hide-mito and mito-only were a pair of booleans that could both be
@@ -2387,7 +2342,6 @@ export class TwigCaptureTab extends Tab {
   private renderFilters() {
     if (this.mitoSelect !== undefined) this.mitoSelect.value = this.mito;
     if (this.gapSelect !== undefined) this.gapSelect.value = this.gap;
-    if (this.probOpSelect !== undefined) this.probOpSelect.value = this.probOp;
     for (const sync of this.boundControls) sync();
     if (this.reviewSelect !== undefined) {
       // With no decisions to filter on the filter is skipped (see
@@ -4399,12 +4353,9 @@ export class TwigCaptureTab extends Tab {
     // cached until a filter, the table or the decisions change.
     if (this.active === undefined && this.table !== undefined) {
       const filterKey = JSON.stringify([
-        this.probOp,
         this.minProb,
-        this.l2Op,
-        this.l2,
-        this.synOp,
-        this.syn,
+        this.maxProb,
+        this.ranges,
         this.mito,
         this.gap,
         this.review,
@@ -4433,13 +4384,14 @@ export class TwigCaptureTab extends Tab {
 
   private filterAndSort(source: TwigCandidate[]): TwigCandidate[] {
     const rows = source.filter((c) => {
-      if (!passesProb(c.prob_merge, this.probOp, this.minProb)) return false;
+      if (!passesRange(c.prob_merge, this.minProb, this.maxProb)) return false;
       // Neuron filters pick neurons, so they apply to the all-neurons list
       // only; an opened neuron was chosen explicitly.
       if (c._lite && !this.neuronPasses(c._root ?? "")) return false;
-      if (!passesBound(c.num_l2_nodes, this.l2Op, this.l2)) return false;
-      if (!passesBound(c.cand_synapses_total, this.synOp, this.syn))
-        return false;
+      for (const k of RANGE_KEYS) {
+        const [lo, hi] = this.ranges[k];
+        if (!passesRange(rangeValue(c, k), lo, hi)) return false;
+      }
       const mito = c.likely_mito === true;
       if (this.mito === "hide" && mito) return false;
       if (this.mito === "only" && !mito) return false;

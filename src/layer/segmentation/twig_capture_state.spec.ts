@@ -101,20 +101,22 @@ describe("TwigCaptureState legacy links", () => {
     expect(new TwigCaptureState().toJSON()).toBeUndefined();
   });
 
-  it("round-trips probOp, and leaves it out at the default", () => {
+  it("round-trips maxProb, and leaves it out at the default", () => {
     const s = new TwigCaptureState();
-    expect(s.probOp).toBe(">=");
-    s.probOp = "<=";
+    expect(s.maxProb).toBeNull();
+    s.maxProb = 0.9;
     const json = s.toJSON()!;
-    expect(json.probOp).toBe("<=");
-    expect(restored(json).probOp).toBe("<=");
-    s.probOp = ">=";
+    expect(json).toEqual({ maxProb: 0.9 });
+    expect(restored(json).maxProb).toBe(0.9);
+    s.maxProb = null;
     expect(s.toJSON()).toBeUndefined();
   });
 
-  it("reads links without probOp, or with junk, as >=", () => {
-    expect(restored({ minProb: 0.5 }).probOp).toBe(">=");
-    expect(restored({ probOp: "<" }).probOp).toBe(">=");
+  it("reads an old probOp <= link as 0..minProb", () => {
+    const s = restored({ minProb: 0.5, probOp: "<=" });
+    expect([s.minProb, s.maxProb]).toEqual([0, 0.5]);
+    expect(restored({ minProb: 0.5 }).maxProb).toBeNull();
+    expect(restored({ probOp: "<" }).maxProb).toBeNull();
   });
 });
 
@@ -134,12 +136,29 @@ describe("TwigCaptureState neuron filters", () => {
   });
 });
 
-describe("TwigCaptureState size and synapse bounds", () => {
+describe("TwigCaptureState ranges", () => {
   it("round-trips through a link and is absent by default", () => {
-    const s = restored({ l2: 200, syn: 5000, synOp: ">=" });
-    expect([s.l2, s.l2Op, s.syn, s.synOp]).toEqual([200, "<=", 5000, ">="]);
-    expect(s.toJSON()).toEqual({ l2: 200, syn: 5000, synOp: ">=" });
+    const s = restored({ l2Min: 21, l2Max: 200, sitesMax: 1, emMin: 110 });
+    expect(s.ranges).toEqual({
+      l2: [21, 200],
+      syn: [null, null],
+      sites: [null, 1],
+      em: [110, null],
+    });
+    expect(s.toJSON()).toEqual({
+      l2Min: 21,
+      l2Max: 200,
+      sitesMax: 1,
+      emMin: 110,
+    });
     expect(new TwigCaptureState().toJSON()).toBeUndefined();
-    expect(restored({ l2: "big" }).l2).toBeNull();
+    expect(restored({ l2Min: "big" }).ranges.l2).toEqual([null, null]);
+  });
+
+  it("reads the older single-bound links", () => {
+    const s = restored({ l2: 200, syn: 5000, synOp: ">=" });
+    expect(s.ranges.l2).toEqual([null, 200]);
+    expect(s.ranges.syn).toEqual([5000, null]);
+    expect(s.toJSON()).toEqual({ l2Max: 200, synMin: 5000 });
   });
 });
