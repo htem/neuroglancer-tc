@@ -27,11 +27,11 @@ describe("autoPlan", () => {
   it("never limits partner size, and caps a big neuron's regions", () => {
     const p = autoPlan({ l2: 1764, regions: 900 }, true);
     expect(p.maxCandidateL2).toBeGreaterThanOrEqual(1_000_000);
-    expect(p.maxRegions).toBe(60);
+    expect(p.maxRegions).toBe(300);
   });
   it("counts end-point regions only when asked", () => {
     const size = { l2: 1764, regions: 900, endRegions: 40 };
-    expect(autoPlan(size, true).maxRegions).toBe(60);
+    expect(autoPlan(size, true).maxRegions).toBe(300);
     expect(autoPlan(size, true, true).maxRegions).toBe(40);
   });
   it("cuts work hard on CPU", () => {

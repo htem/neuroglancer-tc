@@ -206,7 +206,7 @@ export interface RunPlan {
 const EARLY_STOP_P = 0.9;
 
 /** Region budget per level when chosen automatically. */
-const AUTO_REGIONS_GPU = 60;
+const AUTO_REGIONS_GPU = 300;
 const AUTO_REGIONS_CPU = 3;
 /** Measured on an Apple M-series laptop (BRIEF.md): seconds per region. */
 const SEC_PER_REGION_GPU = 25;
