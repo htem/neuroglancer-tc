@@ -143,6 +143,7 @@ describe("TwigCaptureState ranges", () => {
       l2: [21, 200],
       syn: [null, null],
       sites: [null, 1],
+      contact: [null, null],
       em: [110, null],
     });
     expect(s.toJSON()).toEqual({

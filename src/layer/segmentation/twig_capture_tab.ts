@@ -174,10 +174,12 @@ export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
  *                non-empty.
  *   maxProb      upper bound on p; with minProb a range. Links made before
  *                2026-12-09 may carry probOp "<=" instead, read as 0..minProb.
- *   l2Min, l2Max, synMin, synMax, sitesMin, sitesMax, emMin, emMax
+ *   l2Min, l2Max, synMin, synMax, sitesMin, sitesMax, contactMin,
+ *   contactMax, emMin, emMax
  *                ranges on the candidate's L2 node count, its synapses
  *                (cand_synapses_total), the places it touches the neuron
- *                (contact_sites_found) and its mean EM brightness; absent
+ *                (contact_sites_found), its contact size (contact_voxels)
+ *                and its mean EM brightness; absent
  *                means no bound. Older links' l2/l2Op and syn/synOp are read.
  *   minProb, mito, gap, review, sortKey
  *                five scalars that decide WHICH rows are shown and in what
@@ -1885,6 +1887,7 @@ export class TwigCaptureTab extends Tab {
       l2: ["L2", "Candidate size in L2 nodes", 1],
       syn: ["syn", "Candidate synapses (orphan synapses, total)", 1],
       sites: ["sites", "Places the candidate touches the neuron", 1],
+      contact: ["contact", "Contact size in voxels", 10],
       em: ["EM", "Mean EM brightness of the candidate", 5],
     };
     for (const k of RANGE_KEYS) {

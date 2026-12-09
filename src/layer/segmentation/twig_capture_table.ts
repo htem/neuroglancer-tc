@@ -184,7 +184,7 @@ export async function fetchCandidateTable(
 }
 
 /** The candidate fields that take a min-max range filter. */
-export const RANGE_KEYS = ["l2", "syn", "sites", "em"] as const;
+export const RANGE_KEYS = ["l2", "syn", "sites", "contact", "em"] as const;
 export type RangeKey = (typeof RANGE_KEYS)[number];
 /** [min, max]; null = no bound on that side. */
 export type Range = [number | null, number | null];
@@ -194,6 +194,7 @@ export function emptyRanges(): Record<RangeKey, Range> {
     l2: [null, null],
     syn: [null, null],
     sites: [null, null],
+    contact: [null, null],
     em: [null, null],
   };
 }
@@ -204,6 +205,7 @@ export function rangeValue(
     num_l2_nodes?: number | null;
     cand_synapses_total?: number | null;
     contact_sites_found?: number | null;
+    contact_voxels?: number | null;
     cand_em_mean?: number | null;
   },
   key: RangeKey,
@@ -215,6 +217,8 @@ export function rangeValue(
       return c.cand_synapses_total;
     case "sites":
       return c.contact_sites_found;
+    case "contact":
+      return c.contact_voxels;
     case "em":
       return c.cand_em_mean;
   }
