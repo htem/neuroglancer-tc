@@ -147,6 +147,8 @@ export class LocalTwigResults {
    * combined list (stage and merge across neurons), set by the Twig Selector.
    */
   pendingCombined: string[] | undefined;
+  /** The name the Twig Linkage tab should show next. */
+  pendingLinkage: string | undefined;
   ready: Promise<void>;
 
   constructor() {
@@ -213,6 +215,15 @@ export class LocalTwigResults {
     void idbDelete(RESULTS, name);
     this.changed.dispatch();
   }
+}
+
+/**
+ * True when a result has suggestions past level 1: rows that attach to an
+ * earlier suggestion (via_root) rather than to the neuron. Twig Linkage
+ * lists these as chains.
+ */
+export function isChained(result: { candidates: any[] }): boolean {
+  return result.candidates.some((c) => c?.via_root);
 }
 
 /** A split result made in this browser: contract v1, plus `partial`. */

@@ -8,7 +8,11 @@
  * not.
  */
 import { describe, expect, it } from "vitest";
-import { orderChainRows } from "#src/layer/segmentation/twig_linkage_tab.js";
+import {
+  chainFromLocal,
+  orderChainRows,
+} from "#src/layer/segmentation/twig_linkage_tab.js";
+import { isChained } from "#src/layer/segmentation/twig_local_results.js";
 
 const SEED = "seed";
 const row = (id: string, parent?: string) => ({
@@ -78,5 +82,38 @@ describe("orderChainRows", () => {
     const incoming = [row("a"), row("b"), row("c")];
     expect(orderChainRows(incoming, SEED)).toBe(incoming);
     expect(orderChainRows([row("a", SEED)], undefined)).toHaveLength(1);
+  });
+});
+
+describe("in-browser chained results", () => {
+  const json = {
+    name: "browser_1_a",
+    root_id: "720575940000000001",
+    dataset: "brain_and_nerve_cord",
+    candidates: [
+      { id: "11", target_segment_id: "11", prob_merge: 0.9, hop: 1 },
+      {
+        id: "22",
+        target_segment_id: "22",
+        prob_merge: 0.95,
+        hop: 2,
+        via_root: "11",
+      },
+    ],
+  };
+
+  it("counts as chained only with a level-2+ row", () => {
+    expect(isChained(json)).toBe(true);
+    expect(isChained({ candidates: [json.candidates[0]] })).toBe(false);
+  });
+
+  it("maps via_root to parent_root and seeds on the neuron", () => {
+    const r = chainFromLocal(json);
+    expect(r.seed_id).toBe("720575940000000001");
+    expect(r.candidates[0].parent_root).toBeUndefined();
+    expect(r.candidates[1].parent_root).toBe("11");
+    expect("via_root" in r.candidates[1]).toBe(false);
+    const order = orderChainRows(r.candidates, r.seed_id);
+    expect(order.map((c) => c.target_segment_id)).toEqual(["11", "22"]);
   });
 });

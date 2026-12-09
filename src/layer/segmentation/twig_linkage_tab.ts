@@ -74,6 +74,12 @@ import {
   DecisionStore,
   decisionsAllowed,
 } from "#src/layer/segmentation/twig_capture_decisions.js";
+import { datasetForUrls } from "#src/layer/segmentation/twig_inference/datasets.js";
+import type { LocalResultJson } from "#src/layer/segmentation/twig_local_results.js";
+import {
+  isChained,
+  LOCAL_RESULT_PREFIX,
+} from "#src/layer/segmentation/twig_local_results.js";
 import { StatusMessage } from "#src/status.js";
 import { Uint64Set } from "#src/uint64_set.js";
 import { removeChildren } from "#src/util/dom.js";
@@ -331,6 +337,43 @@ interface TwigResult {
   /** Product along the ancestry of the cell reached -- NOT over all merges. */
   path_probability?: number | null;
   path_to_cell?: string[];
+  /** The store object an in-browser result was read from. */
+  source?: LocalResultJson;
+}
+
+/**
+ * An in-browser Twig Selector result as a chain. A level-2+ row attaches to
+ * the earlier suggestion named by via_root, which is what parent_root means
+ * in an orphan-first file; level-1 rows attach to the neuron itself.
+ */
+export function chainFromLocal(json: LocalResultJson): TwigResult {
+  const candidates = json.candidates.map((c: any) => {
+    const { via_root, ...rest } = c;
+    return (
+      via_root ? { ...rest, parent_root: String(via_root) } : rest
+    ) as TwigCandidate;
+  });
+  return {
+    name: json.name,
+    root_id: String(json.root_id),
+    timestamp: json.timestamp,
+    dataset: json.dataset,
+    models_used: json.models_used as string | undefined,
+    merge_threshold: json.merge_threshold as number | undefined,
+    connectivity: json.connectivity as number | undefined,
+    candidate_count: candidates.length,
+    candidates,
+    seed_id: String(json.root_id),
+    source: json,
+  };
+}
+
+/** A sink on the neuron itself: a row that attaches to no earlier row. */
+function neuronSink(result: TwigResult): MergeEndpoint | null | undefined {
+  return (
+    result.candidates.find((c) => c.merge_sink && !c.parent_root) ??
+    result.candidates.find((c) => c.merge_sink)
+  )?.merge_sink;
 }
 
 function parseResult(name: string, text: string): TwigResult {
@@ -398,9 +441,12 @@ const CATALOG_URL_KEY = "neuroglancer-twig-linkage-catalog-url";
  * the whole branch back to the seed, "Show chain" displays all of it at once,
  * and a hop whose ancestry a reviewer already rejected is struck through
  * rather than hidden.
+ *
+ * v1.1 (2026-12-09): also lists Twig Selector results computed in this
+ * browser that reach level 2 or deeper, as chains rooted on the neuron.
  */
-const TWIG_LINKAGE_VERSION = "v1.0";
-const TWIG_LINKAGE_DATE = "20261124";
+const TWIG_LINKAGE_VERSION = "v1.1";
+const TWIG_LINKAGE_DATE = "20261209";
 
 const DEFAULT_CATALOG_URL =
   "https://catmaid2.hms.harvard.edu/twigcapture_aedes/";
@@ -671,6 +717,56 @@ export class TwigLinkageTab extends Tab {
       "a retraction.";
     element.appendChild(footer);
 
+    // Chained results computed in this browser (Twig Selector, level 2+).
+    const local = layer.localTwigResults;
+    this.registerDisposer(local.changed.add(() => this.syncLocal()));
+    void local.ready.then(() => {
+      if (!this.wasDisposed) this.syncLocal();
+    });
+
+    this.render();
+  }
+
+  /**
+   * List every chained in-browser result of this layer's dataset, and open
+   * the one the Twig Selector asked for (or the one a link names).
+   */
+  private syncLocal() {
+    const local = this.layer.localTwigResults;
+    const file = this.layer.twigCapture.file;
+    const want =
+      local.pendingLinkage ??
+      (this.active === undefined && file.startsWith(LOCAL_RESULT_PREFIX)
+        ? file
+        : undefined);
+    local.pendingLinkage = undefined;
+    const datastack = datasetForUrls(this.sourceUrls())?.datastack;
+    const keep = (json: LocalResultJson | undefined) =>
+      json !== undefined &&
+      isChained(json) &&
+      (datastack === undefined || json.dataset === datastack);
+    this.results = this.results.filter(
+      (r) => r.source === undefined || keep(local.get(r.name)),
+    );
+    if (this.active && !this.results.includes(this.active))
+      this.active = undefined;
+    for (const json of local.results) {
+      if (!keep(json)) continue;
+      const i = this.results.findIndex((r) => r.name === json.name);
+      if (json.name === want) {
+        const result = chainFromLocal(json);
+        this.addResult(result);
+        this.publish();
+        void this.refreshAgainstGraph(result);
+      } else if (i < 0) {
+        this.results.push(chainFromLocal(json));
+      } else if (this.results[i].source !== json) {
+        // More suggestions from a run still going, or the finished result.
+        const result = chainFromLocal(json);
+        if (this.active === this.results[i]) this.active = result;
+        this.results[i] = result;
+      }
+    }
     this.render();
   }
 
@@ -843,7 +939,11 @@ export class TwigLinkageTab extends Tab {
       // can be resolved to a URL, and a tab opened before the fetch returned
       // would show an empty list under a link that promised a neuron.
       const want = this.layer.twigCapture.file;
-      if (want && !this.results.some((r) => r.name === want)) {
+      if (
+        want &&
+        !want.startsWith(LOCAL_RESULT_PREFIX) &&
+        !this.results.some((r) => r.name === want)
+      ) {
         void this.loadUrl(base + want);
       }
       removeChildren(this.rootList);
@@ -1370,7 +1470,7 @@ export class TwigLinkageTab extends Tab {
     try {
       // The neuron's root today. Taken from a sink SUPERVOXEL when the file
       // has one -- the file's root_id may itself be retired.
-      const anySink = result.candidates.find((c) => c.merge_sink)?.merge_sink;
+      const anySink = neuronSink(result);
       const targetRoot = anySink
         ? await graph.getRoot(BigInt(anySink.supervoxel_id))
         : await graph.getRoot(BigInt(result.root_id));
@@ -1524,7 +1624,7 @@ export class TwigLinkageTab extends Tab {
     if (this.activeTargetRoot !== undefined)
       return String(this.activeTargetRoot);
     const graph = this.graphene();
-    const anySink = result.candidates.find((c) => c.merge_sink)?.merge_sink;
+    const anySink = neuronSink(result);
     if (graph?.getRoot !== undefined && anySink) {
       try {
         return String(await graph.getRoot(BigInt(anySink.supervoxel_id)));
@@ -1957,7 +2057,10 @@ export class TwigLinkageTab extends Tab {
     this.summary.textContent = bits.join("  ·  ");
 
     this.showChainButton.style.display =
-      result.mode === "orphan_first" ? "" : "none";
+      result.mode === "orphan_first" ||
+      result.candidates.some((c) => c.parent_root)
+        ? ""
+        : "none";
 
     const rows = this.filtered();
     this.countEl.textContent = `${rows.length} of ${result.candidates.length} candidates`;

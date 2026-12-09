@@ -82,6 +82,7 @@ import {
 import { runTwigSplitter } from "#src/layer/segmentation/twig_inference/split/run.js";
 import { addSynapseCounts } from "#src/layer/segmentation/twig_inference/synapses.js";
 import type { LocalResultJson } from "#src/layer/segmentation/twig_local_results.js";
+import { isChained } from "#src/layer/segmentation/twig_local_results.js";
 import { StatusMessage } from "#src/status.js";
 import { removeChildren } from "#src/util/dom.js";
 import { NullarySignal } from "#src/util/signal.js";
@@ -1160,6 +1161,17 @@ export class TwigSelectorState {
     panel.selectedTab.value = name;
   }
 
+  /** Show a root's chained result in the Twig Linkage tab. */
+  openLinkage(root: string) {
+    const r =
+      this.cached(root) ?? this.cachedAnyLevel(root) ?? this.partial(root);
+    if (!r) return;
+    const store = this.layer.localTwigResults;
+    store.pendingLinkage = r.name;
+    store.changed.dispatch();
+    this.showTab("twigLinkage");
+  }
+
   /** The suggestions so far of a root's run in progress, if any. */
   partial(root: string) {
     const r = this.layer.localTwigResults.forRoot(
@@ -1989,6 +2001,14 @@ export class TwigSelectorTab extends Tab {
         open.textContent = "Open in Twig Capture";
         open.addEventListener("click", () => state.open(item.root));
         actions.appendChild(open);
+        if (isChained(cached)) {
+          const link = document.createElement("button");
+          link.classList.add("neuroglancer-twig-capture-merge");
+          link.classList.add("neuroglancer-twig-selector-merge");
+          link.textContent = "Open in Twig Linkage";
+          link.addEventListener("click", () => state.openLinkage(item.root));
+          actions.appendChild(link);
+        }
       } else if (state.partial(item.root) !== undefined) {
         // Review can start while the neuron is still running: this opens
         // what has been found so far, and Refresh in Twig Capture adds the
