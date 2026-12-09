@@ -157,7 +157,9 @@ function loadSettings(): SelectorSettings {
         saved.maxCandidateL2 = NO_L2_LIMIT;
         saved.l2LimitVersion = 2;
       }
-      return { ...DEFAULT_SETTINGS, ...saved };
+      // Level always starts at 1: a deeper search is chosen per session,
+      // never carried over to the next visit.
+      return { ...DEFAULT_SETTINGS, ...saved, level: 1 };
     }
   } catch {
     // private window / blocked storage
