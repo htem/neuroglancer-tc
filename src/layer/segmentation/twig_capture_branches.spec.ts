@@ -22,6 +22,7 @@ import {
   descendantsOf,
   groupBranches,
   isDeeperRow,
+  isLevelOne,
   rejectedAncestor,
   wholeBranches,
 } from "#src/layer/segmentation/twig_capture_branches.js";
@@ -57,6 +58,24 @@ const a2 = row(A2, A1, 2, SEED_A);
 const a1 = row(A1, SEED_A, 1, SEED_A);
 const LIST = [a3, b1, a1b, a2, a1];
 const segs = (rows: BranchRow[]) => rows.map((r) => r.target_segment_id);
+
+describe("isLevelOne", () => {
+  it("keeps only the rows attached to the seed of a chain", () => {
+    expect(segs(LIST.filter(isLevelOne))).toEqual([B1, A1b, A1]);
+  });
+  it("keeps plain neuron rows and drops in-browser level 2", () => {
+    const plain = { target_segment_id: A1, _root: SEED_A };
+    expect(isLevelOne(plain)).toBe(true);
+    expect(isLevelOne({ ...plain, hop: 1 })).toBe(true);
+    expect(isLevelOne({ ...plain, hop: 2, via_root: A2 })).toBe(false);
+    expect(isLevelOne({ ...plain, hop: 2 })).toBe(false);
+  });
+  it("drops a row found on a later hop, even one touching the seed", () => {
+    const seedRow = row(A2, SEED_A, 1, SEED_A);
+    expect(isLevelOne({ ...seedRow, hop: 1 })).toBe(true);
+    expect(isLevelOne({ ...seedRow, hop: 2 })).toBe(false);
+  });
+});
 
 describe("isDeeperRow", () => {
   it("is a row attached to something other than its seed", () => {

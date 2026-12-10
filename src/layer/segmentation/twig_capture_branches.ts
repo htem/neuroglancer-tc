@@ -36,6 +36,10 @@ export interface BranchRow {
   parent_root?: string;
   /** Ancestry depth from the seed (1 = attaches to the seed). */
   depth?: number;
+  /** The hop (orphan-first) or level (in-browser) it was found on. */
+  hop?: number;
+  /** In-browser only: the suggestion it attaches to, past level 1. */
+  via_root?: string;
   /** The result file the row came from. */
   _file?: string;
   /** The seed (orphan-first) or neuron the file is about. */
@@ -57,6 +61,16 @@ export function isDeeperRow(c: BranchRow): boolean {
     c.parent_root !== "" &&
     c.parent_root !== c._root
   );
+}
+
+/**
+ * Level 1: found on the first hop, against the neuron (or seed) alone, so its
+ * merge_sink lies there. Twig Capture lists only these. A deeper row attaches
+ * to another suggestion, or was scored with earlier hops already merged in;
+ * Twig Linkage shows those.
+ */
+export function isLevelOne(c: BranchRow): boolean {
+  return (c.hop ?? 1) <= 1 && !c.via_root && !isDeeperRow(c);
 }
 
 /** Every chain link of a set of rows, for looking up a row's ancestors. */

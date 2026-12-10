@@ -62,6 +62,7 @@ import {
   descendantsOf,
   groupBranches,
   isDeeperRow,
+  isLevelOne,
   rejectedAncestor,
   wholeBranches,
 } from "#src/layer/segmentation/twig_capture_branches.js";
@@ -383,19 +384,6 @@ function ref0Seed(
   return candidate._root ?? active?.root_id ?? candidate.parent_root ?? "";
 }
 
-/**
- * Is this candidate's merge_sink on the neuron (or seed) itself? Not for a
- * level-2+ row: its sink is on the suggestion (via_root) or chain link
- * (parent_root) it attaches to. Orphan-first, a merged row attached to the
- * seed (depth set) or any hop-1 row; a later report row may touch the grown
- * object anywhere.
- */
-function sinkOnNeuron(c: TwigCandidate): boolean {
-  if (c.via_root) return false;
-  if (c.parent_root === undefined) return (c.hop ?? 1) <= 1;
-  return !isDeeperRow(c) && (c.depth != null || (c.hop ?? 1) <= 1);
-}
-
 /** One candidate as run_twigcapture.py emits it. */
 interface TwigCandidate {
   id: string;
@@ -702,11 +690,10 @@ function parseResultObject(name: string, obj: any): TwigResult {
   }
   // Orphan-first files (run_twigcapture_v2_orph.py) name their root seed_id.
   const rootId = String(obj.root_id ?? obj.seed_id ?? "unknown");
-  const candidates = (obj.candidates as TwigCandidate[]).map((c) => ({
-    ...c,
-    _file: name,
-    _root: rootId,
-  }));
+  // Level 1 only: deeper rows are reviewed in Twig Linkage.
+  const candidates = (obj.candidates as TwigCandidate[])
+    .map((c) => ({ ...c, _file: name, _root: rootId }))
+    .filter(isLevelOne);
   return {
     name,
     root_id: rootId,
@@ -994,7 +981,6 @@ export class TwigCaptureTab extends Tab {
    * not a buffer of reversible state.
    */
   private history = new Map<string, { operationId: string; undone: boolean }>();
-  private showChainButton = document.createElement("button");
   private summary = document.createElement("div");
   private listEl = document.createElement("div");
   private countEl = document.createElement("div");
@@ -1091,32 +1077,6 @@ export class TwigCaptureTab extends Tab {
     // button is "Stop". Across neurons only from a combined list (several
     // neurons opened together from the Twig Selector), and then neuron by
     // neuron, each against its own root.
-    // Orphan-first only: shown by render() when the active file is a chain.
-    this.showChainButton.classList.add("neuroglancer-twig-capture-merge");
-    this.showChainButton.textContent = "Show chain";
-    this.showChainButton.style.display = "none";
-    this.showChainButton.title =
-      "Show the seed and every accepted hop of the chain together.";
-    this.showChainButton.addEventListener("click", () => {
-      const result = this.active;
-      if (result === undefined) return;
-      const ids: bigint[] = [];
-      const seen = new Set<string>();
-      for (const x of [
-        result.seed_id,
-        ...result.candidates.map((c) => c.target_segment_id),
-      ]) {
-        if (!x || seen.has(x)) continue;
-        seen.add(x);
-        try {
-          ids.push(BigInt(x));
-        } catch {
-          // A malformed id in one row must not take the whole chain down.
-        }
-      }
-      if (ids.length) void this.showSegments(ids);
-    });
-    countRow.appendChild(this.showChainButton);
     this.mergeAllButton.classList.add("neuroglancer-twig-capture-merge");
     this.mergeAllButton.textContent = "Stage all";
     this.mergeAllButton.addEventListener("click", () => {
@@ -1639,7 +1599,7 @@ export class TwigCaptureTab extends Tab {
     try {
       const table = await fetchCandidateTable(base, force);
       if (this.tableFor !== base) return; // catalog switched meanwhile
-      this.table = table;
+      this.table = table && { ...table, rows: table.rows.filter(isLevelOne) };
       this.tableState = table === undefined ? "missing" : "ready";
     } catch (e) {
       if (this.tableFor !== base) return;
@@ -3465,7 +3425,7 @@ export class TwigCaptureTab extends Tab {
     const svs = [
       ...new Set(
         result.candidates
-          .filter(sinkOnNeuron)
+          .filter(isLevelOne)
           .map((c) => c.merge_sink?.supervoxel_id)
           .filter((sv): sv is string => !!sv && sv !== own),
       ),
@@ -4235,7 +4195,7 @@ export class TwigCaptureTab extends Tab {
       for (const file of result.members) {
         const own = await this.resultForFile(file);
         const sink = own?.candidates.find(
-          (c) => c.merge_sink && sinkOnNeuron(c),
+          (c) => c.merge_sink && isLevelOne(c),
         )?.merge_sink;
         const root = sink
           ? await graph.getRoot(BigInt(sink.supervoxel_id))
@@ -4290,7 +4250,7 @@ export class TwigCaptureTab extends Tab {
     const graph = this.graphene();
     if (graph?.getRoot === undefined) return undefined;
     const sink = result.candidates.find(
-      (c) => c.merge_sink && sinkOnNeuron(c),
+      (c) => c.merge_sink && isLevelOne(c),
     )?.merge_sink;
     try {
       return await graph.getRoot(BigInt(sink?.supervoxel_id ?? result.root_id));
@@ -4573,9 +4533,6 @@ export class TwigCaptureTab extends Tab {
       whoEl,
       rest.length ? `  ·  ${rest.join("  ·  ")}` : "",
     );
-
-    this.showChainButton.style.display =
-      result.mode === "orphan_first" ? "" : "none";
 
     const stage = this.activeStage();
     const rows = stage !== undefined ? stage.rows : this.filtered();
