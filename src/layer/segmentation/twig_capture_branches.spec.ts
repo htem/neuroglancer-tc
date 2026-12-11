@@ -23,6 +23,7 @@ import {
   groupBranches,
   isDeeperRow,
   isLevelOne,
+  isListed,
   rejectedAncestor,
   wholeBranches,
 } from "#src/layer/segmentation/twig_capture_branches.js";
@@ -74,6 +75,26 @@ describe("isLevelOne", () => {
     const seedRow = row(A2, SEED_A, 1, SEED_A);
     expect(isLevelOne({ ...seedRow, hop: 1 })).toBe(true);
     expect(isLevelOne({ ...seedRow, hop: 2 })).toBe(false);
+  });
+});
+
+describe("isListed", () => {
+  it("lists the accepted chain of a chained file, every hop", () => {
+    const rows = [
+      { ...a3, accepted: true },
+      { ...a2, accepted: true },
+      { ...a1, accepted: true },
+      { ...a1b, accepted: false },
+    ];
+    expect(segs(rows.filter(isListed))).toEqual([A3, A2, A1]);
+  });
+  it("lists level 1 where a chained file does not say what was accepted", () => {
+    expect(segs(LIST.filter(isListed))).toEqual([B1, A1b, A1]);
+  });
+  it("lists level 1 of a neuron file", () => {
+    const plain = { target_segment_id: A1, _root: SEED_A };
+    expect(isListed(plain)).toBe(true);
+    expect(isListed({ ...plain, hop: 2, via_root: A2 })).toBe(false);
   });
 });
 

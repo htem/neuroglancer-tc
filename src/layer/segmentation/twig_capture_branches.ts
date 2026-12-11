@@ -38,6 +38,8 @@ export interface BranchRow {
   depth?: number;
   /** The hop (orphan-first) or level (in-browser) it was found on. */
   hop?: number;
+  /** Orphan-first only: the walk merged this row (it is on the chain). */
+  accepted?: boolean;
   /** In-browser only: the suggestion it attaches to, past level 1. */
   via_root?: string;
   /** The result file the row came from. */
@@ -71,6 +73,18 @@ export function isDeeperRow(c: BranchRow): boolean {
  */
 export function isLevelOne(c: BranchRow): boolean {
   return (c.hop ?? 1) <= 1 && !c.via_root && !isDeeperRow(c);
+}
+
+/**
+ * What Twig Capture lists. A chained (orphan-first) file: the accepted chain,
+ * every hop of it, so the walk from the seed can be merged in order. Any
+ * other file: level 1.
+ */
+export function isListed(c: BranchRow): boolean {
+  // an older file or table does not say: level 1, as before
+  return c.parent_root && c.accepted !== undefined
+    ? c.accepted
+    : isLevelOne(c);
 }
 
 /** Every chain link of a set of rows, for looking up a row's ancestors. */

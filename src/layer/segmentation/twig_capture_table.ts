@@ -33,7 +33,8 @@
  * runner's --contact_gap (it does not touch the neuron at 32 nm). A table
  * without it reads as no gap rows. `hop`, `dep` and `par` are optional and
  * newer still, for orphan-first files: the candidate's hop, its depth from
- * the seed and its parent_root (null on neuron-first rows). A table without
+ * the seed and its parent_root (null on neuron-first rows). `acc` (1/0), with
+ * them: the walk merged the row, so it is on the chain Twig Capture lists. A table without
  * them lists orphan-first rows without their chains. Ids are strings:
  * they exceed 2^53.
  */
@@ -72,6 +73,8 @@ export interface TableCandidate {
   hop?: number;
   depth?: number;
   parent_root?: string;
+  /** Orphan-first only: on the accepted chain. */
+  accepted?: boolean;
   _file: string;
   _root: string;
   /** Not a full result-file record: act on it via the neuron's file. */
@@ -141,6 +144,7 @@ export function rowsFromTable(obj: unknown): CandidateTable {
     const hop = col("hop", i);
     const dep = col("dep", i);
     const par = col("par", i);
+    const acc = col("acc", i);
     rows[i] = {
       id: String(t.id[i]),
       target_segment_id: String(t.seg[i]),
@@ -157,6 +161,7 @@ export function rowsFromTable(obj: unknown): CandidateTable {
       ...(hop == null ? {} : { hop: Number(hop) }),
       ...(dep == null ? {} : { depth: Number(dep) }),
       ...(par == null || par === "" ? {} : { parent_root: String(par) }),
+      ...(acc == null ? {} : { accepted: acc === 1 }),
       _file: file?.file ?? "",
       _root: file?.root_id ?? "",
       _lite: true,
