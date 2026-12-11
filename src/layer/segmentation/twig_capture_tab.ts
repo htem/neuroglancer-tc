@@ -60,6 +60,7 @@ import {
   branchKey,
   buildLineage,
   descendantsOf,
+  foldBranches,
   groupBranches,
   isDeeperRow,
   isLevelOne,
@@ -4405,6 +4406,42 @@ export class TwigCaptureTab extends Tab {
     return groupBranches(rows);
   }
 
+  /** Rows whose deeper rows are dropped down, by rowKey. */
+  private openBranches = new Set<string>();
+  /** How many rows hang under each row of the list last drawn. */
+  private rowsBelow = new Map<TwigCandidate, number>();
+
+  /**
+   * The list with each chain folded under its first row. A row's deeper rows
+   * show once it is opened or merged, and around the row being looked at.
+   */
+  private folded(rows: TwigCandidate[]): TwigCandidate[] {
+    const current = this.layer.twigCapture.candidate;
+    const around = new Set<TwigCandidate>();
+    if (current) {
+      for (const r of rows) {
+        if (r.target_segment_id !== current) continue;
+        const chain = new Set(this.chainIds(r));
+        for (const p of rows) {
+          if (
+            p !== r &&
+            p._file === r._file &&
+            chain.has(p.target_segment_id)
+          ) {
+            around.add(p);
+          }
+        }
+      }
+    }
+    const { shown, below } = foldBranches(
+      rows,
+      (c) =>
+        this.openBranches.has(rowKey(c)) || around.has(c) || this.isJoined(c),
+    );
+    this.rowsBelow = below;
+    return shown;
+  }
+
   private render() {
     // Keeps the facet selects in step with state restored from a link, and
     // disables `review` once we know whether any decisions can be loaded.
@@ -4596,7 +4633,7 @@ export class TwigCaptureTab extends Tab {
       this.cellShownFor = result.name;
       void this.showCell(result);
     }
-    for (const candidate of rows) {
+    for (const candidate of stage !== undefined ? rows : this.folded(rows)) {
       this.listEl.appendChild(this.makeRow(candidate));
     }
     if (rows.length === 0) {
@@ -4654,9 +4691,10 @@ export class TwigCaptureTab extends Tab {
         ? `  ·  table ${this.table.generated.slice(0, 16)}`
         : "");
     const rows = this.filtered();
-    const shown = rows.slice(0, this.allShown);
+    const folded = this.folded(rows);
+    const shown = folded.slice(0, this.allShown);
     this.countEl.textContent =
-      rows.length > shown.length
+      folded.length > shown.length
         ? `${shown.length} of ${rows.length} matching shown (${all.length} candidates)`
         : `${rows.length} of ${all.length} candidates`;
     for (const candidate of shown) {
@@ -4664,7 +4702,7 @@ export class TwigCaptureTab extends Tab {
     }
     if (rows.length === 0) {
       hint("No candidates pass the current filters.");
-    } else if (rows.length > shown.length) {
+    } else if (folded.length > shown.length) {
       const more = document.createElement("button");
       more.classList.add("neuroglancer-twig-capture-merge");
       more.classList.add("neuroglancer-twig-capture-more");
@@ -4836,6 +4874,26 @@ export class TwigCaptureTab extends Tab {
       // 10-hop chain indented 10 times would push the probability off-row.
       row.style.marginLeft = `${Math.min(depth - 1, 4) * 14}px`;
       row.classList.add("neuroglancer-twig-capture-row-chain");
+
+      // Deeper merges drop down from the row they attach to.
+      const below = stage === undefined ? this.rowsBelow.get(candidate) : 0;
+      if (below) {
+        const key = rowKey(candidate);
+        const joined = this.isJoined(candidate);
+        const isOpen = joined || this.openBranches.has(key);
+        const fold = document.createElement("button");
+        fold.classList.add("neuroglancer-twig-capture-chain-fold");
+        fold.textContent = `${isOpen ? "\u25be" : "\u25b8"} ${below}`;
+        fold.title = `${below} merge(s) continue from this one`;
+        fold.disabled = joined;
+        fold.addEventListener("click", (event: MouseEvent) => {
+          event.stopPropagation();
+          if (isOpen) this.openBranches.delete(key);
+          else this.openBranches.add(key);
+          this.render();
+        });
+        main.appendChild(fold);
+      }
 
       // A tree glyph, because indentation alone does not say WHAT a row hangs
       // off: two hops at the same depth on different branches indent

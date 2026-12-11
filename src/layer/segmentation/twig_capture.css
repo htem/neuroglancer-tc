@@ -452,6 +452,20 @@
 .neuroglancer-twig-capture-row-chain {
   border-left: 1px solid #3a3a3a;
 }
+.neuroglancer-twig-capture-chain-fold {
+  background: none;
+  border: 1px solid #3a3a3a;
+  border-radius: 3px;
+  color: #c8c8c8;
+  cursor: pointer;
+  font-size: 11px;
+  margin-right: 4px;
+  padding: 0 4px;
+}
+.neuroglancer-twig-capture-chain-fold:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
 .neuroglancer-twig-capture-chain-tee {
   color: #8a8a8a;
   font-family: monospace;

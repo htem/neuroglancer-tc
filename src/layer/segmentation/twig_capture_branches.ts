@@ -207,6 +207,47 @@ export function groupBranches<T extends BranchRow>(rows: readonly T[]): T[] {
 }
 
 /**
+ * Rows as drop-downs: a row under a parent row is shown only when every row
+ * above it on its branch is `open`. Returns the rows to show, in the order
+ * given (groupBranches first), and for each row with rows under it how many
+ * there are, shown or not.
+ */
+export function foldBranches<T extends BranchRow>(
+  rows: readonly T[],
+  open: (c: T) => boolean,
+): { shown: T[]; below: Map<T, number> } {
+  const below = new Map<T, number>();
+  if (!rows.some(isDeeperRow)) return { shown: rows.slice(), below };
+  const head = new Map<string, T>();
+  for (const r of rows) {
+    const key = branchKey(r._file, r.target_segment_id);
+    if (!head.has(key)) head.set(key, r);
+  }
+  const parentOf = (r: T) => {
+    const p = isDeeperRow(r)
+      ? head.get(branchKey(r._file, r.parent_root!))
+      : undefined;
+    return p === r ? undefined : p;
+  };
+  const shown: T[] = [];
+  for (const r of rows) {
+    let visible = true;
+    const seen = new Set<T>([r]);
+    for (
+      let p = parentOf(r);
+      p !== undefined && !seen.has(p);
+      p = parentOf(p)
+    ) {
+      seen.add(p);
+      below.set(p, (below.get(p) ?? 0) + 1);
+      if (!open(p)) visible = false;
+    }
+    if (visible) shown.push(r);
+  }
+  return { shown, below };
+}
+
+/**
  * The rows of whole branches only, in branch order (groupBranches first):
  * a deeper row is kept when its parent is already merged (`parentJoined`)
  * or is kept itself, so a merge run never reaches a row before its parent.

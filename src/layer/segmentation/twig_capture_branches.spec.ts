@@ -20,6 +20,7 @@ import {
   branchIds,
   buildLineage,
   descendantsOf,
+  foldBranches,
   groupBranches,
   isDeeperRow,
   isLevelOne,
@@ -103,6 +104,44 @@ describe("isDeeperRow", () => {
     expect(isDeeperRow(a1)).toBe(false);
     expect(isDeeperRow(a2)).toBe(true);
     expect(isDeeperRow({ target_segment_id: "1" })).toBe(false);
+  });
+});
+
+describe("foldBranches", () => {
+  const rows = groupBranches(LIST);
+
+  it("shows only the top rows when nothing is open, and counts what is under each", () => {
+    const { shown, below } = foldBranches(rows, () => false);
+    expect(segs(shown)).toEqual([B1, A1b, A1]);
+    expect(below.get(a1)).toBe(2);
+    expect(below.get(a2)).toBe(1);
+    expect(below.has(a3)).toBe(false);
+  });
+
+  it("drops a row's children down when it is open, one level at a time", () => {
+    expect(segs(foldBranches(rows, (c) => c === a1).shown)).toEqual([
+      B1,
+      A1b,
+      A1,
+      A2,
+    ]);
+    expect(segs(foldBranches(rows, (c) => c === a1 || c === a2).shown)).toEqual(
+      [B1, A1b, A1, A2, A3],
+    );
+    // an open row under a closed one stays hidden
+    expect(segs(foldBranches(rows, (c) => c === a2).shown)).toEqual([
+      B1,
+      A1b,
+      A1,
+    ]);
+  });
+
+  it("keeps a row whose parent is filtered out", () => {
+    expect(segs(foldBranches([a3, a1b, a1], () => false).shown)).toEqual([
+      A3,
+      A1b,
+      A1,
+    ]);
   });
 });
 
