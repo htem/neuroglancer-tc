@@ -82,9 +82,7 @@ export function isLevelOne(c: BranchRow): boolean {
  */
 export function isListed(c: BranchRow): boolean {
   // an older file or table does not say: level 1, as before
-  return c.parent_root && c.accepted !== undefined
-    ? c.accepted
-    : isLevelOne(c);
+  return c.parent_root && c.accepted !== undefined ? c.accepted : isLevelOne(c);
 }
 
 /** Every chain link of a set of rows, for looking up a row's ancestors. */
