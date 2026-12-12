@@ -64,7 +64,6 @@ import {
   groupBranches,
   isDeeperRow,
   isLevelOne,
-  isListed,
   rejectedAncestor,
   wholeBranches,
 } from "#src/layer/segmentation/twig_capture_branches.js";
@@ -692,11 +691,10 @@ function parseResultObject(name: string, obj: any): TwigResult {
   }
   // Orphan-first files (run_twigcapture_v2_orph.py) name their root seed_id.
   const rootId = String(obj.root_id ?? obj.seed_id ?? "unknown");
-  // Level 1, or the accepted chain of a chained file: the rest is reviewed
-  // in Twig Linkage.
+  // Level 1 only: deeper rows are reviewed in Twig Linkage.
   const candidates = (obj.candidates as TwigCandidate[])
     .map((c) => ({ ...c, _file: name, _root: rootId }))
-    .filter(isListed);
+    .filter(isLevelOne);
   return {
     name,
     root_id: rootId,
@@ -1602,7 +1600,7 @@ export class TwigCaptureTab extends Tab {
     try {
       const table = await fetchCandidateTable(base, force);
       if (this.tableFor !== base) return; // catalog switched meanwhile
-      this.table = table && { ...table, rows: table.rows.filter(isListed) };
+      this.table = table && { ...table, rows: table.rows.filter(isLevelOne) };
       this.tableState = table === undefined ? "missing" : "ready";
     } catch (e) {
       if (this.tableFor !== base) return;
