@@ -112,7 +112,7 @@ the keyboard back to the view after you pick from a menu or press Enter.
      the neuron and starts the model;
    - press **t** (or Shift+T) to queue every neuron shown in the selected layer
      and start the model.
-3. Press **Run**. Every queued neuron runs in turn, on the GPU (WebGPU)
+3. Press **Run merge model**. Every queued neuron runs in turn, on the GPU (WebGPU)
    where there is one, otherwise on the CPU (slower, but it works).
 4. **Open in Twig Capture** shows the suggestions. To work on several
    neurons at once, tick them and use **Open ticked together**.
@@ -199,6 +199,58 @@ yet. Phases, what was tried and left, and what the split model's stages
 will need from this engine are in [BRIEF.md](BRIEF.md), "Round 5". To
 check a change yourself, see "Checking a change" there.
 
+## Twig Splitter: split suggestions
+
+Twig Capture suggests merges. The **Twig Splitter** tab suggests **splits**:
+places where a neuron may be two cells wrongly joined. It is new (v0.1), and
+there are no published split results yet, so its URL box starts empty.
+
+1. Select the segmentation layer and open the **Twig Splitter** tab.
+2. Paste the URL of a split results directory and press **Connect**. Type a
+   root id to open that neuron's suggested sites, best first.
+3. Click a row. The view flies there and shows the cell. The two sides of
+   the suggested cut go into Neuroglancer's own multicut tool, side A in
+   red and side B in blue, and the tool opens.
+4. Look, then press **Split**. **This cuts the shared segmentation at once**,
+   under your name. To move or add points first, do so and press **Submit** in
+   the multicut tool (or Enter) instead. When the cut separates the two sides,
+   it is recorded as a split, with its operation id. **Undo cut** undoes the
+   newest cut made here since the page was opened.
+5. If it is not a false merge, press **Not a split**, or **Unsure**. With
+   **next after ruling** ticked, a ruling goes on to the next suggestion;
+   **‹ Cell** and **Cell ›** step through the list of cells.
+   **All neurons** lists every cell's suggestions together; **Neuron** on a row
+   opens its cell alone.
+6. A site that is already two cells (cut before, by you or anyone) says
+   "already separated". **Record split** on that row records it as a split
+   found already separated, without an operation id. Nothing is recorded
+   for such a site unless you press it.
+
+Verdicts go to the same CAVE table as merge verdicts
+(`twig_capture_decisions`), under their own tags (`split_executed`,
+`split_rejected`, `split_unsure`). Twig Capture does not show them, and the
+Twig Splitter does not show merge verdicts. The list shows sites nobody has
+reviewed yet unless you change the **review** filter.
+
+### Predicting splits for your own neurons (experimental)
+
+In the **Twig Selector**, press **Run split model**. It runs the queue with
+the model at the **split model** address; pressed while the merge model is
+running, it follows it. A split result
+opens in the Twig Splitter with **Open in Twig Splitter**; tick several
+neurons and press **Open ticked splits** to go through them with the pane's
+run menu. Results are kept in this browser.
+
+The split model is **experimental**: on held-out test objects the true cut
+was in its top 5 for 18% of objects (43 of 240). It scans the 30 most
+suspicious places of a neuron; on a CPU it scans 5. How it works, and how it
+was compared with the cluster run:
+[SPLITTER_BROWSER.md](SPLITTER_BROWSER.md).
+
+The result file format, the design of the tab and what is still open are
+in [SPLITTER.md](SPLITTER.md). The python side is the `splitter` branch of
+twigcapture.
+
 ## Something went wrong?
 
 If CAVE stops answering (it replies with a 5xx, or the browser reports
@@ -232,7 +284,7 @@ the newest one used for cluster results is named in `configs/<dataset>.yaml`,
    with a `MODEL.txt` recording the checkpoint, the sha256 and the check.
    The name defaults to `<run>_ep<N>`, and a published name is never
    overwritten.
-2. **Try it:** paste that URL into the Twig Selector's **model** field.
+2. **Try it:** paste that URL into the Twig Selector's **merge model** field.
    Results record the model URL (`local_model`), and a result made with a
    different model is not reused.
 3. **Make it the default:** set `DEFAULT_MODEL_URL` in
@@ -246,7 +298,8 @@ replacing a file in place would leave browsers scoring with the old copy.
 
 | name | checkpoint | notes |
 |---|---|---|
-| `joint_finetune_20261123_105038_ep8` | Kevin's joint Aedes+BANC fine-tune on reviewer decisions, epoch 8 | the current default (also served as `twigcapture_dev/local_fp32c2d.onnx`) |
+| `joint_finetune_20261123_105038_ep8` | Kevin's joint Aedes+BANC fine-tune on reviewer decisions, epoch 8 | the default until 2026-12-07 (also served as `twigcapture_dev/local_fp32c2d.onnx`) |
+| `base_20261128_ep20` | Kevin's Aedes+BANC+CRANTb run 20261128_171056, checkpoint 20, the base of his ep43 | the default since 2026-12-07 |
 
 ## For developers
 

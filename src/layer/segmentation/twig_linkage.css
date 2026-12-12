@@ -1,0 +1,325 @@
+/**
+ * @license
+ * Copyright 2026 Kevin Delgado
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+.neuroglancer-twig-linkage-tab {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-size: 10pt;
+}
+
+.neuroglancer-twig-linkage-controls,
+.neuroglancer-twig-linkage-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.neuroglancer-twig-linkage-filters label {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: #bbb;
+}
+
+.neuroglancer-twig-linkage-filters input[type="number"] {
+  width: 4em;
+  background-color: #222;
+  color: #fff;
+  border: 1px solid #444;
+}
+
+.neuroglancer-twig-linkage-url {
+  flex: 1;
+  min-width: 8em;
+  background-color: #222;
+  color: #fff;
+  border: 1px solid #444;
+}
+
+.neuroglancer-twig-linkage-select {
+  background-color: #222;
+  color: #fff;
+  border: 1px solid #444;
+  max-width: 100%;
+}
+
+.neuroglancer-twig-linkage-summary {
+  color: #9cf;
+  padding: 2px 0;
+  word-break: break-all;
+}
+
+.neuroglancer-twig-linkage-count {
+  color: #888;
+  padding-bottom: 2px;
+}
+
+.neuroglancer-twig-linkage-list {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.neuroglancer-twig-linkage-hint {
+  color: #888;
+  padding: 6px 2px;
+}
+
+.neuroglancer-twig-linkage-row {
+  border-top: 1px solid #333;
+  padding: 3px 2px;
+  cursor: pointer;
+}
+
+.neuroglancer-twig-linkage-row:hover {
+  background-color: #333;
+}
+
+/* Flagged as a possible organelle rather than a twig. Tinted, never hidden:
+   the threshold is provisional and the reviewer decides. */
+.neuroglancer-twig-linkage-row-mito {
+  background-color: #2a2018;
+}
+
+.neuroglancer-twig-linkage-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.neuroglancer-twig-linkage-prob {
+  font-family: monospace;
+  color: #7f7;
+  min-width: 3.5em;
+}
+
+.neuroglancer-twig-linkage-id {
+  font-family: monospace;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.neuroglancer-twig-linkage-tag {
+  color: #fc6;
+  border: 1px solid #653;
+  border-radius: 3px;
+  padding: 0 3px;
+  font-size: 8pt;
+}
+
+.neuroglancer-twig-linkage-merge {
+  background-color: #333;
+  color: #ddd;
+  border: 1px solid #555;
+  cursor: pointer;
+}
+
+/* :not(:disabled) matters. :hover fires on disabled buttons too, so without
+   it a greyed-out "Not a merge" still lit up under the cursor and read as
+   clickable -- the one thing the disabled state exists to deny. */
+.neuroglancer-twig-linkage-merge:not(:disabled):hover {
+  background-color: #444;
+}
+
+.neuroglancer-twig-linkage-meta {
+  color: #999;
+  font-size: 9pt;
+  padding-left: 3.5em;
+}
+
+.neuroglancer-twig-linkage-status {
+  color: #888;
+  font-size: 9pt;
+  white-space: nowrap;
+}
+
+.neuroglancer-twig-linkage-countrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 2px;
+}
+
+.neuroglancer-twig-linkage-merge:disabled {
+  /* Pinned explicitly rather than inherited: the base rule's background is
+     what hover was overriding, so stating it here keeps the button flat
+     whatever else is in play. */
+  background-color: #2b2b2b;
+  color: #777;
+  border-color: #444;
+  cursor: default;
+}
+
+.neuroglancer-twig-linkage-row-done {
+  opacity: 0.55;
+}
+
+.neuroglancer-twig-linkage-row-failed {
+  background-color: #3a2020;
+}
+
+/* Synapse counts sit under the geometry line and are dimmer: they are
+   context for a judgement, not the judgement. */
+.neuroglancer-twig-linkage-syn {
+  color: #7a8f7a;
+  font-size: 8.5pt;
+}
+
+/* "N syn A<->B" -- counter-evidence, so it must not read like the mito flag,
+   which is merely a triage hint. */
+.neuroglancer-twig-linkage-tag-warn {
+  color: #f88;
+  border-color: #733;
+}
+
+/* The load-time chunkedgraph check. Occupies the list's place rather than
+   sitting above it, because the list is withheld until it finishes. */
+.neuroglancer-twig-linkage-checking {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+  color: #ccc;
+  font-size: 9pt;
+  padding: 0.6em 0 0.3em 0;
+}
+
+.neuroglancer-twig-linkage-spinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  border: 2px solid #555;
+  border-top-color: #9cf;
+  border-radius: 50%;
+  animation: neuroglancer-twig-linkage-spin 0.8s linear infinite;
+}
+
+@keyframes neuroglancer-twig-linkage-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Respect a reviewer who has asked the OS for less motion: the spinner is
+   decoration, the text carries the information. */
+@media (prefers-reduced-motion: reduce) {
+  .neuroglancer-twig-linkage-spinner {
+    animation: none;
+    border-top-color: #9cf;
+  }
+}
+
+/* Version footer: present so a reviewer can quote it, quiet enough to ignore. */
+.neuroglancer-twig-linkage-version {
+  color: #666;
+  font-size: 8pt;
+  text-align: right;
+  padding: 0.5em 0.2em 0.2em 0;
+  user-select: text;
+}
+
+/* The candidate a shared link was pointing at. Marked rather than selected:
+   the reviewer may well disagree with the sender, so it is a signpost, not a
+   state. */
+/* The row being looked at -- clicked here, or arrived at from a shared link.
+   Stronger than it was: at 0.09 alpha with a 2px bar it was easy to lose
+   while scrolling a few hundred rows, which is the one moment it has to be
+   findable. Still a tint rather than a block of colour, so the probability
+   and the chips stay readable on top of it. */
+.neuroglancer-twig-linkage-row-shared {
+  box-shadow: inset 3px 0 0 #9cf;
+  background: rgba(100, 160, 220, 0.18);
+}
+
+/* "N syn" -- what a merge recovers. Green and brighter than the mito flag:
+   this one is a reason TO merge, not a caution. */
+.neuroglancer-twig-linkage-tag-syn {
+  color: #7fd;
+  border-color: #275;
+}
+
+/*
+ * SECOND LINE: the action buttons.
+ *
+ * Their own row, under the probability/chips line. Previously they sat among
+ * the chips, which meant the controls shifted sideways as a "N syn" or a
+ * verdict chip appeared -- a button that moves between rows is a button you
+ * mis-click. Here their position is fixed whatever the row carries.
+ *
+ * RIGHT-ALIGNED, to the row's right edge. Aligning them under the chips
+ * instead was the other option and is not stable: the chips flow left after
+ * the segment id, so their position moves with the id's width and with
+ * whether the row has a "mito?" or verdict chip. The right edge does not
+ * move, so the buttons land in the same place on every row -- which is what
+ * makes them safe to click quickly down a long list.
+ *
+ * Not hover-revealed: hiding them kept the list shorter, but a row that grows
+ * under the pointer shifts everything below it, and these are the primary
+ * workflow rather than an occasional extra.
+ */
+.neuroglancer-twig-linkage-actions {
+  display: flex;
+  gap: 4px;
+  /* Never squeezed: the metadata text yields first, because a truncated
+     "95 nm thick" still reads while a clipped button cannot be clicked. */
+  flex: 0 0 auto;
+}
+
+/* Metadata on the left, controls pinned right, one line. */
+.neuroglancer-twig-linkage-metaline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 2px 0;
+}
+
+/* The text is what gives when the tab is narrow. */
+.neuroglancer-twig-linkage-metaline .neuroglancer-twig-linkage-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Orphan-first chains (run_twigcapture_v2_orph.py).
+   A hop whose ancestry a reviewer has already rejected is dimmed rather than
+   hidden: the row still has to explain why it stopped mattering, and hiding
+   it would make the chain look shorter than it was. */
+.neuroglancer-twig-linkage-row-blocked {
+  opacity: 0.45;
+}
+.neuroglancer-twig-linkage-row-blocked .neuroglancer-twig-linkage-id {
+  text-decoration: line-through;
+}
+
+/* A chain hop. The tee makes the parent relationship explicit: indentation
+   alone cannot distinguish two hops at the same depth on different branches. */
+.neuroglancer-twig-linkage-row-chain {
+  border-left: 1px solid #3a3a3a;
+}
+.neuroglancer-twig-linkage-chain-tee {
+  color: #8a8a8a;
+  font-family: monospace;
+  margin-right: 2px;
+}
+.neuroglancer-twig-linkage-tag-hop {
+  background: #2a3a4a;
+}

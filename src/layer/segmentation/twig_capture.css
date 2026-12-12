@@ -173,6 +173,49 @@
   opacity: 0.55;
 }
 
+/* The options of the site on screen, under its row. */
+.neuroglancer-twig-swap-option {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-left: 12px;
+  padding: 2px 4px;
+  border-left: 2px solid transparent;
+}
+
+.neuroglancer-twig-swap-option:hover {
+  background-color: #3a3a3a;
+}
+
+.neuroglancer-twig-swap-option-shown {
+  border-left-color: #ff2fd0;
+  background-color: #2c2c3a;
+}
+
+.neuroglancer-twig-swap-option-right {
+  font-weight: bold;
+}
+
+.neuroglancer-twig-swap-option-wrong > span:first-child {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+.neuroglancer-twig-swap-rulings {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.neuroglancer-twig-swap-rulings button {
+  min-width: 22px;
+}
+
+.neuroglancer-twig-swap-ruling-on {
+  outline: 2px solid #ffd23d;
+}
+
 .neuroglancer-twig-capture-row-failed {
   background-color: #3a2020;
 }
@@ -397,17 +440,25 @@
    A hop whose ancestry a reviewer has already rejected is dimmed rather than
    hidden: the row still has to explain why it stopped mattering, and hiding
    it would make the chain look shorter than it was. */
-.neuroglancer-twig-capture-row-blocked {
-  opacity: 0.45;
-}
-.neuroglancer-twig-capture-row-blocked .neuroglancer-twig-capture-id {
-  text-decoration: line-through;
-}
 
 /* A chain hop. The tee makes the parent relationship explicit: indentation
    alone cannot distinguish two hops at the same depth on different branches. */
 .neuroglancer-twig-capture-row-chain {
   border-left: 1px solid #3a3a3a;
+}
+.neuroglancer-twig-capture-chain-fold {
+  background: none;
+  border: 1px solid #3a3a3a;
+  border-radius: 3px;
+  color: #c8c8c8;
+  cursor: pointer;
+  font-size: 11px;
+  margin-right: 4px;
+  padding: 0 4px;
+}
+.neuroglancer-twig-capture-chain-fold:disabled {
+  cursor: default;
+  opacity: 0.6;
 }
 .neuroglancer-twig-capture-chain-tee {
   color: #8a8a8a;
@@ -431,12 +482,94 @@
   color: #ff5cff;
   opacity: 1;
 }
+/* A cell's buttons take its colour, so New neuron and Split needed name
+   their cell: green for the neuron or seed, magenta for the candidate. */
+.neuroglancer-twig-capture-side:has(.neuroglancer-twig-capture-role-seed)
+  > button {
+  color: #7dff00;
+}
+.neuroglancer-twig-capture-side:has(.neuroglancer-twig-capture-role-candidate)
+  > button {
+  color: #ff5cff;
+}
+.neuroglancer-twig-capture-side > button:disabled {
+  opacity: 0.45;
+}
+
+/*
+ * Twig Splitter (twig_splitter_tab.ts). It reuses the classes above for its
+ * frame, rows, chips and buttons; only what differs is here.
+ */
+
+/* The neuron line: root, proofread chip, run. One line that wraps. */
+.neuroglancer-twig-splitter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+}
+
+/* A row's place in the filtered list. Muted: it is for "the third one". */
+.neuroglancer-twig-splitter-rank {
+  color: #888;
+  font-family: monospace;
+  min-width: 2em;
+  text-align: right;
+}
+
+/* Which stages scored the site: A, B, C. Quieter than a flag. */
+.neuroglancer-twig-splitter-stage {
+  color: #9ab;
+  border-color: #456;
+}
+
+/* The latest verdict. A split is an edit that happened (green); "not a
+   split" is the common, uneventful answer (plain); unsure keeps the amber
+   of the base chip. */
+.neuroglancer-twig-splitter-verdict-split_executed {
+  color: #8fd18f;
+  border-color: #4f8f4f;
+}
+.neuroglancer-twig-splitter-verdict-split_rejected {
+  color: #bbb;
+  border-color: #555;
+}
+
+/* The site whose points are in the multicut tool right now. The chip mixes
+   the tool's own red and blue, since those are the two sides. */
+.neuroglancer-twig-splitter-armed {
+  color: #fff;
+  border-color: #777;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 60, 60, 0.45),
+    rgba(60, 110, 255, 0.45)
+  );
+}
+
+/* Previous / Next under a list of more than a page. */
+.neuroglancer-twig-splitter-pager {
+  justify-content: center;
+  padding: 6px 0;
+}
 
 /* "next after merge": a small per-browser option beside the list count. */
 .neuroglancer-twig-capture-next-option {
   white-space: nowrap;
   opacity: 0.85;
   margin-left: 6px;
+}
+
+/* Splitter rows: the size of the cut decides whether it matters, so it gets a
+   line of its own instead of being cut off by the buttons. */
+.neuroglancer-twig-splitter-metaline {
+  flex-wrap: wrap;
+}
+
+.neuroglancer-twig-splitter-metaline .neuroglancer-twig-capture-meta {
+  flex: 1 0 100%;
+  box-sizing: border-box;
+  white-space: normal;
 }
 
 /* The per-row overflow ("..."). Merge / Not a merge / Split needed stay on
@@ -500,4 +633,36 @@
 }
 .neuroglancer-twig-capture-neuron-chip {
   cursor: pointer;
+}
+
+/* Twig Selector: merge is blue and split is red, on the model's address, its
+   buttons, its status and the button that opens its results. */
+.neuroglancer-twig-selector-merge {
+  --twig-selector-text: #8bf;
+  --twig-selector-fill: #1b4a80;
+}
+.neuroglancer-twig-selector-split {
+  --twig-selector-text: #f88;
+  --twig-selector-fill: #7a2222;
+}
+label.neuroglancer-twig-selector-merge,
+label.neuroglancer-twig-selector-split,
+.neuroglancer-twig-capture-tag.neuroglancer-twig-selector-merge,
+.neuroglancer-twig-capture-tag.neuroglancer-twig-selector-split {
+  color: var(--twig-selector-text);
+  border-color: var(--twig-selector-fill);
+}
+button.neuroglancer-twig-selector-merge,
+button.neuroglancer-twig-selector-split,
+.neuroglancer-twig-selector-merge > button,
+.neuroglancer-twig-selector-split > button {
+  background: var(--twig-selector-fill);
+  border-color: var(--twig-selector-text);
+}
+button.neuroglancer-twig-selector-merge:hover:not(:disabled),
+button.neuroglancer-twig-selector-split:hover:not(:disabled),
+.neuroglancer-twig-selector-merge > button:hover:not(:disabled),
+.neuroglancer-twig-selector-split > button:hover:not(:disabled) {
+  background: var(--twig-selector-fill);
+  filter: brightness(1.25);
 }

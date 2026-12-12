@@ -62,9 +62,21 @@
  * wins. That is deliberate -- an audit trail of what a reviewer thought and
  * when is worth more than an in-place edit, and it avoids depending on the
  * update endpoint.
+ *
+ * A SECOND FAMILY OF ROWS shares the table: the Twig Splitter's verdicts
+ * (tags split_executed, split_rejected, split_unsure; see
+ * twig_splitter_decisions.ts). Their tag2 has site= and deliberately NO
+ * cand=. Everything in this file that reads rows keys them on cand= and
+ * skips a row without one, so the merge pane never sees a split row; the
+ * splitter reads its own rows with liveQuery and writes them with postRow.
+ *
+ * A THIRD FAMILY, swap verdicts (tags swap_*; see twig_swap_decisions.ts),
+ * has site= and kind=swap, no cand=, and is read and written the same way.
  */
 
-const TABLE = "twig_capture_decisions";
+/** The CAVE annotation table every Twig verdict goes into. */
+export const DECISIONS_TABLE = "twig_capture_decisions";
+const TABLE = DECISIONS_TABLE;
 
 /**
  * The ONLY segmentation sources whose decisions may be written to CAVE.
@@ -233,7 +245,12 @@ const CTR_VOXEL_NM_BY_DATASTACK: Record<string, readonly number[]> = {
   fanc_production_mar2021: [8.6, 8.6, 45],
 };
 
-function ctrVoxels(nm: readonly number[], datastack?: string): string {
+/**
+ * `ctr=` for a point in nm: its voxel on the datastack's decision grid, as
+ * "x,y,z". Exported so the splitter writes ctr on the same grid as the
+ * merge pane, CRANTb and FANC included.
+ */
+export function ctrVoxels(nm: readonly number[], datastack?: string): string {
   const grid =
     (datastack !== undefined && CTR_VOXEL_NM_BY_DATASTACK[datastack]) ||
     CTR_VOXEL_NM;
@@ -342,13 +359,35 @@ export class DecisionStore {
       parts.push(`cell=${target.cell.root}`, `side=${target.cell.side}`);
     }
 
+    return this.postRow({
+      pt: target.sink.coordinate_nm,
+      pt2: target.source.coordinate_nm,
+      tag: verdict,
+      tag2: parts.join(";"),
+    });
+  }
+
+  /**
+   * Post one row as given: two bound points in nm, a tag and a finished
+   * tag2. Returns the new annotation id.
+   *
+   * post() builds a merge tag2 and comes through here; the Twig Splitter
+   * builds its own (no cand=) and calls this directly. Nothing here checks
+   * what the row means -- the caller has already refused what it must.
+   */
+  async postRow(row: {
+    pt: readonly number[];
+    pt2: readonly number[];
+    tag: string;
+    tag2: string;
+  }): Promise<number> {
     const body = {
       annotations: [
         {
-          pt: { position: Array.from(target.sink.coordinate_nm) },
-          pt2: { position: Array.from(target.source.coordinate_nm) },
-          tag: verdict,
-          tag2: parts.join(";"),
+          pt: { position: Array.from(row.pt) },
+          pt2: { position: Array.from(row.pt2) },
+          tag: row.tag,
+          tag2: row.tag2,
         },
       ],
     };

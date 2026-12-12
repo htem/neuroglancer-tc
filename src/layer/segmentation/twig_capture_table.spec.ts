@@ -6,7 +6,8 @@ import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   decodeTableBytes,
-  passesProb,
+  passesRange,
+  rangeValue,
   rowsFromTable,
 } from "#src/layer/segmentation/twig_capture_table.js";
 
@@ -83,16 +84,57 @@ describe("candidate table", () => {
     expect(rows.map((r) => r.gap_contact)).toEqual([false, true, false]);
   });
 
+  it("reads the optional chain columns, ids as strings", () => {
+    const { rows } = rowsFromTable({
+      ...TABLE,
+      hop: [1, 3, null],
+      dep: [1, 2, null],
+      par: ["576460752730258505", "576460752680626465", null],
+    });
+    expect(rows[1]).toMatchObject({
+      hop: 3,
+      depth: 2,
+      parent_root: "576460752680626465",
+    });
+    expect(rows[2].parent_root).toBeUndefined();
+    expect(rows[2].hop).toBeUndefined();
+  });
+
+  it("reads a table without chain columns as no chains", () => {
+    const { rows } = rowsFromTable(TABLE);
+    expect(rows.some((r) => r.parent_root !== undefined)).toBe(false);
+  });
+
   it("rejects a table of another version or with short columns", () => {
     expect(() => rowsFromTable({ ...TABLE, version: 2 })).toThrow();
     expect(() => rowsFromTable({ ...TABLE, p: [0.1] })).toThrow();
     expect(() => rowsFromTable(null)).toThrow();
   });
 
-  it("filters p >= and p <= inclusively", () => {
-    expect(passesProb(0.5, ">=", 0.5)).toBe(true);
-    expect(passesProb(0.49, ">=", 0.5)).toBe(false);
-    expect(passesProb(0.5, "<=", 0.5)).toBe(true);
-    expect(passesProb(0.51, "<=", 0.5)).toBe(false);
+  it("filters a range inclusively, either side optional", () => {
+    expect(passesRange(0.5, 0.5, null)).toBe(true);
+    expect(passesRange(0.49, 0.5, null)).toBe(false);
+    expect(passesRange(200, null, 200)).toBe(true);
+    expect(passesRange(201, null, 200)).toBe(false);
+    expect(passesRange(50, 21, 200)).toBe(true);
+    expect(passesRange(20, 21, 200)).toBe(false);
+    expect(passesRange(1e6, null, null)).toBe(true);
+  });
+
+  it("passes a missing value only when there is no min", () => {
+    expect(passesRange(null, null, 100)).toBe(true);
+    expect(passesRange(undefined, 1, null)).toBe(false);
+    expect(passesRange(NaN, 1, 2)).toBe(false);
+  });
+
+  it("reads sites and EM brightness from table rows", () => {
+    const t = rowsFromTable({
+      ...TABLE,
+      sites: TABLE.p.map(() => 2),
+      em: TABLE.p.map(() => 150),
+    });
+    expect(rangeValue(t.rows[0], "sites")).toBe(2);
+    expect(rangeValue(t.rows[0], "em")).toBe(150);
+    expect(rowsFromTable(TABLE).rows[0].contact_sites_found).toBeNull();
   });
 });
