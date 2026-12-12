@@ -440,12 +440,6 @@
    A hop whose ancestry a reviewer has already rejected is dimmed rather than
    hidden: the row still has to explain why it stopped mattering, and hiding
    it would make the chain look shorter than it was. */
-.neuroglancer-twig-capture-row-blocked {
-  opacity: 0.45;
-}
-.neuroglancer-twig-capture-row-blocked .neuroglancer-twig-capture-id {
-  text-decoration: line-through;
-}
 
 /* A chain hop. The tee makes the parent relationship explicit: indentation
    alone cannot distinguish two hops at the same depth on different branches. */

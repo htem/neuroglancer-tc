@@ -3180,7 +3180,28 @@ export class TwigCaptureTab extends Tab {
         !batch && deeper && neuron === undefined
           ? await this.neuronRootToday(result)
           : neuron?.root;
+      // A row below a rejected one is still a merge of its own: it joins
+      // the fragment it attaches to, which stays off the seed. Allowed when
+      // its contact is on that fragment as it is today.
+      let local = false;
       if (
+        !batch &&
+        deeper &&
+        !candidate.via_root &&
+        seedRoot !== sinkRoot &&
+        this.blockedBy(row) !== undefined
+      ) {
+        const above = this.rowsOfSegment(row, candidate.parent_root!).find(
+          (p) => p.merge_source,
+        );
+        const aboveRoot =
+          above?.merge_source && graph!.getRoot
+            ? await graph!.getRoot(BigInt(above.merge_source.supervoxel_id))
+            : BigInt(candidate.parent_root!);
+        local = aboveRoot === sinkRoot;
+      }
+      if (
+        !local &&
         !batch &&
         parent !== undefined &&
         (seedRoot !== undefined ? seedRoot !== sinkRoot : deeper)
@@ -3197,7 +3218,7 @@ export class TwigCaptureTab extends Tab {
       // A combined list ("Open ticked together") shows its member neurons
       // as the one-neuron view does, not as the all-neurons table.
       const fromAll = !this.isShown(result);
-      if (neuron !== undefined && neuron.root !== sinkRoot) {
+      if (!local && neuron !== undefined && neuron.root !== sinkRoot) {
         const why =
           `This candidate's contact is on segment ${sinkRoot}, but ` +
           `${neuron.agree} of ${neuron.total} other contact points of neuron ` +
@@ -4745,10 +4766,8 @@ export class TwigCaptureTab extends Tab {
   /**
    * The nearest ancestor a reviewer has already rejected, if any.
    *
-   * A chain is only meaningful up to its first bad hop: if hop 2 is wrong,
-   * hop 3 attached to something that does not belong to this cell and its
-   * probability means nothing. Such rows are shown struck through rather than
-   * hidden, so the reviewer can see WHY they stopped mattering.
+   * Rows below a rejected hop no longer lead to the seed, but each is still
+   * a merge of its own onto the fragment it attaches to (doMerge allows it).
    */
   private blockedBy(candidate: TwigCandidate): string | undefined {
     const decisions = candidate._lite ? this.allDecisions : this.decisions;
@@ -4771,6 +4790,14 @@ export class TwigCaptureTab extends Tab {
    */
   private parentPending(c: TwigCandidate): string | undefined {
     if (!isDeeperRow(c) || this.parentJoined(c)) return undefined;
+    // The row above was rejected: this one joins it where it is.
+    if (
+      this.rowsOfSegment(c, c.parent_root!).some(
+        (p) => this.decisionFor(p)?.tag === "no_merge",
+      )
+    ) {
+      return undefined;
+    }
     const stage = this.activeStage();
     const parents = this.rowsOfSegment(c, c.parent_root!);
     if (parents.some((p) => stage?.selected.has(rowKey(p)))) return undefined;
@@ -4931,19 +4958,6 @@ export class TwigCaptureTab extends Tab {
         tag.textContent = "reaches cell";
         tag.title =
           "This candidate is a catalogued cell, so the walk stopped here.";
-        main.appendChild(tag);
-      }
-
-      const blocker = this.blockedBy(candidate);
-      if (blocker !== undefined) {
-        row.classList.add("neuroglancer-twig-capture-row-blocked");
-        const tag = document.createElement("span");
-        tag.classList.add("neuroglancer-twig-capture-tag");
-        tag.classList.add("neuroglancer-twig-capture-tag-warn");
-        tag.textContent = "upstream rejected";
-        tag.title =
-          `An earlier hop on this branch (${blocker}) was marked no_merge, ` +
-          `so this candidate's probability no longer means anything.`;
         main.appendChild(tag);
       }
     }
