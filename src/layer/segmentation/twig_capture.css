@@ -68,11 +68,22 @@
 .neuroglancer-twig-capture-count {
   color: #888;
   padding-bottom: 2px;
+  /* Its text changes with every merge and verdict ("12 of 40 ... 3
+     staged"). A zero basis keeps that from deciding whether the buttons
+     beside it wrap, which would move the list under the pointer. */
+  flex: 1 1 0;
+  min-width: 6em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .neuroglancer-twig-capture-list {
   flex: 1;
   overflow-y: auto;
+  /* Rows wrap to the panel's width; nothing may sit beyond its edge. */
+  overflow-x: hidden;
+  min-width: 0;
 }
 
 .neuroglancer-twig-capture-hint {
@@ -153,9 +164,12 @@
 
 .neuroglancer-twig-capture-countrow {
   display: flex;
+  /* A narrow panel: the buttons and options go onto a second line rather
+     than past the edge. */
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 2px 6px;
   padding-bottom: 2px;
 }
 
@@ -287,9 +301,70 @@
    while scrolling a few hundred rows, which is the one moment it has to be
    findable. Still a tint rather than a block of colour, so the probability
    and the chips stay readable on top of it. */
-.neuroglancer-twig-capture-row-shared {
-  box-shadow: inset 3px 0 0 #9cf;
-  background: rgba(100, 160, 220, 0.18);
+/* Proofreaders still lost it (dark blue on black), so: a bright cyan bar
+   and outline on a clearly lighter background, which wins over hover, the
+   mito tint and a done row's dimming. */
+.neuroglancer-twig-capture-row.neuroglancer-twig-capture-row-shared,
+.neuroglancer-twig-capture-row.neuroglancer-twig-capture-row-shared:hover {
+  box-shadow: inset 5px 0 0 #3ef;
+  outline: 1px solid #3ef;
+  outline-offset: -1px;
+  background: #3a4550;
+  opacity: 1;
+}
+
+/* Judged a moment ago, still listed for a minute so it can be changed. */
+.neuroglancer-twig-capture-row-lingering {
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.04) 0 6px,
+    transparent 6px 12px
+  );
+}
+
+/* A verdict being saved: the button keeps its label, and so its width. */
+.neuroglancer-twig-capture-merge.neuroglancer-twig-capture-pending {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+/* Merge's label changes with its state (Merge, Queued, Merged, In neuron,
+   Retry); a fixed width keeps the buttons beside it still. */
+.neuroglancer-twig-capture-merge-main {
+  min-width: 5.6em;
+  text-align: center;
+}
+
+/* Stage / Staged, the same width either way. */
+.neuroglancer-twig-capture-stage-button {
+  min-width: 4.4em;
+  text-align: center;
+}
+.neuroglancer-twig-capture-merge.neuroglancer-twig-capture-staged {
+  color: #fc6;
+  border-color: #c90;
+}
+
+/* The key editor under the count row. */
+.neuroglancer-twig-capture-keys {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 2px;
+  border-top: 1px dotted #444;
+  border-bottom: 1px dotted #444;
+}
+.neuroglancer-twig-capture-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #bbb;
+  white-space: nowrap;
+}
+.neuroglancer-twig-capture-key-button {
+  min-width: 2.4em;
+  font-family: monospace;
 }
 
 /* "N syn" -- what a merge recovers. Green and brighter than the mito flag:
@@ -322,22 +397,30 @@
   display: flex;
   gap: 4px;
   /* Never squeezed: the metadata text yields first, because a truncated
-     "95 nm thick" still reads while a clipped button cannot be clicked. */
-  flex: 0 0 auto;
+     "95 nm thick" still reads while a clipped button cannot be clicked.
+     In a panel too narrow for them all, they wrap (still right-aligned)
+     rather than run off the edge, where the panel clipped the "..." */
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+  max-width: 100%;
 }
 
-/* Metadata on the left, controls pinned right, one line. */
+/* Metadata on the left, controls pinned right, one line -- or two, the
+   controls under the text, when the panel is too narrow for both. */
 .neuroglancer-twig-capture-metaline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 2px 8px;
   padding: 2px 2px 2px 0;
 }
 
 /* The text is what gives when the tab is narrow. */
 .neuroglancer-twig-capture-metaline .neuroglancer-twig-capture-meta {
-  flex: 1 1 auto;
+  flex: 1 1 8em;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -405,6 +488,7 @@
 }
 .neuroglancer-twig-capture-side {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
