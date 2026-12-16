@@ -501,3 +501,18 @@
 .neuroglancer-twig-capture-neuron-chip {
   cursor: pointer;
 }
+
+/* The line under the summary: the cell's proofread mark and the verdict
+   already recorded about it. Chips only -- the summary above names the
+   neuron, so the row does not repeat its id. */
+.neuroglancer-twig-capture-celltags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 2px;
+}
+
+.neuroglancer-twig-capture-celltags .neuroglancer-twig-capture-tag {
+  white-space: nowrap;
+}

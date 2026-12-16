@@ -408,6 +408,69 @@ interface TwigCandidate {
 }
 
 /** Per-row state key: cand_N is only unique within one result file. */
+/**
+ * Put every child directly under its parent, orphan-first files only.
+ *
+ * The rows are already in the reviewer's chosen order; this does not change
+ * that order, it only regroups. Siblings keep it, and so do the top-level
+ * groups -- each takes the position of its best row, so the strongest branch
+ * is still first. What changes is that a hop can no longer float above the
+ * thing it attaches to.
+ *
+ * It had to: makeRow indents by `depth` and draws a "attaches to <parent>"
+ * tee, but a flat sort by probability put a d3 row four rows ABOVE the d2 row
+ * it hangs off, so the tee pointed at nothing visible and the indentation
+ * read as a tree that was not there.
+ *
+ * Deliberately NOT applied to forward files: they have no parent_root, so
+ * every row would be its own top-level group and this would be a no-op with a
+ * cost.
+ *
+ * Rows are grouped by target_segment_id, not by rowKey, because ONE candidate
+ * can produce several rows (one per contact site) and parent_root names the
+ * segment, not the site. All of a segment's rows stay together, in order,
+ * ahead of its subtree.
+ *
+ * A row whose parent was filtered out -- or whose parent is the seed, which is
+ * never a row -- becomes top-level, so filtering can never hide a row by
+ * stranding it. Cycles cannot arise from a correct file, but a malformed one
+ * must not hang the tab or silently drop rows: `seen` bounds the walk and
+ * anything left over is appended in sorted order.
+ */
+function treeOrder(rows: TwigCandidate[]): TwigCandidate[] {
+  const groups = new Map<string, TwigCandidate[]>();
+  for (const c of rows) {
+    const id = String(c.target_segment_id);
+    const g = groups.get(id);
+    if (g) g.push(c);
+    else groups.set(id, [c]);
+  }
+  const children = new Map<string, string[]>();
+  const tops: string[] = [];
+  for (const [id, g] of groups) {
+    const parent = g[0].parent_root;
+    if (parent !== undefined && parent !== id && groups.has(parent)) {
+      const k = children.get(parent);
+      if (k) k.push(id);
+      else children.set(parent, [id]);
+    } else {
+      tops.push(id);
+    }
+  }
+  const out: TwigCandidate[] = [];
+  const seen = new Set<string>();
+  const walk = (id: string) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push(...groups.get(id)!);
+    for (const kid of children.get(id) ?? []) walk(kid);
+  };
+  for (const id of tops) walk(id);
+  // Only reachable through a parent cycle, where no member is top-level.
+  for (const [id, g] of groups) if (!seen.has(id)) out.push(...g);
+  return out;
+}
+
 function rowKey(c: TwigCandidate): string {
   return `${c._file ?? ""}#${c.id}`;
 }
@@ -596,6 +659,13 @@ interface TwigResult {
 /** One list of the candidates of several neurons' results. */
 function combineResults(results: TwigResult[]): TwigResult {
   const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+  // Carried only when every member agrees. `mode` decides whole-view
+  // behaviour -- the chain view, and whether the fixed lime/magenta pair
+  // colours are applied -- so a combined list of orphan-first files must
+  // not read as a forward one. Left undefined for a MIXED list, where
+  // neither answer is right for every row; that falls back to forward
+  // behaviour, which is the safer of the two because it only adds colours.
+  const modes = new Set(results.map((r) => r.mode));
   return {
     name: `${LOCAL_RESULT_PREFIX}multi_${results.length}_${stamp}.json`,
     root_id: results.map((r) => r.root_id).join(","),
@@ -605,6 +675,7 @@ function combineResults(results: TwigResult[]): TwigResult {
     merge_threshold: results[0]?.merge_threshold,
     candidates: results.flatMap((r) => r.candidates),
     members: results.map((r) => r.name),
+    mode: modes.size === 1 ? results[0]?.mode : undefined,
   };
 }
 
@@ -991,6 +1062,8 @@ export class TwigCaptureTab extends Tab {
   private summary = document.createElement("div");
   private listEl = document.createElement("div");
   private countEl = document.createElement("div");
+  /** The line under the summary: the cell's proofread mark and verdict. */
+  private cellTagRow = document.createElement("div");
 
   // filters
   private minProb = 0.75;
@@ -1052,6 +1125,12 @@ export class TwigCaptureTab extends Tab {
     element.appendChild(this.neuronRow);
     this.summary.classList.add("neuroglancer-twig-capture-summary");
     element.appendChild(this.summary);
+    // Facts about the neuron the summary just named -- its proofread mark,
+    // any verdict already recorded about it -- on a line of their own under
+    // it. Empty (and hidden) when there is nothing to say.
+    this.cellTagRow.classList.add("neuroglancer-twig-capture-celltags");
+    this.cellTagRow.style.display = "none";
+    element.appendChild(this.cellTagRow);
     const countRow = document.createElement("div");
     countRow.classList.add("neuroglancer-twig-capture-countrow");
     this.countEl.classList.add("neuroglancer-twig-capture-count");
@@ -1472,7 +1551,10 @@ export class TwigCaptureTab extends Tab {
     const head = document.createElement("span");
     head.classList.add("neuroglancer-twig-capture-neuron-head");
     head.classList.add("neuroglancer-twig-capture-neuron-toggle");
-    head.textContent = `neuron ${open ? "\u25be" : "\u25b8"}`;
+    // "neuron metadata", not "neuron": what the toggle opens is the
+    // annotation filters, and a bare "neuron" beside a neuron count read as
+    // a label for the count.
+    head.textContent = `neuron metadata ${open ? "\u25be" : "\u25b8"}`;
     head.title =
       `Filter neurons by their ${meta.source ?? "SeaTable"} annotations ` +
       `(${meta.origin ?? NEURON_META_FILE}` +
@@ -2267,7 +2349,19 @@ export class TwigCaptureTab extends Tab {
         shown.push({ root: show, role: roles[shown.length] ?? "seed" });
       }
     }
-    if (shown.length > 0) this.setPairColors(pairColors(shown));
+    // Fixed pair colours belong to the ONE-TO-ONE forward view, where the
+    // question is "which of these two is mine?". Orphan-first is a different
+    // question: the seed GROWS, every accepted hop resolves into the seed
+    // root, and pinning that root lime paints the whole chain one colour so
+    // you cannot see where hop 2 ends and hop 3 begins.
+    //
+    // It also disables `l`. A stated colour wins outright --
+    // getBaseObjectColor returns it before the colour hash is ever
+    // consulted -- so recolour appears broken on exactly the segments this
+    // view is about. Leaving the layer's own colours on fixes both.
+    if (shown.length > 0 && !this.orphanMode()) {
+      this.setPairColors(pairColors(shown));
+    }
     if (remapped > 0) {
       StatusMessage.showTemporaryMessage(
         `Twig Capture: ${remapped} segment(s) had been edited since inference; ` +
@@ -2275,6 +2369,11 @@ export class TwigCaptureTab extends Tab {
         4000,
       );
     }
+  }
+
+  /** Orphan-first files drive the chain view and opt out of pair colours. */
+  private orphanMode(): boolean {
+    return this.active?.mode === "orphan_first";
   }
 
   /**
@@ -3613,26 +3712,63 @@ export class TwigCaptureTab extends Tab {
   }
 
   /**
-   * The row for the result's own cell, above its candidates: who it is, its
-   * proofread mark, and the verdicts about it alone (Split needed; New
-   * neuron for an orphan seed not already proofread). This is the only place
-   * to judge a cell whose result has no candidates at all.
+   * The row for the result's own cell, above its candidates: who it is, and
+   * the verdicts about it alone (New neuron for an orphan seed not already
+   * proofread). This is the only place to judge a cell whose result has no
+   * candidates at all, so it is drawn whenever it has a verdict to offer --
+   * see cellRowWanted. Its proofread mark and recorded verdict are on the
+   * summary line instead.
    */
-  private makeCellRow(result: TwigResult): HTMLElement {
-    const { role, root } = this.cellOf(result);
-    const box = document.createElement("div");
-    box.classList.add("neuroglancer-twig-capture-sides");
-    box.classList.add("neuroglancer-twig-capture-cell-row");
-    const group = document.createElement("div");
-    group.classList.add("neuroglancer-twig-capture-side");
-    const who = document.createElement("span");
-    who.classList.add("neuroglancer-twig-capture-side-label");
-    who.classList.add("neuroglancer-twig-capture-role-seed");
-    who.textContent = `${role} \u2026${root.slice(-6)}`;
-    who.title = `The ${role} this result is about: ${root}. Click to show it.`;
-    who.style.cursor = "pointer";
-    who.addEventListener("click", () => void this.showCell(result));
-    group.appendChild(who);
+  /**
+   * The verdicts the cell row offers for a role, after the hide table. The
+   * row is a SECOND place sided verdicts appear, so it honours the same
+   * table as the per-candidate line -- otherwise hiding "Split needed" on
+   * the neuron there would leave it here, on the one row that is
+   * unmistakably about the neuron under review.
+   */
+  private cellVerdicts(role: string): [Verdict, string, string][] {
+    const verdicts: [Verdict, string, string][] = [
+      [
+        "split_needed",
+        "Split needed",
+        "contains a false merge, to split later.",
+      ],
+    ];
+    if (role === "seed") {
+      verdicts.unshift([
+        "new_neuron",
+        "New neuron",
+        "is a whole neuron, to add to the table and backbone proofread.",
+      ]);
+    }
+    return verdicts.filter(
+      ([verdict]) => !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`),
+    );
+  }
+
+  /**
+   * Whether the cell row is worth drawing. With every verdict for the role
+   * hidden -- neuron-first, where "Split needed" is promoted to the main
+   * verdict row -- the row would be the cell's id and nothing else, under a
+   * summary line that already names it. The summary carries the tags and is
+   * itself clickable, so the row is dropped rather than shown empty.
+   */
+  private cellRowWanted(result: TwigResult): boolean {
+    return (
+      this.decisionsAllowed() &&
+      this.cellVerdicts(this.cellOf(result).role).length > 0
+    );
+  }
+
+  /**
+   * The cell's proofread mark and the verdict already recorded about it, as
+   * chips for the line under the summary. They used to sit on a row inside
+   * the candidate list that re-stated the neuron's id; the summary above
+   * already names it, so the chips alone are the row.
+   */
+  private cellTags(result: TwigResult): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    const root = this.cellOf(result).root;
     const mark = this.proofreadMark(
       root,
       result.candidates.find((c) => c.merge_sink)?.merge_sink?.supervoxel_id,
@@ -3646,7 +3782,7 @@ export class TwigCaptureTab extends Tab {
         tag.classList.add("neuroglancer-twig-capture-tag-proofread-yes");
       }
       tag.textContent = proofreadText(mark, this.listDataset());
-      group.appendChild(tag);
+      out.push(tag);
     }
     const decided = this.decisions.get(root);
     if (decided !== undefined) {
@@ -3654,35 +3790,35 @@ export class TwigCaptureTab extends Tab {
       chip.classList.add("neuroglancer-twig-capture-tag");
       chip.textContent = decided.tag.replace("_", " ");
       chip.title = "Already recorded for this cell in twig_capture_decisions.";
-      group.appendChild(chip);
+      out.push(chip);
     }
+    return out;
+  }
+
+  private makeCellRow(result: TwigResult): HTMLElement {
+    const { role, root } = this.cellOf(result);
+    const box = document.createElement("div");
+    box.classList.add("neuroglancer-twig-capture-sides");
+    box.classList.add("neuroglancer-twig-capture-cell-row");
+    const group = document.createElement("div");
+    group.classList.add("neuroglancer-twig-capture-side");
+    // The id is NOT repeated here. The summary line directly above already
+    // names this cell in full ("seed 720575941..."), is clickable, and
+    // carries its tags; a truncated second copy on the next row ("seed
+    // ...399") said nothing new. Each verdict button's tooltip still names
+    // the role and the full id, so the buttons are not left unexplained.
+    const mark = this.proofreadMark(
+      root,
+      result.candidates.find((c) => c.merge_sink)?.merge_sink?.supervoxel_id,
+      result.name,
+    );
+    // The proofread mark and any recorded verdict are NOT drawn here: they
+    // are promoted to the summary line, which names the same cell. Drawing
+    // them in both places put the neuron's id on screen twice.
     if (this.decisionsAllowed()) {
       const key = `cell:${result.name}`;
       const pending = this.deciding.has(key);
-      const verdicts: [Verdict, string, string][] = [
-        [
-          "split_needed",
-          "Split needed",
-          "contains a false merge, to split later.",
-        ],
-      ];
-      if (role === "seed") {
-        verdicts.unshift([
-          "new_neuron",
-          "New neuron",
-          "is a whole neuron, to add to the table and backbone proofread.",
-        ]);
-      }
-      // The cell row is a SECOND place sided verdicts are offered, so it
-      // honours the same hide table as the per-candidate line -- otherwise
-      // hiding "Split needed" on the neuron there would leave it here, on
-      // the one row that is unmistakably about the neuron under review.
-      // A role whose every verdict is hidden simply keeps its label, its
-      // proofreading tag and its recorded-verdict chip.
-      const shown = verdicts.filter(
-        ([verdict]) => !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`),
-      );
-      for (const [verdict, label, help] of shown) {
+      for (const [verdict, label, help] of this.cellVerdicts(role)) {
         const known = verdict === "new_neuron" && isKnownCell(mark);
         const b = document.createElement("button");
         b.classList.add("neuroglancer-twig-capture-merge");
@@ -4389,7 +4525,7 @@ export class TwigCaptureTab extends Tab {
       }
       return (b.contact_voxels ?? 0) - (a.contact_voxels ?? 0);
     });
-    return rows;
+    return this.orphanMode() ? treeOrder(rows) : rows;
   }
 
   private render() {
@@ -4464,6 +4600,8 @@ export class TwigCaptureTab extends Tab {
       } else {
         this.countEl.textContent = "";
       }
+      this.cellTagRow.replaceChildren();
+      this.cellTagRow.style.display = "none";
       restoreScroll();
       return;
     }
@@ -4506,22 +4644,38 @@ export class TwigCaptureTab extends Tab {
     }
     const annot = this.neuronMeta?.neurons.get(result.root_id);
     if (neuronLabel(annot)) bits.push(neuronLabel(annot));
-    if (result.models_used) bits.push(`model ${result.models_used}`);
-    if (result.connectivity !== undefined)
-      bits.push(`${result.connectivity === 3 ? 26 : 6}-conn`);
-    if (result.merge_threshold !== undefined)
-      bits.push(`thr ${result.merge_threshold}`);
+    // HIDDEN, not dropped -- all three are still in the result JSON:
+    //
+    //   models_used    the config's models.use ("local" / "context" /
+    //                  "both"): WHICH CLASSIFIER FAMILY ran, never which
+    //                  checkpoint. Shown, it read as "the model ran in this
+    //                  browser", which is what the in-browser tool does and
+    //                  what "[this browser]" in the file list means. Put it
+    //                  back only once the run records the checkpoint.
+    //   connectivity
+    //   merge_threshold
+    //                  fixed by the config for a whole batch, so identical
+    //                  on every neuron and silent about the one on screen.
     if (result.timestamp) bits.push(result.timestamp.slice(0, 16));
     // The seed / neuron id in its view colour (lime), so the id in the pane
-    // and the object in the view are visibly the same thing.
+    // and the object in the view are visibly the same thing. Clicking it
+    // shows the cell -- the cell row used to be the only way to do that,
+    // and in neuron-first that row is no longer drawn.
     const [who, ...rest] = bits;
     const whoEl = document.createElement("span");
     whoEl.classList.add("neuroglancer-twig-capture-role-seed");
     whoEl.textContent = who;
-    this.summary.replaceChildren(
+    whoEl.style.cursor = "pointer";
+    whoEl.title = `${this.cellOf(result).root}. Click to show it.`;
+    whoEl.addEventListener("click", () => void this.showCell(result));
+    const parts: (Node | string)[] = [
       whoEl,
       rest.length ? `  ·  ${rest.join("  ·  ")}` : "",
-    );
+    ];
+    this.summary.replaceChildren(...parts);
+    const tags = result.members === undefined ? this.cellTags(result) : [];
+    this.cellTagRow.replaceChildren(...tags);
+    this.cellTagRow.style.display = tags.length ? "" : "none";
 
     this.showChainButton.style.display =
       result.mode === "orphan_first" ? "" : "none";
@@ -4573,7 +4727,11 @@ export class TwigCaptureTab extends Tab {
         "returns to the filtered list.";
       this.listEl.appendChild(note);
     }
-    if (stage === undefined && result.members === undefined) {
+    if (
+      stage === undefined &&
+      result.members === undefined &&
+      this.cellRowWanted(result)
+    ) {
       this.listEl.appendChild(this.makeCellRow(result));
     }
     // A result with nothing to review still shows its cell, so it can be
@@ -5235,7 +5393,24 @@ export class TwigCaptureTab extends Tab {
         const mine = sided.filter(
           ([verdict, , which]) =>
             which.includes(side) &&
-            !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`),
+            !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`) &&
+            // ONE "Split needed" per cell, not one per candidate row.
+            //
+            // The verdict is about the SEED, which is the same object on
+            // every row of an orphan file -- so drawing it per row offered
+            // the identical judgement twenty times and wrote the same
+            // decision whichever was pressed. The cell row at the top of
+            // the list already carries it (cellVerdicts keeps
+            // split_needed for "seed"), which is where a verdict about the
+            // whole cell belongs.
+            //
+            // This is what HIDDEN_SIDED_BUTTONS already does for "neuron"
+            // in the forward view; orphan-first just reaches the same row
+            // through a different role.
+            //
+            // "via" is NOT dropped: a chain intermediate is a different
+            // cell on each row and is reachable from nowhere else.
+            !(verdict === "split_needed" && role === "seed"),
         );
         // `mark` is still needed: it decides whether "New neuron" is
         // offered at all (a cell already in a proofreading table is not a
