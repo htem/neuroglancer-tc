@@ -19,11 +19,11 @@
  *
  * Two rules, kept apart from the tab so they can be tested:
  *
- *   ADVANCE. Every verdict on a row (Merge, Not a merge, Unsure, adding it
- *   to the staged list) moves on to the next row when the "next" option is
- *   on -- not Merge alone, which reviewers found inconsistent. The notes
- *   about one cell (New neuron, Split needed) stay on the row: they go
- *   beside a Merge or Not a merge, which then moves on.
+ *   ADVANCE. Every choice on a row (Merge, Not a merge, Unsure, New neuron,
+ *   Split needed, adding it to the staged list) moves on to the next row
+ *   when the "next" option is on -- not Merge alone, which reviewers found
+ *   inconsistent. A note (New neuron, Split needed) can go beside a Merge or
+ *   Not a merge: the row lingers (below), so the verdict can still be added.
  *
  *   LINGER. A row that has just been judged stays in the list, showing its
  *   verdict, for LINGER_MS before a "not reviewed" filter drops it, so the
@@ -48,26 +48,18 @@ export type RowChoice =
 /**
  * Should the list move on to the next row after this choice?
  *
- * Every verdict does, when the option is on. Not taking a row back out of
- * the staged list (a correction), nor a note about one cell (New neuron,
- * Split needed), which usually goes beside a Merge or Not a merge on the
- * same row. Never in a frozen staged list (Stage all), where the view shows
- * the whole proposal, nor while Merge staged runs.
+ * Every choice does, when the option is on, except taking a row back out
+ * of the staged list (that is a correction, not a decision). Never in a
+ * frozen staged list (Stage all), where the view shows the whole proposal,
+ * nor while Merge staged runs.
  */
 export function shouldAdvance(
   choice: RowChoice,
   state: { enabled: boolean; frozenStage: boolean; batchRunning: boolean },
 ): boolean {
   if (!state.enabled || state.frozenStage || state.batchRunning) return false;
-  return !STAY_CHOICES.includes(choice);
+  return choice !== "unstage";
 }
-
-/** Choices after which the list stays on the row. */
-const STAY_CHOICES: readonly RowChoice[] = [
-  "unstage",
-  "new_neuron",
-  "split_needed",
-];
 
 /**
  * The row to move on to from `rows[at]`: the first one after it that is not
