@@ -70,6 +70,42 @@ describe("foldDecision: new_neuron is a note beside the pair verdict", () => {
     expect(fold(row(1, "merge"), row(2, "no_merge")).tag).toBe("no_merge");
   });
 
+  it("merge then split needed keeps merge and notes the cell", () => {
+    const d = fold(
+      row(1, "merge"),
+      row(2, "split_needed", ";cell=9;side=sink"),
+    );
+    expect(d.tag).toBe("merge");
+    expect(d.splitNeeded).toEqual(["9"]);
+  });
+
+  it("split needed then not a merge: the verdict wins, note kept", () => {
+    const d = fold(
+      row(1, "split_needed", ";cell=8;side=source"),
+      row(2, "no_merge"),
+    );
+    expect(d.tag).toBe("no_merge");
+    expect(d.splitNeeded).toEqual(["8"]);
+  });
+
+  it("split needed alone reads as reviewed, and is not a verdict", () => {
+    const d = fold(row(1, "split_needed", ";cell=8;side=source"));
+    expect(d.tag).toBe("split_needed");
+    expect(d.splitNeeded).toEqual(["8"]);
+    expect(d.newNeuron).toBeUndefined();
+  });
+
+  it("both notes on one pair, beside a merge", () => {
+    const d = fold(
+      row(1, "new_neuron", ";cell=9;side=sink"),
+      row(2, "split_needed", ";cell=8;side=source"),
+      row(3, "merge"),
+    );
+    expect(d.tag).toBe("merge");
+    expect(d.newNeuron).toEqual(["9"]);
+    expect(d.splitNeeded).toEqual(["8"]);
+  });
+
   it("only no_merge says do not join", () => {
     expect(isNotAMerge("no_merge")).toBe(true);
     expect(isNotAMerge("new_neuron")).toBe(false);

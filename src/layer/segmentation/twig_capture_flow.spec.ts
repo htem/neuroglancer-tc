@@ -27,15 +27,12 @@ const on = { enabled: true, frozenStage: false, batchRunning: false };
 
 describe("shouldAdvance", () => {
   it("moves on after every verdict, not only Merge", () => {
-    const choices: RowChoice[] = [
-      "merge",
-      "no_merge",
-      "unsure",
-      "new_neuron",
-      "split_needed",
-      "stage",
-    ];
+    const choices: RowChoice[] = ["merge", "no_merge", "unsure", "stage"];
     expect(choices.filter((c) => !shouldAdvance(c, on))).toEqual([]);
+  });
+  it("stays on the row after a note, which goes beside a verdict", () => {
+    expect(shouldAdvance("split_needed", on)).toBe(false);
+    expect(shouldAdvance("new_neuron", on)).toBe(false);
   });
   it("stays put when the option is off", () => {
     expect(shouldAdvance("merge", { ...on, enabled: false })).toBe(false);

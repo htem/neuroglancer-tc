@@ -34,9 +34,13 @@
  *                       (twigcapture scripts/decision_tags.py, since
  *                       2026-11-25). Neuron-first: only the candidate can be
  *                       it.
- *         split_needed  that cell contains a false merge to resolve before
- *                       this pair can be judged. Either side. Training: left
- *                       out, like unsure. Not staged by Stage all.
+ *         split_needed  that cell contains a false merge. Either side. A
+ *                       note about the CELL, like new_neuron: alone it
+ *                       means "split before this pair is judged" (not staged
+ *                       by Stage all); beside merge or no_merge it means
+ *                       "and a split is needed here too" (since 2026-12-15).
+ *                       Training: the row itself is left out, like unsure;
+ *                       the pair verdict beside it counts as usual.
  *   tag2  src=<result file stem>;cand=<target_segment_id>;ctr=<x,y,z>[;op=<id>]
  *         [;cell=<root id>;side=sink|source]   (new_neuron, split_needed)
  *
@@ -158,10 +162,24 @@ export const SIDED_VERDICTS: readonly Verdict[] = [
   "split_needed",
 ];
 
-/** Verdicts that say "do not join these two". Only no_merge: new_neuron is
- * a note about one cell and combines with merge (see DecisionRow.newNeuron). */
+/** Verdicts that say "do not join these two". Only no_merge: new_neuron and
+ * split_needed are notes about one cell and combine with merge (see
+ * DecisionRow.newNeuron, DecisionRow.splitNeeded). */
 export function isNotAMerge(tag: string | undefined): boolean {
   return tag === "no_merge";
+}
+
+/** Notes about one cell, kept beside the pair verdict rather than replacing
+ * it, with the DecisionRow field that lists the cells noted. */
+const NOTES = {
+  new_neuron: "newNeuron",
+  split_needed: "splitNeeded",
+} as const;
+type NoteTag = keyof typeof NOTES;
+
+/** A note about one cell (new_neuron, split_needed), not a pair verdict. */
+export function isNote(tag: string | undefined): tag is NoteTag {
+  return tag !== undefined && Object.hasOwn(NOTES, tag);
 }
 
 /** The `cell=` root of a sided row's tag2, or "" if it has none. */
@@ -172,34 +190,42 @@ export function cellOf(tag2: string): string {
 /**
  * Fold one more row for the same candidate into what is known about it.
  *
- * The PAIR verdict (merge, no_merge, unsure, split_needed) is the latest
- * such row -- by `created`, ties broken by `id` (see fetchRows). A
- * new_neuron row never replaces it: it only adds its cell to `newNeuron`.
- * It becomes the row's tag only while no pair verdict exists, so a pair
- * marked "new neuron" alone still reads as reviewed.
+ * The PAIR verdict (merge, no_merge, unsure) is the latest such row -- by
+ * `created`, ties broken by `id` (see fetchRows). A note row (new_neuron,
+ * split_needed) never replaces it: it only adds its cell to `newNeuron` or
+ * `splitNeeded`. A note becomes the row's tag only while no pair verdict
+ * exists (the latest note then), so a pair marked "split needed" alone
+ * still reads as reviewed, and is still held back from Stage all.
  */
 export function foldDecision(
   prev: DecisionRow | undefined,
   row: DecisionRow,
 ): DecisionRow {
-  const marks = new Set(prev?.newNeuron ?? []);
-  if (row.tag === "new_neuron") {
-    const cell = cellOf(row.tag2);
-    if (cell) marks.add(cell);
+  const notes: Partial<Record<NoteTag, string[]>> = {};
+  for (const tag of Object.keys(NOTES) as NoteTag[]) {
+    const field = NOTES[tag];
+    const cells = new Set([...(prev?.[field] ?? []), ...(row[field] ?? [])]);
+    if (row.tag === tag) {
+      const cell = cellOf(row.tag2);
+      if (cell) cells.add(cell);
+    }
+    if (cells.size > 0) notes[tag] = [...cells];
   }
-  for (const c of row.newNeuron ?? []) marks.add(c);
-  const newNeuron = marks.size > 0 ? [...marks] : undefined;
   const later =
     prev === undefined ||
     row.created > prev.created ||
     (row.created === prev.created && row.id > prev.id);
   let base: DecisionRow;
   if (prev === undefined) base = row;
-  else if (row.tag === "new_neuron") {
-    base = prev.tag === "new_neuron" && later ? row : prev;
-  } else if (prev.tag === "new_neuron") base = row;
+  else if (isNote(row.tag)) {
+    base = isNote(prev.tag) && later ? row : prev;
+  } else if (isNote(prev.tag)) base = row;
   else base = later ? row : prev;
-  return { ...base, newNeuron };
+  return {
+    ...base,
+    newNeuron: notes.new_neuron,
+    splitNeeded: notes.split_needed,
+  };
 }
 
 export interface DecisionRow {
@@ -212,6 +238,8 @@ export interface DecisionRow {
   /** Cells (roots at review) marked new_neuron on this candidate, by any
    * row; kept alongside the pair verdict in `tag`. See foldDecision. */
   newNeuron?: string[];
+  /** Cells marked split_needed on this candidate, by any row; likewise. */
+  splitNeeded?: string[];
 }
 
 export interface DecisionTarget {

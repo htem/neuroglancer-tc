@@ -4740,7 +4740,8 @@ export class TwigCaptureTab extends Tab {
             "split_needed",
           ].includes(this.review) &&
           d?.tag !== this.review &&
-          !(this.review === "new_neuron" && (d?.newNeuron?.length ?? 0) > 0)
+          !(this.review === "new_neuron" && (d?.newNeuron?.length ?? 0) > 0) &&
+          !(this.review === "split_needed" && (d?.splitNeeded?.length ?? 0) > 0)
         ) {
           return false;
         }
@@ -5514,6 +5515,14 @@ export class TwigCaptureTab extends Tab {
         nn.title = `Also marked new_neuron: ${decided.newNeuron.join(", ")}.`;
         main.appendChild(nn);
       }
+      if (decided.tag !== "split_needed" && decided.splitNeeded?.length) {
+        const sn = document.createElement("span");
+        sn.classList.add("neuroglancer-twig-capture-tag");
+        sn.classList.add("neuroglancer-twig-capture-tag-warn");
+        sn.textContent = "+ split needed";
+        sn.title = `Also marked split_needed: ${decided.splitNeeded.join(", ")}.`;
+        main.appendChild(sn);
+      }
     }
     row.appendChild(main);
 
@@ -5715,7 +5724,8 @@ export class TwigCaptureTab extends Tab {
           "split_needed",
           "Split needed",
           ["sink", "source"],
-          "contains a false merge, to split before this pair is judged.",
+          "contains a false merge. Alone: split it before this pair is " +
+            "judged. With Merge or Not a merge: a split is needed here too.",
         ],
       ];
       for (const side of ["sink", "source"] as const) {
@@ -5766,27 +5776,29 @@ export class TwigCaptureTab extends Tab {
           // "new neuron" would be a false label (and a no_merge for
           // training that the table itself contradicts).
           const known = verdict === "new_neuron" && isKnownCell(mark);
-          // New neuron is about the cell, so it stays open after a merge
-          // (the seed grown by this merge can still be a new neuron);
-          // Split needed is about judging the pair, which a merge settles.
-          const blockedByJoin = joined && verdict !== "new_neuron";
+          // Both are notes about the cell, so they stay open after a merge:
+          // the seed grown by this merge can still be a new neuron, and a
+          // merge can be right while a split is still needed nearby.
           const already =
-            verdict === "new_neuron" &&
-            (decided?.newNeuron?.includes(root) ?? false);
-          if (already) b.textContent = "New neuron \u2713";
-          b.disabled = pending || blockedByJoin || known || already;
-          b.title = blockedByJoin
-            ? "Already part of the neuron. Undo the merge first if it was wrong."
-            : already
+            verdict === "new_neuron"
+              ? (decided?.newNeuron?.includes(root) ?? false)
+              : (decided?.splitNeeded?.includes(root) ?? false);
+          if (already) b.textContent = `${label} \u2713`;
+          b.disabled = pending || known || already;
+          const recorded =
+            verdict === "new_neuron"
               ? `Already recorded: the ${role} (${root}) is a new neuron.`
-              : known && mark!.labels.length === 0
-                ? `The ${role} (${mark!.now ?? root}) is already recorded ` +
-                  "as a new neuron."
-                : known
-                  ? `The ${role} (${mark!.now ?? root}) is already marked ` +
-                    `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
-                    "new neuron. If it should not join, use Not a merge."
-                  : `Record in twig_capture_decisions that the ${role} (${root}) ${help}`;
+              : `Already recorded: the ${role} (${root}) needs a split.`;
+          b.title = already
+            ? recorded
+            : known && mark!.labels.length === 0
+              ? `The ${role} (${mark!.now ?? root}) is already recorded ` +
+                "as a new neuron."
+              : known
+                ? `The ${role} (${mark!.now ?? root}) is already marked ` +
+                  `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
+                  "new neuron. If it should not join, use Not a merge."
+                : `Record in twig_capture_decisions that the ${role} (${root}) ${help}`;
           b.addEventListener("click", (event: MouseEvent) => {
             event.stopPropagation();
             void this.recordDecision(candidate, verdict, undefined, {
