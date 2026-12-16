@@ -323,3 +323,47 @@
 .neuroglancer-twig-linkage-tag-hop {
   background: #2a3a4a;
 }
+
+/* v1.2: one entry per chain. The line to click (shows the whole chain), and
+   under it, when open, the orphan and each link in order. */
+.neuroglancer-twig-linkage-chain {
+  border-top: 1px solid #333;
+}
+.neuroglancer-twig-linkage-chain-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  padding: 4px 2px;
+  cursor: pointer;
+}
+.neuroglancer-twig-linkage-chain-head:hover {
+  background-color: #333;
+}
+.neuroglancer-twig-linkage-chain-shown {
+  box-shadow: inset 4px 0 0 #3ef;
+  background: #303a44;
+}
+.neuroglancer-twig-linkage-chain-fold {
+  color: #c8c8c8;
+  width: 1em;
+  text-align: center;
+}
+.neuroglancer-twig-linkage-chain-body {
+  margin-left: 14px;
+  border-left: 1px solid #3a3a3a;
+  padding-left: 4px;
+}
+.neuroglancer-twig-linkage-chain-orphan {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 2px;
+  cursor: pointer;
+}
+.neuroglancer-twig-linkage-chain-orphan:hover {
+  background-color: #333;
+}
+.neuroglancer-twig-linkage-chain-body .neuroglancer-twig-linkage-row {
+  border-top-color: #2a2a2a;
+}

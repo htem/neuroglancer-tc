@@ -75,6 +75,12 @@ import {
   decisionsAllowed,
 } from "#src/layer/segmentation/twig_capture_decisions.js";
 import { datasetForUrls } from "#src/layer/segmentation/twig_inference/datasets.js";
+import type { Chain } from "#src/layer/segmentation/twig_linkage_chains.js";
+import {
+  buildChains,
+  chainElements,
+  chainSegments,
+} from "#src/layer/segmentation/twig_linkage_chains.js";
 import type { LocalResultJson } from "#src/layer/segmentation/twig_local_results.js";
 import {
   isChained,
@@ -444,9 +450,14 @@ const CATALOG_URL_KEY = "neuroglancer-twig-linkage-catalog-url";
  *
  * v1.1 (2026-12-09): also lists Twig Selector results computed in this
  * browser that reach level 2 or deeper, as chains rooted on the neuron.
+ *
+ * v1.2 (2026-12-15): the list is one entry per chain. Clicking an entry
+ * shows the whole chain, orphan to cell, and opens it: the orphan, then each
+ * link in order with its own probability and buttons. Clicking a link shows
+ * its pair.
  */
-const TWIG_LINKAGE_VERSION = "v1.1";
-const TWIG_LINKAGE_DATE = "20261209";
+const TWIG_LINKAGE_VERSION = "v1.2";
+const TWIG_LINKAGE_DATE = "20261215";
 
 const DEFAULT_CATALOG_URL =
   "https://catmaid2.hms.harvard.edu/twigcapture_aedes/";
@@ -597,6 +608,11 @@ export class TwigLinkageTab extends Tab {
   private checking: { done: number; total: number } | undefined;
   /** Whether the shared link's row has already been scrolled to. */
   private scrolledToShared = false;
+  /** Chains whose drop-down is open, by Chain.key, for `openChainsFor`. */
+  private openChains = new Set<string>();
+  private openChainsFor: string | undefined;
+  /** The chain last shown whole in the view, by Chain.key. */
+  private shownChain: string | undefined;
   /**
    * Operation id per candidate, and which way round it currently stands.
    *
@@ -1260,9 +1276,12 @@ export class TwigLinkageTab extends Tab {
     try {
       if (candidate.parent_root !== undefined) {
         // Orphan-first: the pair under review is (this hop, its PARENT), and
-        // neither is the seed once past hop 1. Show the entire branch so the
-        // contact being judged is actually visible in context.
-        ids = this.chainIds(candidate).map((x) => BigInt(x));
+        // neither is the seed once past hop 1. A link is focused on its own:
+        // the hop and the segment it joins, which touch. The whole chain is
+        // what clicking the chain's entry shows (showChain).
+        ids = [candidate.parent_root, candidate.target_segment_id].map((x) =>
+          BigInt(x),
+        );
       } else {
         // activeTargetRoot tracks merges made in this session; fall back to
         // the root recorded in the file.
@@ -2089,8 +2108,31 @@ export class TwigLinkageTab extends Tab {
       return;
     }
 
-    for (const candidate of rows) {
-      this.listEl.appendChild(this.makeRow(candidate));
+    if (this.isChainFile(result)) {
+      // One entry per chain; its links in its drop-down.
+      const chains = this.chains(result, rows);
+      this.countEl.textContent =
+        `${chains.length} chain(s)  ·  ` + this.countEl.textContent;
+      if (this.openChainsFor !== result.name) {
+        // A new file: everything closed, except the chain a link points at.
+        this.openChainsFor = result.name;
+        this.openChains.clear();
+        this.shownChain = undefined;
+        const want = this.layer.twigCapture.candidate;
+        const hit = want
+          ? chains.find((c) =>
+              c.links.some((l) => l.target_segment_id === want),
+            )
+          : undefined;
+        if (hit !== undefined) this.openChains.add(hit.key);
+      }
+      for (const chain of chains) {
+        this.listEl.appendChild(this.makeChainEntry(result, chain));
+      }
+    } else {
+      for (const candidate of rows) {
+        this.listEl.appendChild(this.makeRow(candidate));
+      }
     }
     if (rows.length === 0) {
       const empty = document.createElement("div");
@@ -2140,15 +2182,6 @@ export class TwigLinkageTab extends Tab {
   }
 
   /**
-   * Every segment on this candidate's branch: the seed, each ancestor in
-   * order, then the candidate itself.
-   *
-   * Showing a hop on its own is misleading. Hop 3 abuts hop 2, not the seed,
-   * so a viewer displaying only {seed, hop3} shows two objects that do not
-   * touch and leaves the reviewer hunting for a contact that is not there.
-   * The whole branch has to be on screen for the question to make sense.
-   */
-  /**
    * Hops from the seed along this candidate's own ancestry, counted from the
    * parent links. 1 means it attaches to the seed.
    *
@@ -2171,22 +2204,152 @@ export class TwigLinkageTab extends Tab {
     return candidate.depth ?? d;
   }
 
-  private chainIds(candidate: TwigCandidate): string[] {
-    const parents = this.parentOf();
-    const out: string[] = [candidate.target_segment_id];
-    const seen = new Set<string>(out);
-    let cur = candidate.parent_root;
-    while (cur !== undefined && !seen.has(cur)) {
-      seen.add(cur);
-      out.push(cur);
-      cur = parents.get(cur);
-    }
-    const seed = this.active?.seed_id;
-    if (seed && !seen.has(seed)) out.push(seed);
-    return out.reverse(); // seed first, candidate last
+  /** A file of chains (orphan-first, or an in-browser level-2+ result). */
+  private isChainFile(result: TwigResult): boolean {
+    return (
+      result.mode === "orphan_first" ||
+      result.candidates.some((c) => c.parent_root !== undefined)
+    );
   }
 
-  private makeRow(candidate: TwigCandidate): HTMLElement {
+  /** The list's entries: one per chain (twig_linkage_chains.ts). */
+  private chains(
+    result: TwigResult,
+    rows: TwigCandidate[],
+  ): Chain<TwigCandidate>[] {
+    return buildChains(
+      result.candidates,
+      rows,
+      result.seed_id ?? result.root_id,
+      result.path_to_cell,
+    );
+  }
+
+  /** Show every segment of a chain, and fly to its first contact. */
+  private showChain(chain: Chain<TwigCandidate>) {
+    this.shownChain = chain.key;
+    const ids: bigint[] = [];
+    for (const x of chainSegments(chain)) {
+      try {
+        ids.push(BigInt(x));
+      } catch {
+        // A malformed id in one row must not take the whole chain down.
+      }
+    }
+    const position = this.nmToPosition(chain.links[0].coordinate_nm);
+    if (position !== undefined) {
+      const { globalPosition } = this.layer.manager.root;
+      globalPosition.value.set(position);
+      globalPosition.changed.dispatch();
+    }
+    if (ids.length) void this.showSegments(ids);
+  }
+
+  /**
+   * One chain: a line to click (shows the whole chain and opens it), and
+   * under it, when open, the orphan and each link in order, every link with
+   * its own probability and its usual buttons. Clicking a link focuses its
+   * pair.
+   */
+  private makeChainEntry(
+    result: TwigResult,
+    chain: Chain<TwigCandidate>,
+  ): HTMLElement {
+    const entry = document.createElement("div");
+    entry.classList.add("neuroglancer-twig-linkage-chain");
+    const open = this.openChains.has(chain.key);
+    const head = document.createElement("div");
+    head.classList.add("neuroglancer-twig-linkage-chain-head");
+    if (this.shownChain === chain.key) {
+      head.classList.add("neuroglancer-twig-linkage-chain-shown");
+    }
+    const fold = document.createElement("span");
+    fold.classList.add("neuroglancer-twig-linkage-chain-fold");
+    fold.textContent = open ? "▾" : "▸";
+    fold.title = open ? "Close" : "Open";
+    fold.addEventListener("click", (event: MouseEvent) => {
+      event.stopPropagation();
+      if (open) this.openChains.delete(chain.key);
+      else this.openChains.add(chain.key);
+      this.render();
+    });
+    const prob = document.createElement("span");
+    prob.classList.add("neuroglancer-twig-linkage-prob");
+    prob.textContent = fmt(chain.probability);
+    prob.title =
+      "Chain probability: the product of its links' merge probabilities.";
+    const n = chain.links.length;
+    const what = document.createElement("span");
+    what.classList.add("neuroglancer-twig-linkage-id");
+    const end = chain.links[n - 1].target_segment_id;
+    what.textContent = `${n} hop${n === 1 ? "" : "s"} → ${end}`;
+    head.append(fold, prob, what);
+    if (chain.reachesCell) {
+      const tag = document.createElement("span");
+      tag.classList.add("neuroglancer-twig-linkage-tag");
+      tag.textContent = "cell";
+      tag.title = `Reaches the catalogued cell ${end}.`;
+      head.appendChild(tag);
+    }
+    const rejected = chain.links.find(
+      (l) => this.decisions.get(l.target_segment_id)?.tag === "no_merge",
+    );
+    if (rejected !== undefined) {
+      const tag = document.createElement("span");
+      tag.classList.add("neuroglancer-twig-linkage-tag");
+      tag.classList.add("neuroglancer-twig-linkage-tag-warn");
+      tag.textContent = "rejected";
+      tag.title = `A link of this chain (${rejected.target_segment_id}) was marked no_merge.`;
+      head.appendChild(tag);
+    }
+    head.title = "Show the whole chain";
+    head.addEventListener("click", () => {
+      this.openChains.add(chain.key);
+      this.showChain(chain);
+      this.render();
+    });
+    entry.appendChild(head);
+    if (!open) return entry;
+
+    const body = document.createElement("div");
+    body.classList.add("neuroglancer-twig-linkage-chain-body");
+    for (const el of chainElements(chain)) {
+      if (el.kind === "orphan") {
+        const line = document.createElement("div");
+        line.classList.add("neuroglancer-twig-linkage-chain-orphan");
+        const label = document.createElement("span");
+        label.classList.add("neuroglancer-twig-linkage-tag");
+        label.classList.add("neuroglancer-twig-linkage-tag-hop");
+        label.textContent =
+          result.mode === "orphan_first" ? "orphan" : "neuron";
+        const id = document.createElement("span");
+        id.classList.add("neuroglancer-twig-linkage-id");
+        id.textContent = el.segment;
+        line.append(label, id);
+        line.title = "Show the whole chain";
+        line.addEventListener("click", () => {
+          this.showChain(chain);
+          this.render();
+        });
+        body.appendChild(line);
+      } else {
+        body.appendChild(
+          this.makeRow(el.row, {
+            index: el.index,
+            cell: el.kind === "cell",
+            parent: el.parent,
+          }),
+        );
+      }
+    }
+    entry.appendChild(body);
+    return entry;
+  }
+
+  private makeRow(
+    candidate: TwigCandidate,
+    link?: { index: number; cell: boolean; parent: string },
+  ): HTMLElement {
     const row = document.createElement("div");
     row.classList.add("neuroglancer-twig-linkage-row");
     if (candidate.likely_mito) {
@@ -2213,7 +2376,36 @@ export class TwigLinkageTab extends Tab {
     main.classList.add("neuroglancer-twig-linkage-main");
 
     // --- chain position, for orphan-first files only ---------------------
-    if (candidate.hop !== undefined) {
+    if (link !== undefined) {
+      // A link in a chain's drop-down: its place in that chain, not the
+      // walk's iteration. The chain is a straight line, so no indent.
+      row.classList.add("neuroglancer-twig-linkage-row-link");
+      const hop = document.createElement("span");
+      hop.classList.add("neuroglancer-twig-linkage-tag");
+      hop.classList.add("neuroglancer-twig-linkage-tag-hop");
+      hop.textContent = link.cell ? "cell" : `hop ${link.index}`;
+      hop.title =
+        `Link ${link.index}: joins ${candidate.target_segment_id} to ` +
+        `${link.parent}` +
+        (candidate.hop !== undefined
+          ? `, found in iteration ${candidate.hop} of the walk`
+          : "") +
+        ". Click to show this pair.";
+      main.appendChild(hop);
+      const blocker = this.blockedBy(candidate, this.parentOf());
+      if (blocker !== undefined) {
+        row.classList.add("neuroglancer-twig-linkage-row-blocked");
+        const tag = document.createElement("span");
+        tag.classList.add("neuroglancer-twig-linkage-tag");
+        tag.classList.add("neuroglancer-twig-linkage-tag-warn");
+        tag.textContent = "upstream rejected";
+        tag.title =
+          `An earlier hop on this branch (${blocker}) was marked no_merge, ` +
+          `so this candidate attached to something that does not belong to ` +
+          `the seed. Its probability no longer means anything.`;
+        main.appendChild(tag);
+      }
+    } else if (candidate.hop !== undefined) {
       // DERIVED from the parent links, not read off the row.
       //
       // HOP IS NOT DEPTH. `hop` is the iteration that proposed a candidate;
