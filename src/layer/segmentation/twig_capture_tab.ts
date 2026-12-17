@@ -5824,6 +5824,8 @@ export class TwigCaptureTab extends Tab {
     }
 
     // Undo / Redo, only where this session actually holds an operation id.
+    // On the row itself, not in the overflow: a reviewer who has just merged
+    // the wrong thing must find it at once.
     const entry = this.history.get(key);
     if (entry !== undefined && status !== "merging" && status !== "queued") {
       const undo = document.createElement("button");
@@ -5837,7 +5839,7 @@ export class TwigCaptureTab extends Tab {
         event.stopPropagation();
         void this.undoOrRedo(candidate);
       });
-      overflowBox.appendChild(undo);
+      actions.appendChild(undo);
       this.hotkeyButton(candidate, "undo", undo);
     }
 
@@ -5861,7 +5863,13 @@ export class TwigCaptureTab extends Tab {
 
     if (status === "failed" || status === "skipped") {
       row.classList.add("neuroglancer-twig-capture-row-failed");
-    } else if (status === "done" || status === "already") {
+    } else if (
+      status === "done" ||
+      status === "already" ||
+      isNotAMerge(decided?.tag)
+    ) {
+      // Settled either way: merged, or recorded as Not a merge. The row stays
+      // usable (a later verdict still wins), only dimmed.
       row.classList.add("neuroglancer-twig-capture-row-done");
     }
 
