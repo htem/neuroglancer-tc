@@ -17,6 +17,7 @@
 import { describe, expect, it } from "vitest";
 import type { RowChoice } from "#src/layer/segmentation/twig_capture_flow.js";
 import {
+  isActionable,
   Linger,
   LINGER_MS,
   nextRow,
@@ -102,5 +103,20 @@ describe("Linger", () => {
     l.remove(l.due(110));
     expect(l.nextDue()).toBe(130);
     expect(l.size).toBe(1);
+  });
+});
+
+describe("isActionable", () => {
+  const pt = { supervoxel_id: "1", coordinate_nm: [0, 0, 0] };
+  it("lists a row with both merge points", () => {
+    expect(isActionable({ merge_sink: pt, merge_source: pt })).toBe(true);
+  });
+  it("hides a row missing either merge point", () => {
+    expect(isActionable({ merge_sink: pt, merge_source: null })).toBe(false);
+    expect(isActionable({ merge_sink: null, merge_source: pt })).toBe(false);
+    expect(isActionable({})).toBe(false);
+  });
+  it("keeps a compact all-neurons row, whose index already filtered", () => {
+    expect(isActionable({ _lite: true })).toBe(true);
   });
 });

@@ -81,6 +81,7 @@ import {
 } from "#src/layer/segmentation/twig_capture_decisions.js";
 import type { RowChoice } from "#src/layer/segmentation/twig_capture_flow.js";
 import {
+  isActionable,
   Linger,
   nextRow,
   shouldAdvance,
@@ -4703,6 +4704,7 @@ export class TwigCaptureTab extends Tab {
 
   private filterAndSort(source: TwigCandidate[]): TwigCandidate[] {
     const rows = source.filter((c) => {
+      if (!isActionable(c)) return false;
       if (!passesRange(c.prob_merge, this.minProb, this.maxProb)) return false;
       // Neuron filters pick neurons, so they apply to the all-neurons list
       // only; an opened neuron was chosen explicitly.

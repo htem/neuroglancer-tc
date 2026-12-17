@@ -32,6 +32,20 @@
  *   pointer is over the list: rows must not move under the pointer.
  */
 
+/**
+ * Can a reviewer act on this row? Only when both merge points are known: without
+ * merge_sink and merge_source the two sides cannot be bound, so no verdict or
+ * merge can be recorded, and the row is not listed. A compact all-neurons row
+ * (`lite`) carries no merge points; its index already left such rows out.
+ */
+export function isActionable(c: {
+  _lite?: boolean;
+  merge_sink?: unknown;
+  merge_source?: unknown;
+}): boolean {
+  return !!c._lite || (!!c.merge_sink && !!c.merge_source);
+}
+
 /** How long a judged row stays listed. */
 export const LINGER_MS = 60_000;
 
