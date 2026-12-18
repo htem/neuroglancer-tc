@@ -16,6 +16,7 @@
 
 import "#src/layer/segmentation/style.css";
 import "#src/layer/segmentation/twig_capture.css";
+import "#src/layer/segmentation/twig_linkage.css";
 
 import type { CoordinateTransformSpecification } from "#src/coordinate_transform.js";
 import { emptyValidCoordinateSpace } from "#src/coordinate_transform.js";
@@ -45,11 +46,27 @@ import {
   TwigCaptureState,
   TwigCaptureTab,
 } from "#src/layer/segmentation/twig_capture_tab.js";
-import { LocalTwigResults } from "#src/layer/segmentation/twig_local_results.js";
+import {
+  TWIG_LINKAGE_JSON_KEY,
+  TwigLinkageState,
+  TwigLinkageTab,
+} from "#src/layer/segmentation/twig_linkage_tab.js";
+import {
+  LocalSplitResults,
+  LocalTwigResults,
+} from "#src/layer/segmentation/twig_local_results.js";
 import {
   TwigSelectorState,
   TwigSelectorTab,
 } from "#src/layer/segmentation/twig_selector_tab.js";
+import { TwigSplitterSession } from "#src/layer/segmentation/twig_splitter_session.js";
+import {
+  TWIG_SPLITTER_JSON_KEY,
+  TwigSplitterState,
+} from "#src/layer/segmentation/twig_splitter_state.js";
+import { TwigSplitterTab } from "#src/layer/segmentation/twig_splitter_tab.js";
+import { SwapMarkLayer } from "#src/layer/segmentation/twig_swap_marks.js";
+import { TwigSwapSession } from "#src/layer/segmentation/twig_swap_session.js";
 import {
   MeshLayer,
   MeshSource,
@@ -638,12 +655,22 @@ const Base = UserLayerWithAnnotationsMixin(UserLayer);
 export class SegmentationUserLayer extends Base {
   /** Shareable Twig Capture state; see TwigCaptureState. */
   twigCapture = new TwigCaptureState();
+  /** Shareable Twig Splitter state; see TwigSplitterState. */
+  twigSplitter = new TwigSplitterState();
   /** Shareable MVB review state (queue URL, current object); see MvbReviewState. */
   mvbReview = new MvbReviewState();
   /** Twig Capture results computed in this browser (IndexedDB-backed). */
   localTwigResults = new LocalTwigResults();
+  /** Twig Splitter results computed in this browser (IndexedDB-backed). */
+  localSplitResults = new LocalSplitResults();
   /** Twig Selector queue and settings; per browser, never serialised. */
   twigSelector = new TwigSelectorState(this);
+  /**
+   * Shareable Twig Linkage state. A SEPARATE object from twigCapture, under
+   * its own JSON key, because the two tabs read different result files and a
+   * shared key would make opening one of them silently retarget the other.
+   */
+  twigLinkage = new TwigLinkageState();
   sliceViewRenderScaleHistogram = new RenderScaleHistogram();
   sliceViewRenderScaleTarget = trackableRenderScaleTarget(1);
   codeVisible = new TrackableBoolean(true);
@@ -651,6 +678,17 @@ export class SegmentationUserLayer extends Base {
   graphConnection = new WatchableValue<
     SegmentationGraphSourceConnection | undefined
   >(undefined);
+  /**
+   * Twig Splitter: the armed site, the listener for finished multicuts and
+   * the verdict cache. On the layer because the tab is disposed whenever
+   * the panel hides; never serialised. After graphConnection, which its
+   * constructor subscribes to.
+   */
+  twigSplitterSession = this.registerDisposer(new TwigSplitterSession(this));
+  /** Swap review in the Twig Splitter tab; never serialised, never edits. */
+  twigSwapSession = this.registerDisposer(
+    new TwigSwapSession(this, new SwapMarkLayer(this)),
+  );
 
   bindSegmentListWidth(element: HTMLElement) {
     return bindSegmentListWidth(this.displayState, element);
@@ -781,11 +819,20 @@ export class SegmentationUserLayer extends Base {
     // tab is built lazily below and so may never exist, while the layer must
     // serialise regardless. See TwigCaptureState for what it holds and why.
     this.twigCapture.changed.add(this.specificationChanged.dispatch);
+    this.twigSplitter.changed.add(this.specificationChanged.dispatch);
     this.mvbReview.changed.add(this.specificationChanged.dispatch);
     this.tabs.add("twigCapture", {
       label: "Twig Capture",
       order: -20,
       getter: () => new TwigCaptureTab(this),
+      hidden: hideGraphTab,
+    });
+    // Twig Splitter: the counterpart that suggests splits (false merges).
+    // Between Twig Capture and Twig Selector, under the same condition.
+    this.tabs.add("twigSplitter", {
+      label: "Twig Splitter",
+      order: -19.5,
+      getter: () => new TwigSplitterTab(this),
       hidden: hideGraphTab,
     });
     // In-browser Twig Capture: choose objects, run the merge model locally,
@@ -794,6 +841,19 @@ export class SegmentationUserLayer extends Base {
       label: "Twig Selector",
       order: -19,
       getter: () => new TwigSelectorTab(this),
+      hidden: hideGraphTab,
+    });
+    // Twig Linkage reviews orphan-first CHAINS (run_twigcapture_v2_orph.py):
+    // a walk outward from a seed fragment, where each hop attaches to the
+    // previous one rather than to the seed. It is a separate tab rather than
+    // a mode of Twig Capture because the unit of review differs -- a branch
+    // back to the seed, not a single pair -- and mixing the two would make
+    // every row ambiguous about what it is adjacent to.
+    this.twigLinkage.changed.add(this.specificationChanged.dispatch);
+    this.tabs.add("twigLinkage", {
+      label: "Twig Linkage",
+      order: -18.5,
+      getter: () => new TwigLinkageTab(this),
       hidden: hideGraphTab,
     });
     this.tabs.default = "rendering";
@@ -1083,7 +1143,9 @@ export class SegmentationUserLayer extends Base {
   restoreState(specification: any) {
     super.restoreState(specification);
     this.twigCapture.restoreState(specification[TWIG_CAPTURE_JSON_KEY]);
+    this.twigSplitter.restoreState(specification[TWIG_SPLITTER_JSON_KEY]);
     this.mvbReview.restoreState(specification[MVB_REVIEW_JSON_KEY]);
+    this.twigLinkage.restoreState(specification[TWIG_LINKAGE_JSON_KEY]);
     this.displayState.selectedAlpha.restoreState(
       specification[json_keys.SELECTED_ALPHA_JSON_KEY],
     );
@@ -1194,8 +1256,12 @@ export class SegmentationUserLayer extends Base {
     }
     const twig = this.twigCapture.toJSON();
     if (twig !== undefined) x[TWIG_CAPTURE_JSON_KEY] = twig;
+    const splitter = this.twigSplitter.toJSON();
+    if (splitter !== undefined) x[TWIG_SPLITTER_JSON_KEY] = splitter;
     const mvb = this.mvbReview.toJSON();
     if (mvb !== undefined) x[MVB_REVIEW_JSON_KEY] = mvb;
+    const linkage = this.twigLinkage.toJSON();
+    if (linkage !== undefined) x[TWIG_LINKAGE_JSON_KEY] = linkage;
     x[json_keys.EQUIVALENCES_JSON_KEY] =
       this.displayState.originalSegmentationGroupState.localGraph.toJSON();
     if (linkedSegmentationGroup.root.value === this) {

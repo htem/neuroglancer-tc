@@ -34,9 +34,13 @@
  *                       (twigcapture scripts/decision_tags.py, since
  *                       2026-11-25). Neuron-first: only the candidate can be
  *                       it.
- *         split_needed  that cell contains a false merge to resolve before
- *                       this pair can be judged. Either side. Training: left
- *                       out, like unsure. Not staged by Stage all.
+ *         split_needed  that cell contains a false merge. Either side. A
+ *                       note about the CELL, like new_neuron: alone it
+ *                       means "split before this pair is judged" (not staged
+ *                       by Stage all); beside merge or no_merge it means
+ *                       "and a split is needed here too" (since 2026-12-15).
+ *                       Training: the row itself is left out, like unsure;
+ *                       the pair verdict beside it counts as usual.
  *   tag2  src=<result file stem>;cand=<target_segment_id>;ctr=<x,y,z>[;op=<id>]
  *         [;cell=<root id>;side=sink|source]   (new_neuron, split_needed)
  *
@@ -62,9 +66,21 @@
  * wins. That is deliberate -- an audit trail of what a reviewer thought and
  * when is worth more than an in-place edit, and it avoids depending on the
  * update endpoint.
+ *
+ * A SECOND FAMILY OF ROWS shares the table: the Twig Splitter's verdicts
+ * (tags split_executed, split_rejected, split_unsure; see
+ * twig_splitter_decisions.ts). Their tag2 has site= and deliberately NO
+ * cand=. Everything in this file that reads rows keys them on cand= and
+ * skips a row without one, so the merge pane never sees a split row; the
+ * splitter reads its own rows with liveQuery and writes them with postRow.
+ *
+ * A THIRD FAMILY, swap verdicts (tags swap_*; see twig_swap_decisions.ts),
+ * has site= and kind=swap, no cand=, and is read and written the same way.
  */
 
-const TABLE = "twig_capture_decisions";
+/** The CAVE annotation table every Twig verdict goes into. */
+export const DECISIONS_TABLE = "twig_capture_decisions";
+const TABLE = DECISIONS_TABLE;
 
 /**
  * The ONLY segmentation sources whose decisions may be written to CAVE.
@@ -146,10 +162,24 @@ export const SIDED_VERDICTS: readonly Verdict[] = [
   "split_needed",
 ];
 
-/** Verdicts that say "do not join these two". Only no_merge: new_neuron is
- * a note about one cell and combines with merge (see DecisionRow.newNeuron). */
+/** Verdicts that say "do not join these two". Only no_merge: new_neuron and
+ * split_needed are notes about one cell and combine with merge (see
+ * DecisionRow.newNeuron, DecisionRow.splitNeeded). */
 export function isNotAMerge(tag: string | undefined): boolean {
   return tag === "no_merge";
+}
+
+/** Notes about one cell, kept beside the pair verdict rather than replacing
+ * it, with the DecisionRow field that lists the cells noted. */
+const NOTES = {
+  new_neuron: "newNeuron",
+  split_needed: "splitNeeded",
+} as const;
+type NoteTag = keyof typeof NOTES;
+
+/** A note about one cell (new_neuron, split_needed), not a pair verdict. */
+export function isNote(tag: string | undefined): tag is NoteTag {
+  return tag !== undefined && Object.hasOwn(NOTES, tag);
 }
 
 /** The `cell=` root of a sided row's tag2, or "" if it has none. */
@@ -160,34 +190,42 @@ export function cellOf(tag2: string): string {
 /**
  * Fold one more row for the same candidate into what is known about it.
  *
- * The PAIR verdict (merge, no_merge, unsure, split_needed) is the latest
- * such row -- by `created`, ties broken by `id` (see fetchRows). A
- * new_neuron row never replaces it: it only adds its cell to `newNeuron`.
- * It becomes the row's tag only while no pair verdict exists, so a pair
- * marked "new neuron" alone still reads as reviewed.
+ * The PAIR verdict (merge, no_merge, unsure) is the latest such row -- by
+ * `created`, ties broken by `id` (see fetchRows). A note row (new_neuron,
+ * split_needed) never replaces it: it only adds its cell to `newNeuron` or
+ * `splitNeeded`. A note becomes the row's tag only while no pair verdict
+ * exists (the latest note then), so a pair marked "split needed" alone
+ * still reads as reviewed, and is still held back from Stage all.
  */
 export function foldDecision(
   prev: DecisionRow | undefined,
   row: DecisionRow,
 ): DecisionRow {
-  const marks = new Set(prev?.newNeuron ?? []);
-  if (row.tag === "new_neuron") {
-    const cell = cellOf(row.tag2);
-    if (cell) marks.add(cell);
+  const notes: Partial<Record<NoteTag, string[]>> = {};
+  for (const tag of Object.keys(NOTES) as NoteTag[]) {
+    const field = NOTES[tag];
+    const cells = new Set([...(prev?.[field] ?? []), ...(row[field] ?? [])]);
+    if (row.tag === tag) {
+      const cell = cellOf(row.tag2);
+      if (cell) cells.add(cell);
+    }
+    if (cells.size > 0) notes[tag] = [...cells];
   }
-  for (const c of row.newNeuron ?? []) marks.add(c);
-  const newNeuron = marks.size > 0 ? [...marks] : undefined;
   const later =
     prev === undefined ||
     row.created > prev.created ||
     (row.created === prev.created && row.id > prev.id);
   let base: DecisionRow;
   if (prev === undefined) base = row;
-  else if (row.tag === "new_neuron") {
-    base = prev.tag === "new_neuron" && later ? row : prev;
-  } else if (prev.tag === "new_neuron") base = row;
+  else if (isNote(row.tag)) {
+    base = isNote(prev.tag) && later ? row : prev;
+  } else if (isNote(prev.tag)) base = row;
   else base = later ? row : prev;
-  return { ...base, newNeuron };
+  return {
+    ...base,
+    newNeuron: notes.new_neuron,
+    splitNeeded: notes.split_needed,
+  };
 }
 
 export interface DecisionRow {
@@ -200,6 +238,8 @@ export interface DecisionRow {
   /** Cells (roots at review) marked new_neuron on this candidate, by any
    * row; kept alongside the pair verdict in `tag`. See foldDecision. */
   newNeuron?: string[];
+  /** Cells marked split_needed on this candidate, by any row; likewise. */
+  splitNeeded?: string[];
 }
 
 export interface DecisionTarget {
@@ -233,7 +273,12 @@ const CTR_VOXEL_NM_BY_DATASTACK: Record<string, readonly number[]> = {
   fanc_production_mar2021: [8.6, 8.6, 45],
 };
 
-function ctrVoxels(nm: readonly number[], datastack?: string): string {
+/**
+ * `ctr=` for a point in nm: its voxel on the datastack's decision grid, as
+ * "x,y,z". Exported so the splitter writes ctr on the same grid as the
+ * merge pane, CRANTb and FANC included.
+ */
+export function ctrVoxels(nm: readonly number[], datastack?: string): string {
   const grid =
     (datastack !== undefined && CTR_VOXEL_NM_BY_DATASTACK[datastack]) ||
     CTR_VOXEL_NM;
@@ -342,13 +387,35 @@ export class DecisionStore {
       parts.push(`cell=${target.cell.root}`, `side=${target.cell.side}`);
     }
 
+    return this.postRow({
+      pt: target.sink.coordinate_nm,
+      pt2: target.source.coordinate_nm,
+      tag: verdict,
+      tag2: parts.join(";"),
+    });
+  }
+
+  /**
+   * Post one row as given: two bound points in nm, a tag and a finished
+   * tag2. Returns the new annotation id.
+   *
+   * post() builds a merge tag2 and comes through here; the Twig Splitter
+   * builds its own (no cand=) and calls this directly. Nothing here checks
+   * what the row means -- the caller has already refused what it must.
+   */
+  async postRow(row: {
+    pt: readonly number[];
+    pt2: readonly number[];
+    tag: string;
+    tag2: string;
+  }): Promise<number> {
     const body = {
       annotations: [
         {
-          pt: { position: Array.from(target.sink.coordinate_nm) },
-          pt2: { position: Array.from(target.source.coordinate_nm) },
-          tag: verdict,
-          tag2: parts.join(";"),
+          pt: { position: Array.from(row.pt) },
+          pt2: { position: Array.from(row.pt2) },
+          tag: row.tag,
+          tag2: row.tag2,
         },
       ],
     };

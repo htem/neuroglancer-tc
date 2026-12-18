@@ -55,6 +55,8 @@ export const twigTouching =
 export interface PatchChecks {
   /** EM voxels that are 0. */
   zeros: number;
+  /** Whole blank sections kept in the patch (checkBlankSections); absent when refused. */
+  blankSections?: number;
   /** `organelleFeatures`, unless the patch is refused for its zeros. */
   features?: ReturnType<typeof organelleFeatures>;
   /** The patch handed in, with the EM written as its first channel. */

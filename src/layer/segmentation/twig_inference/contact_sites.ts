@@ -22,6 +22,7 @@ import {
 } from "#src/layer/segmentation/twig_inference/contact_sites_request.js";
 import {
   PATCH_VOXELS,
+  checkBlankSections,
   emZeroFrac,
   findContactSites,
   organelleFeatures,
@@ -35,7 +36,13 @@ registerAsyncComputation(twigTouching, async (lab, shape, target, opts) => ({
 registerAsyncComputation(twigPatchChecks, async (em, patch, maxZeroFrac) => {
   let zeros = 0;
   for (let k = 0; k < em.length; ++k) if (em[k] === 0) zeros++;
-  if (emZeroFrac(zeros, em.length) > maxZeroFrac)
+  // Whole blank sections away from the contact are kept, and left out of the
+  // zero fraction; a blank centre section or neighbour still refuses the site.
+  const gaps = checkBlankSections(em);
+  if (
+    gaps === null ||
+    emZeroFrac(gaps.zerosRest, gaps.voxelsRest) > maxZeroFrac
+  )
     return { value: { zeros, patch }, transfer: [patch.buffer] };
   const features = organelleFeatures(
     em,
@@ -43,7 +50,10 @@ registerAsyncComputation(twigPatchChecks, async (em, patch, maxZeroFrac) => {
     patch.subarray(2 * PATCH_VOXELS),
   );
   patch.set(em, 0);
-  return { value: { zeros, features, patch }, transfer: [patch.buffer] };
+  return {
+    value: { zeros, features, patch, blankSections: gaps.blankSections },
+    transfer: [patch.buffer],
+  };
 });
 
 registerAsyncComputation(

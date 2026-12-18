@@ -13,3 +13,4 @@ package-lock.json
 pnpm-lock.yaml
 /twig_capture_inference/
 /src/layer/segmentation/twig_inference/volume_ops_fixture.json
+/src/layer/segmentation/twig_inference/split/split_fixture.json

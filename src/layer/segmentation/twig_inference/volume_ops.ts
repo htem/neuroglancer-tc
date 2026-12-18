@@ -180,7 +180,8 @@ export function touchingLabelsCenter(
   opts: {
     border: number;
     minContact: number;
-    maxContact: number;
+    /** Optional cap on contact voxels; the viewer runs without one. */
+    maxContact?: number;
     minSegment: number;
     /**
      * contact_gap_voxels (runner `CONTACT_GAP`): pieces up to this many
@@ -267,7 +268,7 @@ export function touchingLabelsCenter(
   for (const [l, ct] of [...contact].sort((a, b) => a[0] - b[0])) {
     const sz2 = sizes.get(l) ?? 0;
     if (ct < opts.minContact) rejects.set(l, ["contact_below_min", ct, sz2]);
-    else if (ct > opts.maxContact)
+    else if (opts.maxContact !== undefined && ct > opts.maxContact)
       rejects.set(l, ["contact_above_max", ct, sz2]);
     else if (opts.minSegment > 0 && sz2 < opts.minSegment)
       rejects.set(l, ["segment_too_small", ct, sz2]);
@@ -542,6 +543,37 @@ export function organelleFeatures(
     cand_em_mean: mean,
     likely_mito: enc > 0.6 && mean !== null && mean < 100,
   };
+}
+
+/**
+ * Whole missing sections in a patch, as twigcapture's em_gaps.check_blank_sections: a section
+ * is blank when more than half of it is zero. A blank centre section or neighbour (the three
+ * that carry the contact) drops the site; any other blank section is left as it is and kept
+ * out of the zero fraction, which still catches partial blanks. em is (z, y, x) with
+ * PATCH_XY x PATCH_XY sections. Returns null when the site is dropped.
+ */
+export function checkBlankSections(
+  em: Uint8Array,
+  nz = PATCH_Z,
+  keep = 1,
+  blank = 0.5,
+): { blankSections: number; zerosRest: number; voxelsRest: number } | null {
+  const per = em.length / nz;
+  const centre = Math.floor(nz / 2);
+  let blankSections = 0;
+  let zerosRest = 0;
+  for (let z = 0; z < nz; ++z) {
+    let zeros = 0;
+    for (let k = z * per, e = k + per; k < e; ++k) if (em[k] === 0) zeros++;
+    if (zeros > blank * per) {
+      if (Math.abs(z - centre) <= keep) return null;
+      ++blankSections;
+    } else {
+      zerosRest += zeros;
+    }
+  }
+  if (blankSections === nz) return null;
+  return { blankSections, zerosRest, voxelsRest: (nz - blankSections) * per };
 }
 
 /** A patch's em_zero_frac, as the result reports it (4 decimals). */

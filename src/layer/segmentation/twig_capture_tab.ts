@@ -54,6 +54,19 @@
  */
 
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
+import type { Lineage } from "#src/layer/segmentation/twig_capture_branches.js";
+import {
+  branchIds,
+  branchKey,
+  buildLineage,
+  descendantsOf,
+  foldBranches,
+  groupBranches,
+  isDeeperRow,
+  isLevelOne,
+  rejectedAncestor,
+  wholeBranches,
+} from "#src/layer/segmentation/twig_capture_branches.js";
 import type {
   DecisionRow,
   DecisionTarget,
@@ -66,6 +79,29 @@ import {
   foldDecision,
   isNotAMerge,
 } from "#src/layer/segmentation/twig_capture_decisions.js";
+import type { RowChoice } from "#src/layer/segmentation/twig_capture_flow.js";
+import {
+  isActionable,
+  Linger,
+  nextRow,
+  shouldAdvance,
+} from "#src/layer/segmentation/twig_capture_flow.js";
+import type {
+  HotkeyAction,
+  HotkeyMap,
+} from "#src/layer/segmentation/twig_capture_hotkeys.js";
+import {
+  actionFor,
+  assignHotkey,
+  DEFAULT_HOTKEYS,
+  HOTKEY_ACTIONS,
+  hotkeyProblem,
+  isTypingTarget,
+  keyLabel,
+  readHotkeys,
+  strokeOf,
+  writeHotkeys,
+} from "#src/layer/segmentation/twig_capture_hotkeys.js";
 import type {
   NeuronField,
   NeuronFilters,
@@ -90,13 +126,30 @@ import {
   proofreadTables,
   proofreadText,
 } from "#src/layer/segmentation/twig_capture_proofread.js";
-import type { CandidateTable } from "#src/layer/segmentation/twig_capture_table.js";
+import type {
+  CandidateTable,
+  Range,
+  RangeKey,
+} from "#src/layer/segmentation/twig_capture_table.js";
 import {
   CANDIDATE_TABLE_FILE,
   fetchCandidateTable,
-  passesProb,
+  emptyRanges,
+  passesRange,
+  RANGE_KEYS,
+  rangeValue,
 } from "#src/layer/segmentation/twig_capture_table.js";
-import { releaseFocusAfterUse } from "#src/layer/segmentation/twig_focus.js";
+import {
+  MERGE_RESULT_FILE_PATTERN,
+  fetchCatalogIndex,
+  readStoredCatalogUrl as readStoredUrl,
+  scrubNonFinite,
+  storeCatalogUrl as storeUrl,
+} from "#src/layer/segmentation/twig_catalog.js";
+import {
+  guardEnterAfterRelease,
+  releaseFocusAfterUse,
+} from "#src/layer/segmentation/twig_focus.js";
 import type { TwigDataset } from "#src/layer/segmentation/twig_inference/datasets.js";
 import {
   LARGE_MERGE_L2,
@@ -104,6 +157,11 @@ import {
 } from "#src/layer/segmentation/twig_inference/datasets.js";
 import type { GraphAccess } from "#src/layer/segmentation/twig_inference/pipeline.js";
 import { pointInRoot } from "#src/layer/segmentation/twig_inference/pipeline.js";
+import {
+  caveServer,
+  nmToPosition,
+  sourceUrls,
+} from "#src/layer/segmentation/twig_layer.js";
 import {
   LOCAL_RESULT_PREFIX,
   type LocalResultJson,
@@ -139,9 +197,15 @@ export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
  *                runs, and a followed-forward root means the file may be
  *                named after a successor. This is what makes the tab
  *                non-empty.
- *   probOp       ">=" (default) or "<=": which side of minProb is shown.
- *                "<=" is for low-probability fragments that carry many
- *                synapses, which a reviewer may still want to look at.
+ *   maxProb      upper bound on p; with minProb a range. Links made before
+ *                2026-12-09 may carry probOp "<=" instead, read as 0..minProb.
+ *   l2Min, l2Max, synMin, synMax, sitesMin, sitesMax, contactMin,
+ *   contactMax, emMin, emMax
+ *                ranges on the candidate's L2 node count, its synapses
+ *                (cand_synapses_total), the places it touches the neuron
+ *                (contact_sites_found), its contact size (contact_voxels)
+ *                and its mean EM brightness; absent
+ *                means no bound. Older links' l2/l2Op and syn/synOp are read.
  *   minProb, mito, gap, review, sortKey
  *                five scalars that decide WHICH rows are shown and in what
  *                order. Share "the top one by orphan synapses" without the
@@ -167,14 +231,20 @@ export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
  * The candidate list and the catalog are also absent: both are refetched,
  * and embedding them would bloat every link and go stale.
  */
+function copyRanges(r: Record<RangeKey, Range>): Record<RangeKey, Range> {
+  const out = emptyRanges();
+  for (const k of RANGE_KEYS) out[k] = [r[k][0], r[k][1]];
+  return out;
+}
+
 export class TwigCaptureState {
   changed = new NullarySignal();
   catalogUrl = "";
   file = "";
   candidate = "";
   minProb = 0.75;
-  /** ">=" | "<=": keep candidates at or above minProb, or at or below it. */
-  probOp: ">=" | "<=" = ">=";
+  /** Upper bound on p; null = none. */
+  maxProb: number | null = null;
   /** "any" | "hide" | "only" -- replaced the hideMito/mitoOnly pair. */
   mito = "any";
   /** "any" | "hide" | "only": rows found only through --contact_gap. */
@@ -186,6 +256,8 @@ export class TwigCaptureState {
    */
   review = "none";
   sortKey = "prob";
+  /** Min-max ranges on candidate fields; null = no bound on that side. */
+  ranges: Record<RangeKey, Range> = emptyRanges();
   /** SeaTable neuron filters: field -> value; absent means any. */
   neuron: NeuronFilters = {};
 
@@ -198,11 +270,16 @@ export class TwigCaptureState {
     if (this.file) x.file = this.file;
     if (this.candidate) x.candidate = this.candidate;
     if (this.minProb !== 0.75) x.minProb = this.minProb;
-    if (this.probOp !== ">=") x.probOp = this.probOp;
+    if (this.maxProb !== null) x.maxProb = this.maxProb;
     if (this.mito !== "any") x.mito = this.mito;
     if (this.gap !== "any") x.gap = this.gap;
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "prob") x.sortKey = this.sortKey;
+    for (const k of RANGE_KEYS) {
+      const [lo, hi] = this.ranges[k];
+      if (lo !== null) x[`${k}Min`] = lo;
+      if (hi !== null) x[`${k}Max`] = hi;
+    }
     if (hasNeuronFilters(this.neuron)) {
       const n: { [k: string]: string } = {};
       for (const f of NEURON_FIELDS) if (this.neuron[f]) n[f] = this.neuron[f]!;
@@ -223,9 +300,15 @@ export class TwigCaptureState {
     if (typeof o.catalogUrl === "string") this.catalogUrl = o.catalogUrl;
     if (typeof o.file === "string") this.file = o.file;
     if (typeof o.candidate === "string") this.candidate = o.candidate;
-    if (typeof o.minProb === "number" && Number.isFinite(o.minProb))
-      this.minProb = o.minProb;
-    this.probOp = o.probOp === "<=" ? "<=" : ">=";
+    const num = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) ? v : null;
+    if (num(o.minProb) !== null) this.minProb = o.minProb;
+    this.maxProb = num(o.maxProb);
+    // Links made before 2026-12-09: probOp "<=" meant p at or below minProb.
+    if (o.probOp === "<=") {
+      this.maxProb = this.minProb;
+      this.minProb = 0;
+    }
     // Links made before 2026-10-06 carry the hideMito/mitoOnly booleans, and
     // those links are already pasted into chats and tickets. Read them, then
     // let the new key win if both somehow appear.
@@ -247,6 +330,17 @@ export class TwigCaptureState {
       : "none";
     if (["prob", "size", "contact", "synapses"].includes(o.sortKey))
       this.sortKey = o.sortKey;
+    this.ranges = emptyRanges();
+    for (const k of RANGE_KEYS) {
+      this.ranges[k] = [num(o[`${k}Min`]), num(o[`${k}Max`])];
+    }
+    // Links made on 2026-12-09 before ranges: one bound and its side.
+    for (const k of ["l2", "syn"] as const) {
+      const v = num(o[k]);
+      if (v === null) continue;
+      if (o[`${k}Op`] === ">=") this.ranges[k][0] = v;
+      else this.ranges[k][1] = v;
+    }
     // Only known fields with string values; anything else is dropped.
     const neuron: NeuronFilters = {};
     if (o.neuron !== null && typeof o.neuron === "object") {
@@ -273,18 +367,11 @@ export class TwigCaptureState {
  * neuron-first), "seed" (the orphan being grown, orphan-first), "via" (a
  * chain intermediate) and "candidate".
  *
- *   split_needed:neuron  Neuron-first, the cell under review is already a
- *                        proofread cell. It is not what a reviewer is being
- *                        asked to call broken -- the twig is what carries a
- *                        false merge -- and a "Split needed" button beside
- *                        the neuron invited a verdict about the wrong
- *                        object. Kept for seed and via, where the cell
- *                        genuinely may need splitting; the CANDIDATE's is
- *                        not here but promoted to the main verdict row.
+ * Empty since 2026-12-07: the user asked for New neuron and Split needed on
+ * both sides of every pair, the neuron under review included (it can carry
+ * a false merge too). It hid split_needed:neuron before.
  */
-const HIDDEN_SIDED_BUTTONS: ReadonlySet<string> = new Set<string>([
-  "split_needed:neuron",
-]);
+const HIDDEN_SIDED_BUTTONS: ReadonlySet<string> = new Set<string>([]);
 
 /**
  * Draw the per-candidate synapse line ("syn  orphan total 7  .  wide T 3/1
@@ -354,6 +441,8 @@ interface TwigCandidate {
   em_zero_frac?: number | null;
   enclosure?: number | null;
   cand_em_mean?: number | null;
+  /** Places the candidate touches the neuron. */
+  contact_sites_found?: number | null;
   likely_mito?: boolean;
   /** Found only through the runner's --contact_gap (no 32 nm contact). */
   gap_contact?: boolean;
@@ -610,9 +699,8 @@ function combineResults(results: TwigResult[]): TwigResult {
 
 function parseResult(name: string, text: string): TwigResult {
   // run_twigcapture writes NaN for the unused branch, which JSON.parse rejects.
-  // Only replace bare NaN tokens in value position, never inside a string.
-  const cleaned = text.replace(/:\s*NaN\s*([,}])/g, ": null$1");
-  return parseResultObject(name, JSON.parse(cleaned));
+  // Only bare tokens are replaced, never anything inside a string.
+  return parseResultObject(name, JSON.parse(scrubNonFinite(text)));
 }
 
 /**
@@ -626,11 +714,10 @@ function parseResultObject(name: string, obj: any): TwigResult {
   }
   // Orphan-first files (run_twigcapture_v2_orph.py) name their root seed_id.
   const rootId = String(obj.root_id ?? obj.seed_id ?? "unknown");
-  const candidates = (obj.candidates as TwigCandidate[]).map((c) => ({
-    ...c,
-    _file: name,
-    _root: rootId,
-  }));
+  // Level 1 only: deeper rows are reviewed in Twig Linkage.
+  const candidates = (obj.candidates as TwigCandidate[])
+    .map((c) => ({ ...c, _file: name, _root: rootId }))
+    .filter(isLevelOne);
   return {
     name,
     root_id: rootId,
@@ -708,83 +795,15 @@ const DEFAULT_CATALOG_URL =
  * the dataset's own catalog, then to the old shared key and default.
  */
 function readStoredCatalogUrl(dataset?: TwigDataset): string {
-  const fallback = dataset?.catalogUrl ?? DEFAULT_CATALOG_URL;
-  try {
-    if (dataset !== undefined) {
-      return (
-        localStorage.getItem(`${CATALOG_URL_KEY}:${dataset.key}`) ?? fallback
-      );
-    }
-    return localStorage.getItem(CATALOG_URL_KEY) ?? fallback;
-  } catch {
-    return fallback;
-  }
+  return readStoredUrl(
+    CATALOG_URL_KEY,
+    dataset?.key,
+    dataset?.catalogUrl ?? DEFAULT_CATALOG_URL,
+  );
 }
 
 function storeCatalogUrl(url: string, dataset?: TwigDataset) {
-  const key =
-    dataset !== undefined
-      ? `${CATALOG_URL_KEY}:${dataset.key}`
-      : CATALOG_URL_KEY;
-  try {
-    if (url) localStorage.setItem(key, url);
-    else localStorage.removeItem(key);
-  } catch {
-    // no persistence available; the tab still works for this session
-  }
-}
-
-/**
- * Catalog entries recovered from a plain directory listing.
- *
- * Parses the HTML an autoindex serves, taking each link's HREF and never its
- * text: nginx truncates the displayed filename to ~50 characters and appends
- * "..&gt;", so the text of a link to
- * a long result filename reads "648518347555941346_2026093...>" with the
- * extension cut off. The href is always complete.
- *
- * Root id and timestamp come from the filename, which run_twigcapture.py
- * builds as <root>_<YYYYmmdd>_<HHMMSS>.json. Anything not matching that
- * shape is ignored rather than guessed at, which is also what keeps
- * index.json out of the list.
- *
- * candidate_count is left undefined: a listing cannot know it without
- * downloading every file, and the row renders "? cands" rather than a lie.
- * Sorted newest-first within a root, matching what make_results_index.py
- * guarantees, because openFromCatalog() takes the first hit for a root.
- */
-async function fetchDirectoryListing(base: string): Promise<CatalogEntry[]> {
-  const response = await fetch(base);
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const html = await response.text();
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const entries: CatalogEntry[] = [];
-  const seen = new Set<string>();
-  for (const a of Array.from(doc.querySelectorAll("a[href]"))) {
-    const href = a.getAttribute("href") ?? "";
-    // Take the last path component: Apache emits absolute hrefs, nginx
-    // relative ones, and a query string is used for column sorting.
-    const file = decodeURIComponent(href.split("?")[0].split("/").pop() ?? "");
-    // <root>_<YYYYmmdd>_<HHMMSS>.json as run_twigcapture.py writes it, plus
-    // the amp_results_ prefix it used before 2026-09-30, because directories
-    // written under the old name are still served.
-    const m = /^(?:amp_results_)?(\d+)_(\d{8})_(\d{6})\.json$/.exec(file);
-    if (m === null || seen.has(file)) continue;
-    seen.add(file);
-    entries.push({
-      file,
-      root_id: m[1],
-      timestamp:
-        `${m[2].slice(0, 4)}-${m[2].slice(4, 6)}-${m[2].slice(6, 8)}` +
-        `T${m[3].slice(0, 2)}:${m[3].slice(2, 4)}:${m[3].slice(4, 6)}`,
-    });
-  }
-  entries.sort((a, b) =>
-    a.root_id === b.root_id
-      ? (b.timestamp ?? "").localeCompare(a.timestamp ?? "")
-      : a.root_id.localeCompare(b.root_id),
-  );
-  return entries;
+  storeUrl(CATALOG_URL_KEY, dataset?.key, url);
 }
 
 /**
@@ -827,7 +846,6 @@ export class TwigCaptureTab extends Tab {
   private catalogUrl = "";
   private mitoSelect: HTMLSelectElement | undefined;
   private gapSelect: HTMLSelectElement | undefined;
-  private probOpSelect: HTMLSelectElement | undefined;
   private reviewSelect: HTMLSelectElement | undefined;
   private mergeAllButton = document.createElement("button");
   /** candidate id -> outcome, so a row is not offered twice. */
@@ -945,6 +963,13 @@ export class TwigCaptureTab extends Tab {
          * opened together from the Twig Selector) is staged.
          */
         neurons: Map<string, bigint>;
+        /**
+         * Built a row at a time with each row's Stage button, in the
+         * one-neuron view, rather than frozen by Stage all. The filtered
+         * list stays on screen and the view keeps showing one pair at a
+         * time; Merge staged and every rule above are the same.
+         */
+        picked?: boolean;
       }
     | undefined;
   /** A Merge staged run in progress. */
@@ -976,8 +1001,31 @@ export class TwigCaptureTab extends Tab {
   private checking: { done: number; total: number } | undefined;
   /** Whether the shared link's row has already been scrolled to. */
   private scrolledToShared = false;
-  /** Go to the next suggestion as soon as Merge is pressed (per browser). */
+  /**
+   * Go to the next suggestion as soon as any choice is made on a row (per
+   * browser). Named for Merge, which was the only choice that did this.
+   */
   private nextAfterMerge = readNextAfterMerge();
+  /**
+   * Scroll the row being looked at to the middle of the list on the next
+   * render (a shared link), or only as far as needed to show it (moving on
+   * after a choice: the next row is usually on screen already, and
+   * re-centring would move the list under the pointer).
+   */
+  private scrollBlock: ScrollLogicalPosition = "center";
+  /** Rows just judged, kept listed for a while (twig_capture_flow.ts). */
+  private linger = new Linger();
+  /** Bumped when a lingering row leaves; part of the filter cache key. */
+  private lingerVersion = 0;
+  private lingerTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Keys per choice (twig_capture_hotkeys.ts), per browser. */
+  private hotkeys: HotkeyMap = readHotkeys();
+  /** The selected row's controls, by the hotkey that presses them. */
+  private hotkeyButtons = new Map<HotkeyAction, HTMLButtonElement>();
+  private keysButton = document.createElement("button");
+  private keysPanel = document.createElement("div");
+  /** The key editor is waiting for a key for this action. */
+  private capturing: HotkeyAction | undefined;
   /**
    * Operation id per candidate, and which way round it currently stands.
    *
@@ -987,18 +1035,19 @@ export class TwigCaptureTab extends Tab {
    * not a buffer of reversible state.
    */
   private history = new Map<string, { operationId: string; undone: boolean }>();
-  private showChainButton = document.createElement("button");
   private summary = document.createElement("div");
   private listEl = document.createElement("div");
   private countEl = document.createElement("div");
 
   // filters
   private minProb = 0.75;
-  private probOp: ">=" | "<=" = ">=";
+  private maxProb: number | null = null;
   private mito = "any";
   private gap = "any";
   private review = "none";
   private sortKey: "prob" | "size" | "contact" | "synapses" = "prob";
+  private ranges: Record<RangeKey, Range> = emptyRanges();
+  private boundControls: (() => void)[] = [];
 
   /**
    * Copy the tab's shareable fields onto the layer, so a link carries them.
@@ -1012,11 +1061,12 @@ export class TwigCaptureTab extends Tab {
     t.catalogUrl = this.catalogUrl;
     t.file = this.active?.name ?? "";
     t.minProb = this.minProb;
-    t.probOp = this.probOp;
+    t.maxProb = this.maxProb;
     t.mito = this.mito;
     t.gap = this.gap;
     t.review = this.review;
     t.sortKey = this.sortKey;
+    t.ranges = copyRanges(this.ranges);
     t.neuron = { ...this.neuronFilters };
     t.changed.dispatch();
   }
@@ -1027,11 +1077,12 @@ export class TwigCaptureTab extends Tab {
     // the shared link's values rather than snapping to them afterwards.
     const saved = layer.twigCapture;
     this.minProb = saved.minProb;
-    this.probOp = saved.probOp;
+    this.maxProb = saved.maxProb;
     this.mito = saved.mito;
     this.gap = saved.gap;
     this.review = saved.review;
     this.sortKey = saved.sortKey as typeof this.sortKey;
+    this.ranges = copyRanges(saved.ranges);
     this.neuronFilters = { ...saved.neuron };
     const { element } = this;
     element.classList.add("neuroglancer-twig-capture-tab");
@@ -1080,32 +1131,6 @@ export class TwigCaptureTab extends Tab {
     // button is "Stop". Across neurons only from a combined list (several
     // neurons opened together from the Twig Selector), and then neuron by
     // neuron, each against its own root.
-    // Orphan-first only: shown by render() when the active file is a chain.
-    this.showChainButton.classList.add("neuroglancer-twig-capture-merge");
-    this.showChainButton.textContent = "Show chain";
-    this.showChainButton.style.display = "none";
-    this.showChainButton.title =
-      "Show the seed and every accepted hop of the chain together.";
-    this.showChainButton.addEventListener("click", () => {
-      const result = this.active;
-      if (result === undefined) return;
-      const ids: bigint[] = [];
-      const seen = new Set<string>();
-      for (const x of [
-        result.seed_id,
-        ...result.candidates.map((c) => c.target_segment_id),
-      ]) {
-        if (!x || seen.has(x)) continue;
-        seen.add(x);
-        try {
-          ids.push(BigInt(x));
-        } catch {
-          // A malformed id in one row must not take the whole chain down.
-        }
-      }
-      if (ids.length) void this.showSegments(ids);
-    });
-    countRow.appendChild(this.showChainButton);
     this.mergeAllButton.classList.add("neuroglancer-twig-capture-merge");
     this.mergeAllButton.textContent = "Stage all";
     this.mergeAllButton.addEventListener("click", () => {
@@ -1130,8 +1155,10 @@ export class TwigCaptureTab extends Tab {
     const nextLabel = document.createElement("label");
     nextLabel.classList.add("neuroglancer-twig-capture-next-option");
     nextLabel.title =
-      "After Merge, go straight to the next suggestion while the merge runs " +
-      "in the background. A failed merge stays in the list, marked Retry.";
+      "After any choice on a row (Merge, Not a merge, Unsure, New neuron, " +
+      "Split needed, Stage), go straight to the next suggestion while it is " +
+      "saved in the background. A failed merge stays in the list, marked " +
+      "Retry. Remembered in this browser.";
     const nextBox = document.createElement("input");
     nextBox.type = "checkbox";
     nextBox.checked = this.nextAfterMerge;
@@ -1143,9 +1170,42 @@ export class TwigCaptureTab extends Tab {
         // kept for this page only
       }
     });
-    nextLabel.append(nextBox, " next after merge");
+    nextLabel.append(nextBox, " auto next");
     countRow.appendChild(nextLabel);
+    this.keysButton.classList.add("neuroglancer-twig-capture-merge");
+    this.keysButton.textContent = "Keys";
+    this.keysButton.title =
+      "Keyboard keys for the choices on the selected row. Click a key to " +
+      "change it. Remembered in this browser.";
+    this.keysButton.addEventListener("click", () => {
+      const open = this.keysPanel.style.display === "none";
+      this.keysPanel.style.display = open ? "" : "none";
+      this.keysButton.classList.toggle(
+        "neuroglancer-twig-capture-overflow-open",
+        open,
+      );
+      this.capturing = undefined;
+      if (open) this.renderKeysPanel();
+    });
+    countRow.appendChild(this.keysButton);
     element.appendChild(countRow);
+    this.keysPanel.classList.add("neuroglancer-twig-capture-keys");
+    this.keysPanel.style.display = "none";
+    element.appendChild(this.keysPanel);
+    // Hotkeys. On window rather than on this pane: after clicking a row the
+    // keyboard is with the viewer, and the keys must still work there. The
+    // bubble phase, so Neuroglancer's own bindings see every key first; a
+    // key they use is refused in the editor, so the two never compete.
+    const onKey = (event: KeyboardEvent) => this.onHotkey(event);
+    window.addEventListener("keydown", onKey);
+    this.registerDisposer(() => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", this.onCaptureKey, true);
+      if (this.lingerTimer !== undefined) clearTimeout(this.lingerTimer);
+    });
+    // A lingering row whose time is up waits while the pointer is over the
+    // list, so nothing moves under it; it leaves once the pointer goes.
+    this.listEl.addEventListener("mouseleave", () => this.expireLinger());
     this.listEl.classList.add("neuroglancer-twig-capture-list");
     element.appendChild(this.listEl);
 
@@ -1286,6 +1346,9 @@ export class TwigCaptureTab extends Tab {
       if (value && this.catalog.some((e) => e.root_id === value)) {
         open();
         this.rootInput.blur();
+        // The viewer has the keyboard again, and there Enter submits an
+        // open graph tool: an Enter meant for this box must not reach it.
+        guardEnterAfterRelease();
       }
       // Emptying the box is "no root id selected": every neuron.
       else if (value === "" && this.active !== undefined) this.showAll();
@@ -1318,25 +1381,15 @@ export class TwigCaptureTab extends Tab {
     const base = url.endsWith("/") ? url : url + "/";
     this.catalogStatus.textContent = "loading\u2026";
     try {
-      let index: any;
-      try {
-        const response = await fetch(
-          base + "index.json",
-          force ? { cache: "reload" } : {},
-        );
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        index = await response.json();
-      } catch {
-        // No manifest. A plain nginx/Apache autoindex of the directory is
-        // enough to work from, so fall back to that rather than refusing:
-        // it means a directory is usable the moment it is served, before
-        // make_results_index.py has ever run over it. The manifest is still
-        // preferred where it exists, because it carries candidate counts and
-        // review sizes that a file listing cannot.
-        index = { results: await fetchDirectoryListing(base) };
-      }
-      const results = Array.isArray(index?.results) ? index.results : [];
-      this.catalog = results as CatalogEntry[];
+      // index.json, or with no manifest the directory's own listing: a
+      // directory is usable the moment it is served, before
+      // make_results_index.py has ever run over it (twig_catalog.ts).
+      const index = await fetchCatalogIndex(
+        base,
+        force,
+        MERGE_RESULT_FILE_PATTERN,
+      );
+      this.catalog = index.results as CatalogEntry[];
       this.rootInput.disabled = this.catalog.length === 0;
       this.allButton.disabled = this.catalog.length === 0;
       // A different catalog, or a forced reload: the table is stale.
@@ -1347,7 +1400,7 @@ export class TwigCaptureTab extends Tab {
       }
       void this.loadNeuronMeta(base, force);
       this.catalogStatus.textContent = `${this.catalog.length} file(s)`;
-      this.catalogStatus.title = index?.generated
+      this.catalogStatus.title = index.generated
         ? `index generated ${index.generated}`
         : "";
       // A shared link names a FILE. Open it once, here, rather than when the
@@ -1635,7 +1688,7 @@ export class TwigCaptureTab extends Tab {
     try {
       const table = await fetchCandidateTable(base, force);
       if (this.tableFor !== base) return; // catalog switched meanwhile
-      this.table = table;
+      this.table = table && { ...table, rows: table.rows.filter(isLevelOne) };
       this.tableState = table === undefined ? "missing" : "ready";
     } catch (e) {
       if (this.tableFor !== base) return;
@@ -1822,73 +1875,82 @@ export class TwigCaptureTab extends Tab {
     const row = document.createElement("div");
     row.classList.add("neuroglancer-twig-capture-filters");
 
-    const addNumber = (
+    // Each filter is a range, min then max; an empty box is no bound on
+    // that side. p's min box empty means 0.
+    const addRange = (
       label: string,
-      value: number,
-      step: number,
-      min: number,
-      max: number,
-      onChange: (v: number) => void,
       title: string,
+      step: number,
+      get: () => Range,
+      set: (r: Range) => void,
     ) => {
       const wrap = document.createElement("label");
       wrap.textContent = label;
       wrap.title = title;
-      const input = document.createElement("input");
-      input.type = "number";
-      input.value = String(value);
-      input.step = String(step);
-      input.min = String(min);
-      input.max = String(max);
-      input.addEventListener("change", () => {
-        onChange(Number(input.value));
+      const box = (side: string) => {
+        const input = document.createElement("input");
+        input.type = "number";
+        input.min = "0";
+        input.step = String(step);
+        input.placeholder = side;
+        input.classList.add("neuroglancer-twig-capture-bound");
+        return input;
+      };
+      const lo = box("min");
+      const hi = box("max");
+      const dash = document.createElement("span");
+      dash.textContent = "–";
+      const sync = () => {
+        const [a, b] = get();
+        lo.value = a === null ? "" : String(a);
+        hi.value = b === null ? "" : String(b);
+      };
+      sync();
+      const read = (input: HTMLInputElement) => {
+        if (input.value.trim() === "") return null;
+        const v = Number(input.value);
+        return Number.isFinite(v) ? v : null;
+      };
+      const apply = () => {
+        set([read(lo), read(hi)]);
+        this.publish();
         this.render();
-      });
-      wrap.appendChild(input);
+      };
+      lo.addEventListener("change", apply);
+      hi.addEventListener("change", apply);
+      wrap.append(lo, dash, hi);
       row.appendChild(wrap);
+      this.boundControls.push(sync);
     };
-
-    // p, then a >= / <= choice, then the threshold. "<=" finds what the
-    // model doubts but that may still be worth a look -- typically a
-    // low-probability fragment carrying many synapses (sort by synapses).
-    {
-      const wrap = document.createElement("label");
-      wrap.textContent = "p";
-      wrap.title =
-        "Merge probability filter: keep candidates at or above (≥) or " +
-        "at or below (≤) the threshold.";
-      const op = document.createElement("select");
-      for (const [value, text] of [
-        [">=", "≥"],
-        ["<=", "≤"],
-      ]) {
-        const opt = document.createElement("option");
-        opt.value = value;
-        opt.textContent = text;
-        op.appendChild(opt);
-      }
-      op.value = this.probOp;
-      op.addEventListener("change", () => {
-        this.probOp = op.value === "<=" ? "<=" : ">=";
-        this.publish();
-        this.render();
-      });
-      this.probOpSelect = op;
-      wrap.appendChild(op);
-      row.appendChild(wrap);
-    }
-    addNumber(
-      "",
-      this.minProb,
+    addRange(
+      "p",
+      "Merge probability",
       0.05,
-      0,
-      1,
-      (v) => {
-        this.minProb = v;
-        this.publish();
+      () => [this.minProb, this.maxProb],
+      ([a, b]) => {
+        this.minProb = a ?? 0;
+        this.maxProb = b;
       },
-      "Merge probability threshold",
     );
+    const RANGE_LABELS: Record<RangeKey, [string, string, number]> = {
+      l2: ["L2", "Candidate size in L2 nodes", 1],
+      syn: ["syn", "Candidate synapses (orphan synapses, total)", 1],
+      sites: ["sites", "Places the candidate touches the neuron", 1],
+      contact: ["contact", "Contact size in voxels", 10],
+      em: ["EM", "Mean EM brightness of the candidate", 5],
+    };
+    for (const k of RANGE_KEYS) {
+      const [label, title, step] = RANGE_LABELS[k];
+      addRange(
+        label,
+        title,
+        step,
+        () => this.ranges[k],
+        (r) => {
+          this.ranges[k] = r;
+        },
+      );
+    }
     // Two facets, each a SELECT rather than checkboxes.
     //
     // hide-mito and mito-only were a pair of booleans that could both be
@@ -2133,18 +2195,7 @@ export class TwigCaptureTab extends Tab {
 
   /** nm -> voxels of the viewer's global coordinate space. */
   private nmToPosition(nm: readonly number[]): Float32Array | undefined {
-    const space = this.layer.manager.root.coordinateSpace.value;
-    const { rank, scales, units } = space;
-    if (!space.valid || rank < 3) return undefined;
-    const position = Float32Array.from(
-      this.layer.manager.root.globalPosition.value,
-    );
-    for (let i = 0; i < 3 && i < rank; ++i) {
-      // scales are in canonical units (metres for space); the JSON is in nm.
-      if (units[i] !== "m") return undefined;
-      position[i] = (nm[i] * 1e-9) / scales[i];
-    }
-    return position;
+    return nmToPosition(this.layer, nm);
   }
 
   private goTo(candidate: TwigCandidate) {
@@ -2180,7 +2231,7 @@ export class TwigCaptureTab extends Tab {
     // In a staged list the view already shows the whole proposal -- the
     // neuron and every ticked candidate -- and swapping it for this one pair
     // would also untick the rest. Just fly there.
-    if (this.activeStage() !== undefined) return;
+    if (this.frozenStage() !== undefined) return;
 
     // Show both sides of the proposed merge: the neuron under review and the
     // candidate.
@@ -2210,6 +2261,40 @@ export class TwigCaptureTab extends Tab {
     }
     // One-to-one view: the neuron / seed side lime, the suggestion magenta.
     // ids is seed-side first, candidate last, in both branches above.
+    void this.showSegments(
+      ids,
+      ids.map((_, i) => (i === ids.length - 1 ? "candidate" : "seed")),
+    );
+    // An All-list row from a table without chain columns: the branch is in
+    // the seed's own file.
+    if (
+      candidate._lite &&
+      candidate.parent_root === undefined &&
+      (candidate._file ?? "").startsWith("orph_")
+    ) {
+      void this.showBranchFromFile(candidate);
+    }
+  }
+
+  /** Show a row's whole branch, read from its result file. */
+  private async showBranchFromFile(row: TwigCandidate) {
+    const ref = await this.ensureFull(row);
+    const full = ref?.candidate;
+    if (full === undefined || !isDeeperRow(full)) return;
+    // Still the row being looked at?
+    if (this.layer.twigCapture.candidate !== row.target_segment_id) return;
+    if (this.frozenStage() !== undefined) return;
+    const lineage = buildLineage(ref!.result.candidates);
+    let ids: bigint[];
+    try {
+      ids = branchIds(
+        full,
+        lineage.parents.get(full._file ?? ""),
+        full._root,
+      ).map((x) => BigInt(x));
+    } catch {
+      return;
+    }
     void this.showSegments(
       ids,
       ids.map((_, i) => (i === ids.length - 1 ? "candidate" : "seed")),
@@ -2309,7 +2394,7 @@ export class TwigCaptureTab extends Tab {
   private renderFilters() {
     if (this.mitoSelect !== undefined) this.mitoSelect.value = this.mito;
     if (this.gapSelect !== undefined) this.gapSelect.value = this.gap;
-    if (this.probOpSelect !== undefined) this.probOpSelect.value = this.probOp;
+    for (const sync of this.boundControls) sync();
     if (this.reviewSelect !== undefined) {
       // With no decisions to filter on the filter is skipped (see
       // filterAndSort), so show "any" rather than a "not reviewed" that is
@@ -2553,17 +2638,12 @@ export class TwigCaptureTab extends Tab {
    * and a wrong server would write decisions into someone else's project.
    */
   private caveServer(): string | undefined {
-    for (const ds of this.layer.dataSources) {
-      const url = ds.spec?.url ?? "";
-      const m = /https?:\/\/[^/\s]+/.exec(url);
-      if (m !== null) return m[0];
-    }
-    return undefined;
+    return caveServer(this.layer);
   }
 
   /** Every data source URL on this layer. */
   private sourceUrls(): string[] {
-    return this.layer.dataSources.map((ds) => ds.spec?.url ?? "");
+    return sourceUrls(this.layer);
   }
 
   /**
@@ -2920,6 +3000,9 @@ export class TwigCaptureTab extends Tab {
       }
       this.allDecisions.set(cid, foldDecision(this.allDecisions.get(cid), row));
       this.allDecisionsVersion++;
+      // Still listed for a while, showing the verdict, so it can be seen
+      // and changed before a "not reviewed" filter drops it.
+      this.lingerRow(key);
       return true;
     } catch (e) {
       StatusMessage.showTemporaryMessage(
@@ -2943,23 +3026,201 @@ export class TwigCaptureTab extends Tab {
    * list, where the view shows the whole proposal.
    */
   private advanceFrom(candidate: TwigCandidate) {
-    if (this.activeStage() !== undefined || this.batch !== undefined) return;
+    if (this.frozenStage() !== undefined || this.batch !== undefined) return;
     const rows = this.filtered().slice(0, this.allShown);
     const at = rows.findIndex((r) => rowKey(r) === rowKey(candidate));
-    if (at < 0) return;
-    const busy = (r: TwigCandidate) => {
-      const st = this.mergeStatus.get(rowKey(r));
-      return st === "queued" || st === "merging" || this.isJoined(r);
-    };
-    const next =
-      rows.slice(at + 1).find((r) => !busy(r)) ??
-      rows.slice(0, at).find((r) => !busy(r));
+    // Rows already dealt with: joined or on their way, being saved, just
+    // judged (still listed for a while), or staged.
+    const stage = this.activeStage();
+    const next = nextRow(rows, at, (r) => {
+      const key = rowKey(r);
+      return (
+        this.isJoined(r) ||
+        this.deciding.has(key) ||
+        this.linger.has(key) ||
+        (stage?.selected.has(key) ?? false)
+      );
+    });
     if (next === undefined) return;
     this.goTo(next);
     // goTo assumes its row was clicked and so is on screen; this one may
-    // not be, so let render scroll to it once.
+    // not be, so let render bring it into sight -- only as far as needed,
+    // so a row already on screen does not move.
     this.scrolledToShared = false;
+    this.scrollBlock = "nearest";
     this.render();
+  }
+
+  /** After a choice on a row: move on, if the option says so. */
+  private afterChoice(candidate: TwigCandidate, choice: RowChoice) {
+    if (
+      shouldAdvance(choice, {
+        enabled: this.nextAfterMerge,
+        frozenStage: this.frozenStage() !== undefined,
+        batchRunning: this.batch !== undefined,
+      })
+    ) {
+      this.advanceFrom(candidate);
+    }
+  }
+
+  // ---- lingering rows -------------------------------------------------------
+
+  /** Keep a just-judged row listed for LINGER_MS (twig_capture_flow.ts). */
+  private lingerRow(key: string) {
+    this.linger.add(key, Date.now());
+    this.scheduleLinger();
+  }
+
+  private scheduleLinger() {
+    if (this.lingerTimer !== undefined) clearTimeout(this.lingerTimer);
+    this.lingerTimer = undefined;
+    const due = this.linger.nextDue();
+    if (due === undefined) return;
+    this.lingerTimer = setTimeout(
+      () => {
+        this.lingerTimer = undefined;
+        this.expireLinger();
+      },
+      Math.max(0, due - Date.now()) + 50,
+    );
+  }
+
+  /**
+   * Let rows whose time is up leave the list -- unless the pointer is over
+   * it: then they wait for it to leave (the list's mouseleave calls this
+   * again), so no row moves under the pointer.
+   */
+  private expireLinger() {
+    if (this.wasDisposed) return;
+    const due = this.linger.due(Date.now());
+    if (due.length > 0 && !this.listEl.matches(":hover")) {
+      this.linger.remove(due);
+      this.lingerVersion++;
+      this.render();
+    }
+    if (!this.listEl.matches(":hover")) this.scheduleLinger();
+  }
+
+  // ---- hotkeys --------------------------------------------------------------
+
+  /** A key bound to a choice presses that control on the selected row. */
+  private onHotkey(event: KeyboardEvent) {
+    if (this.capturing !== undefined || !this.visible) return;
+    if (event.repeat || event.defaultPrevented) return;
+    if (isTypingTarget(event.target as HTMLElement | null)) return;
+    const stroke = strokeOf(event);
+    if (stroke === undefined) return;
+    const action = actionFor(this.hotkeys, stroke);
+    if (action === undefined) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const button = this.hotkeyButtons.get(action);
+    // Not offered on this row, or not now (disabled): nothing happens, as
+    // for a click on a greyed-out button.
+    if (button === undefined || button.disabled) return;
+    button.click();
+  }
+
+  /** The key editor's capture of the next key, ahead of everything else. */
+  private onCaptureKey = (event: KeyboardEvent) => {
+    const action = this.capturing;
+    if (action === undefined) return;
+    const stroke = strokeOf(event);
+    if (stroke === undefined) return; // a modifier on its own: keep waiting
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    window.removeEventListener("keydown", this.onCaptureKey, true);
+    this.capturing = undefined;
+    if (stroke === "escape") {
+      this.renderKeysPanel();
+      return;
+    }
+    if (stroke === "backspace" || stroke === "delete") {
+      this.setHotkeys(assignHotkey(this.hotkeys, action, ""));
+      return;
+    }
+    const problem = hotkeyProblem(stroke);
+    if (problem !== undefined) {
+      StatusMessage.showTemporaryMessage(
+        `Twig Capture: not set. ${problem}.`,
+        5000,
+      );
+      this.renderKeysPanel();
+      return;
+    }
+    this.setHotkeys(assignHotkey(this.hotkeys, action, stroke));
+  };
+
+  private setHotkeys(map: HotkeyMap) {
+    this.hotkeys = map;
+    writeHotkeys(map);
+    this.renderKeysPanel();
+    // The selected row's tooltips name its keys.
+    this.render();
+  }
+
+  /** The key editor: one line per choice, its key on a button. */
+  private renderKeysPanel() {
+    const panel = this.keysPanel;
+    removeChildren(panel);
+    for (const { action, label } of HOTKEY_ACTIONS) {
+      const line = document.createElement("div");
+      line.classList.add("neuroglancer-twig-capture-key");
+      const name = document.createElement("span");
+      name.textContent = label;
+      const key = document.createElement("button");
+      key.classList.add("neuroglancer-twig-capture-merge");
+      key.classList.add("neuroglancer-twig-capture-key-button");
+      const waiting = this.capturing === action;
+      key.textContent = waiting
+        ? "press a key"
+        : keyLabel(this.hotkeys[action]);
+      if (waiting) key.classList.add("neuroglancer-twig-capture-overflow-open");
+      key.title = waiting
+        ? "Press the new key. Esc keeps the old one; Backspace clears it."
+        : `Change the key for ${label}. Keys Neuroglancer uses are refused.`;
+      key.addEventListener("click", () => {
+        window.removeEventListener("keydown", this.onCaptureKey, true);
+        this.capturing = waiting ? undefined : action;
+        if (!waiting) {
+          window.addEventListener("keydown", this.onCaptureKey, true);
+        }
+        // The button keeps no focus: Space or Enter must not press it again.
+        key.blur();
+        this.renderKeysPanel();
+      });
+      line.append(name, key);
+      panel.appendChild(line);
+    }
+    const reset = document.createElement("button");
+    reset.classList.add("neuroglancer-twig-capture-merge");
+    reset.textContent = "Defaults";
+    reset.title = "Put every key back to its default.";
+    reset.addEventListener("click", () => {
+      window.removeEventListener("keydown", this.onCaptureKey, true);
+      this.capturing = undefined;
+      reset.blur();
+      this.setHotkeys({ ...DEFAULT_HOTKEYS });
+    });
+    panel.appendChild(reset);
+  }
+
+  /** Register a control of the selected row under its hotkey. */
+  private hotkeyButton(
+    candidate: TwigCandidate,
+    action: HotkeyAction,
+    button: HTMLButtonElement,
+  ) {
+    if (
+      this.layer.twigCapture.candidate !== candidate.target_segment_id ||
+      this.hotkeyButtons.has(action)
+    ) {
+      return;
+    }
+    this.hotkeyButtons.set(action, button);
+    const key = this.hotkeys[action];
+    if (key !== "") button.title += ` [${keyLabel(key)}]`;
   }
 
   /**
@@ -3176,17 +3437,45 @@ export class TwigCaptureTab extends Tab {
         : await this.neuronRootConsensus(result, candidate);
       // A level-2 row attaches to an earlier suggestion: until that is
       // merged its contact is on the suggestion, which is not a split.
-      const parent = candidate.via_root;
+      // Orphan-first likewise: a deeper row's contact is on its parent, and
+      // merging it before the parent joins the two and leaves the seed out.
+      // Refused outright when the seed's root cannot be established.
+      const deeper = isDeeperRow(candidate);
+      const parent =
+        candidate.via_root ?? (deeper ? candidate.parent_root : undefined);
+      const seedRoot =
+        !batch && deeper && neuron === undefined
+          ? await this.neuronRootToday(result)
+          : neuron?.root;
+      // A row below a rejected one is still a merge of its own: it joins
+      // the fragment it attaches to, which stays off the seed. Allowed when
+      // its contact is on that fragment as it is today.
+      let local = false;
       if (
         !batch &&
+        deeper &&
+        !candidate.via_root &&
+        seedRoot !== sinkRoot &&
+        this.blockedBy(row) !== undefined
+      ) {
+        const above = this.rowsOfSegment(row, candidate.parent_root!).find(
+          (p) => p.merge_source,
+        );
+        const aboveRoot =
+          above?.merge_source && graph!.getRoot
+            ? await graph!.getRoot(BigInt(above.merge_source.supervoxel_id))
+            : BigInt(candidate.parent_root!);
+        local = aboveRoot === sinkRoot;
+      }
+      if (
+        !local &&
+        !batch &&
         parent !== undefined &&
-        neuron !== undefined &&
-        neuron.root !== sinkRoot
+        (seedRoot !== undefined ? seedRoot !== sinkRoot : deeper)
       ) {
         StatusMessage.showTemporaryMessage(
           `Twig Capture: NOT merged. ${candidate.target_segment_id} attaches to ` +
-            `suggestion ${parent}, which is not merged into the neuron yet. ` +
-            "Merge that one first.",
+            `${parent}, which is not merged in yet. Merge that one first.`,
           8000,
         );
         this.mergeStatus.delete(key);
@@ -3196,7 +3485,7 @@ export class TwigCaptureTab extends Tab {
       // A combined list ("Open ticked together") shows its member neurons
       // as the one-neuron view does, not as the all-neurons table.
       const fromAll = !this.isShown(result);
-      if (neuron !== undefined && neuron.root !== sinkRoot) {
+      if (!local && neuron !== undefined && neuron.root !== sinkRoot) {
         const why =
           `This candidate's contact is on segment ${sinkRoot}, but ` +
           `${neuron.agree} of ${neuron.total} other contact points of neuron ` +
@@ -3427,7 +3716,7 @@ export class TwigCaptureTab extends Tab {
     const svs = [
       ...new Set(
         result.candidates
-          .filter((c) => !c.via_root && (c.hop ?? 1) <= 1)
+          .filter(isLevelOne)
           .map((c) => c.merge_sink?.supervoxel_id)
           .filter((sv): sv is string => !!sv && sv !== own),
       ),
@@ -3484,18 +3773,68 @@ export class TwigCaptureTab extends Tab {
    * What Stage all would take: the listed candidates of the open neuron that
    * can still be merged. Leaves out rows already joined, rows someone has
    * judged "no_merge", "new_neuron" or "split_needed", and rows without
-   * merge endpoints.
+   * merge endpoints. Orphan-first chains are taken as whole branches, parent
+   * first: a deeper row only when its parent is merged or taken too.
    */
   private stageable(): TwigCandidate[] {
     if (this.active === undefined) return [];
-    return this.filtered().filter(
-      (c) =>
-        !this.isJoined(c) &&
-        !isNotAMerge(this.decisionFor(c)?.tag) &&
-        this.decisionFor(c)?.tag !== "split_needed" &&
-        !!c.merge_sink &&
-        !!c.merge_source,
+    const rows = this.filtered().filter((c) => this.stageableRow(c));
+    return wholeBranches(rows, (c) => this.parentJoined(c));
+  }
+
+  /** One row Stage all would take, before the whole-branch rule. */
+  private stageableRow(c: TwigCandidate): boolean {
+    return (
+      !this.isJoined(c) &&
+      !isNotAMerge(this.decisionFor(c)?.tag) &&
+      this.decisionFor(c)?.tag !== "split_needed" &&
+      !!c.merge_sink &&
+      !!c.merge_source
     );
+  }
+
+  /** The staged list when it was frozen by Stage all (not built by Stage). */
+  private frozenStage() {
+    const stage = this.activeStage();
+    return stage?.picked ? undefined : stage;
+  }
+
+  /**
+   * A row's Stage button, in the one-neuron view: put the row in the staged
+   * list, or take it out again. The list is the same one Stage all builds,
+   * marked `picked`, so Merge staged merges it with the same checks. The
+   * row must be one Stage all would take; a deeper row needs its parent
+   * merged or staged first (parentPending), as for Merge. Returns whether
+   * the row is staged now.
+   */
+  private stageRow(c: TwigCandidate): boolean {
+    const result = this.active;
+    if (result === undefined || this.batch !== undefined) return false;
+    const key = rowKey(c);
+    let stage = this.activeStage();
+    if (stage?.selected.has(key)) {
+      this.toggleStaged(c, false);
+      return false;
+    }
+    if (stage !== undefined && !stage.picked) return false;
+    if (!this.stageableRow(c) || this.parentPending(c) !== undefined) {
+      return false;
+    }
+    if (stage === undefined) {
+      stage = {
+        file: result.name,
+        rows: [],
+        selected: new Set<string>(),
+        roots: new Map<string, bigint>(),
+        neurons: new Map<string, bigint>(),
+        picked: true,
+      };
+      this.stage = stage;
+    }
+    if (!stage.rows.some((r) => rowKey(r) === key)) stage.rows.push(c);
+    stage.selected.add(key);
+    this.render();
+    return true;
   }
 
   /** Staged, still ticked, and not merged yet. */
@@ -3666,7 +4005,7 @@ export class TwigCaptureTab extends Tab {
           "contains a false merge, to split later.",
         ],
       ];
-      if (role === "seed") {
+      {
         verdicts.unshift([
           "new_neuron",
           "New neuron",
@@ -3800,7 +4139,7 @@ export class TwigCaptureTab extends Tab {
 
   /** The staged row whose candidate is shown in the view as `root`. */
   private stagedKeyForRoot(root: bigint): string | undefined {
-    const stage = this.activeStage();
+    const stage = this.frozenStage();
     if (stage === undefined || isStagedNeuron(stage, root)) return undefined;
     for (const [key, r] of stage.roots) if (r === root) return key;
     return undefined;
@@ -3841,7 +4180,7 @@ export class TwigCaptureTab extends Tab {
     add: boolean,
   ) {
     if (this.ownSegmentEdits > 0 || this.batch !== undefined) return;
-    const stage = this.activeStage();
+    const stage = this.frozenStage();
     if (stage === undefined || stage.roots.size === 0) return;
     const ids =
       x === null ? null : new Set(typeof x === "bigint" ? [x] : Array.from(x));
@@ -3947,17 +4286,35 @@ export class TwigCaptureTab extends Tab {
   private toggleStaged(c: TwigCandidate, on: boolean) {
     const stage = this.activeStage();
     if (stage === undefined) return;
-    const key = rowKey(c);
-    if (on) stage.selected.add(key);
-    else stage.selected.delete(key);
-    const root = stage.roots.get(key);
-    if (
-      root !== undefined &&
-      !isStagedNeuron(stage, root) &&
-      !this.isJoined(c)
-    ) {
-      if (on) this.showSegment(root);
-      else this.hideSegment(root);
+    // Whole branches only: unticking a row unticks the rows beneath it, and
+    // ticking a row ticks the staged rows it hangs from.
+    const rows = on
+      ? [
+          c,
+          ...stage.rows.filter((r) => descendantsOf(r, stage.rows).includes(c)),
+        ]
+      : [c, ...descendantsOf(c, stage.rows)];
+    for (const r of rows) {
+      const key = rowKey(r);
+      if (on) stage.selected.add(key);
+      else stage.selected.delete(key);
+      const root = stage.roots.get(key);
+      if (
+        root !== undefined &&
+        !isStagedNeuron(stage, root) &&
+        !this.isJoined(r)
+      ) {
+        if (on) this.showSegment(root);
+        else this.hideSegment(root);
+      }
+    }
+    // A list built with Stage holds only what is staged: a row taken out
+    // leaves it, and an empty list is no list (Stage all is offered again).
+    if (stage.picked && !on && this.batch === undefined) {
+      stage.rows = stage.rows.filter((r) => stage.selected.has(rowKey(r)));
+      if (stage.rows.length === 0 && this.stage === stage) {
+        this.stage = undefined;
+      }
     }
     this.render();
   }
@@ -4149,6 +4506,15 @@ export class TwigCaptureTab extends Tab {
       }
     } finally {
       this.batch = undefined;
+      // A list built with Stage is done with once nothing in it is left to
+      // merge: back to the plain list, where its rows linger as merged.
+      if (
+        stage.picked &&
+        this.stage === stage &&
+        this.stagedPicks().length === 0
+      ) {
+        this.stage = undefined;
+      }
       this.render();
     }
     const bits = [`${tally.merged} merged`];
@@ -4185,7 +4551,7 @@ export class TwigCaptureTab extends Tab {
       for (const file of result.members) {
         const own = await this.resultForFile(file);
         const sink = own?.candidates.find(
-          (c) => c.merge_sink && !c.via_root && (c.hop ?? 1) <= 1,
+          (c) => c.merge_sink && isLevelOne(c),
         )?.merge_sink;
         const root = sink
           ? await graph.getRoot(BigInt(sink.supervoxel_id))
@@ -4240,7 +4606,7 @@ export class TwigCaptureTab extends Tab {
     const graph = this.graphene();
     if (graph?.getRoot === undefined) return undefined;
     const sink = result.candidates.find(
-      (c) => c.merge_sink && !c.via_root && (c.hop ?? 1) <= 1,
+      (c) => c.merge_sink && isLevelOne(c),
     )?.merge_sink;
     try {
       return await graph.getRoot(BigInt(sink?.supervoxel_id ?? result.root_id));
@@ -4306,8 +4672,9 @@ export class TwigCaptureTab extends Tab {
     // cached until a filter, the table or the decisions change.
     if (this.active === undefined && this.table !== undefined) {
       const filterKey = JSON.stringify([
-        this.probOp,
         this.minProb,
+        this.maxProb,
+        this.ranges,
         this.mito,
         this.gap,
         this.review,
@@ -4317,7 +4684,8 @@ export class TwigCaptureTab extends Tab {
       ]);
       const key =
         filterKey +
-        `|${this.decisionsAllowed() ? this.allDecisionsVersion : -1}`;
+        `|${this.decisionsAllowed() ? this.allDecisionsVersion : -1}` +
+        `.${this.lingerVersion}`;
       const cached = this.allFiltered;
       if (cached?.table === this.table && cached.key === key) {
         return cached.rows;
@@ -4336,15 +4704,15 @@ export class TwigCaptureTab extends Tab {
 
   private filterAndSort(source: TwigCandidate[]): TwigCandidate[] {
     const rows = source.filter((c) => {
-      if (!passesProb(c.prob_merge, this.probOp, this.minProb)) return false;
+      if (!isActionable(c)) return false;
+      if (!passesRange(c.prob_merge, this.minProb, this.maxProb)) return false;
       // Neuron filters pick neurons, so they apply to the all-neurons list
       // only; an opened neuron was chosen explicitly.
       if (c._lite && !this.neuronPasses(c._root ?? "")) return false;
-      // No L2-node filter. Cluster results are capped at
-      // max_candidate_l2_nodes (20); browser results are not, and their
-      // larger partners carry a "large merge" tag rather than being hidden.
-      // num_l2_nodes is shown on every row, and the changed-hands dialog
-      // still quotes it.
+      for (const k of RANGE_KEYS) {
+        const [lo, hi] = this.ranges[k];
+        if (!passesRange(rangeValue(c, k), lo, hi)) return false;
+      }
       const mito = c.likely_mito === true;
       if (this.mito === "hide" && mito) return false;
       if (this.mito === "only" && !mito) return false;
@@ -4355,7 +4723,13 @@ export class TwigCaptureTab extends Tab {
       // this layer: this.decisions is then empty by construction, and
       // filtering on it would hide every row while claiming they are all
       // unreviewed, which is a lie rather than an empty result.
-      if (this.review !== "any" && this.decisionsAllowed()) {
+      // A row judged a moment ago stays, whatever its verdict now is, until
+      // its time is up (lingerRow).
+      if (
+        this.review !== "any" &&
+        this.decisionsAllowed() &&
+        !this.linger.has(rowKey(c))
+      ) {
         const d = this.decisionFor(c);
         if (this.review === "none" && d !== undefined) return false;
         if (this.review === "done" && d === undefined) return false;
@@ -4368,7 +4742,8 @@ export class TwigCaptureTab extends Tab {
             "split_needed",
           ].includes(this.review) &&
           d?.tag !== this.review &&
-          !(this.review === "new_neuron" && (d?.newNeuron?.length ?? 0) > 0)
+          !(this.review === "new_neuron" && (d?.newNeuron?.length ?? 0) > 0) &&
+          !(this.review === "split_needed" && (d?.splitNeeded?.length ?? 0) > 0)
         ) {
           return false;
         }
@@ -4389,7 +4764,44 @@ export class TwigCaptureTab extends Tab {
       }
       return (b.contact_voxels ?? 0) - (a.contact_voxels ?? 0);
     });
-    return rows;
+    // Orphan-first chains: each deeper row directly under its parent row.
+    return groupBranches(rows);
+  }
+
+  /** Rows whose deeper rows are dropped down, by rowKey. */
+  private openBranches = new Set<string>();
+  /** How many rows hang under each row of the list last drawn. */
+  private rowsBelow = new Map<TwigCandidate, number>();
+
+  /**
+   * The list with each chain folded under its first row. A row's deeper rows
+   * show once it is opened or merged, and around the row being looked at.
+   */
+  private folded(rows: TwigCandidate[]): TwigCandidate[] {
+    const current = this.layer.twigCapture.candidate;
+    const around = new Set<TwigCandidate>();
+    if (current) {
+      for (const r of rows) {
+        if (r.target_segment_id !== current) continue;
+        const chain = new Set(this.chainIds(r));
+        for (const p of rows) {
+          if (
+            p !== r &&
+            p._file === r._file &&
+            chain.has(p.target_segment_id)
+          ) {
+            around.add(p);
+          }
+        }
+      }
+    }
+    const { shown, below } = foldBranches(
+      rows,
+      (c) =>
+        this.openBranches.has(rowKey(c)) || around.has(c) || this.isJoined(c),
+    );
+    this.rowsBelow = below;
+    return shown;
   }
 
   private render() {
@@ -4426,6 +4838,13 @@ export class TwigCaptureTab extends Tab {
       this.active?.name ?? (this.isAllMode() ? "\u0000all" : undefined);
     const sameFile =
       listName !== undefined && this.lastRenderedFile === listName;
+    // Rows linger in the list they were judged in, not in the next one.
+    if (!sameFile && this.linger.size > 0) {
+      this.linger.clear();
+      this.lingerVersion++;
+    }
+    // The selected row's controls, as this render draws them (makeRow).
+    this.hotkeyButtons.clear();
     const keptScrollTop = this.listEl.scrollTop;
     const restoreScroll = () => {
       // The browser clamps to the new scrollHeight, so a list that shrank
@@ -4523,10 +4942,9 @@ export class TwigCaptureTab extends Tab {
       rest.length ? `  ·  ${rest.join("  ·  ")}` : "",
     );
 
-    this.showChainButton.style.display =
-      result.mode === "orphan_first" ? "" : "none";
-
-    const stage = this.activeStage();
+    // Stage all freezes the list; a list built a row at a time with Stage
+    // leaves the filtered list on screen.
+    const stage = this.frozenStage();
     const rows = stage !== undefined ? stage.rows : this.filtered();
     this.stageRowEls.clear();
     if (stage !== undefined) {
@@ -4536,7 +4954,10 @@ export class TwigCaptureTab extends Tab {
         `${picks.length} of ${rows.length} staged to merge` +
         (syn ? `  ·  ${syn} syn` : "");
     } else {
-      this.countEl.textContent = `${rows.length} of ${result.candidates.length} candidates`;
+      const picked = this.activeStage() !== undefined;
+      this.countEl.textContent =
+        `${rows.length} of ${result.candidates.length} candidates` +
+        (picked ? `  ·  ${this.stagedPicks().length} staged` : "");
     }
 
     if (this.checking !== undefined) {
@@ -4586,7 +5007,7 @@ export class TwigCaptureTab extends Tab {
       this.cellShownFor = result.name;
       void this.showCell(result);
     }
-    for (const candidate of rows) {
+    for (const candidate of stage !== undefined ? rows : this.folded(rows)) {
       this.listEl.appendChild(this.makeRow(candidate));
     }
     if (rows.length === 0) {
@@ -4644,9 +5065,10 @@ export class TwigCaptureTab extends Tab {
         ? `  ·  table ${this.table.generated.slice(0, 16)}`
         : "");
     const rows = this.filtered();
-    const shown = rows.slice(0, this.allShown);
+    const folded = this.folded(rows);
+    const shown = folded.slice(0, this.allShown);
     this.countEl.textContent =
-      rows.length > shown.length
+      folded.length > shown.length
         ? `${shown.length} of ${rows.length} matching shown (${all.length} candidates)`
         : `${rows.length} of ${all.length} candidates`;
     for (const candidate of shown) {
@@ -4654,7 +5076,7 @@ export class TwigCaptureTab extends Tab {
     }
     if (rows.length === 0) {
       hint("No candidates pass the current filters.");
-    } else if (rows.length > shown.length) {
+    } else if (folded.length > shown.length) {
       const more = document.createElement("button");
       more.classList.add("neuroglancer-twig-capture-merge");
       more.classList.add("neuroglancer-twig-capture-more");
@@ -4669,45 +5091,77 @@ export class TwigCaptureTab extends Tab {
   }
 
   /**
-   * The chain's ancestry links, target -> parent, for the active file.
-   *
-   * Rebuilt per render rather than cached: a merge changes nothing here (the
-   * file is fixed) but switching files changes everything, and a stale map
-   * would silently mis-parent rows.
+   * Every chain link of the rows being listed (the open file's candidates,
+   * or the whole All-list table), by file. Rebuilt when that source changes.
    */
-  private parentOf(): Map<string, string> {
-    const m = new Map<string, string>();
-    for (const c of this.active?.candidates ?? []) {
-      if (c.parent_root) m.set(c.target_segment_id, c.parent_root);
+  private lineageCache:
+    | { source: TwigCandidate[]; lineage: Lineage<TwigCandidate> }
+    | undefined;
+
+  private lineage(): Lineage<TwigCandidate> {
+    const source = this.sourceRows();
+    if (this.lineageCache?.source !== source) {
+      this.lineageCache = { source, lineage: buildLineage(source) };
     }
-    return m;
+    return this.lineageCache.lineage;
+  }
+
+  /** target -> parent for the file this candidate came from. */
+  private parentsFor(c: TwigCandidate): Map<string, string> | undefined {
+    return this.lineage().parents.get(c._file ?? "");
+  }
+
+  /** The listed rows of `segment` in `c`'s file. */
+  private rowsOfSegment(c: TwigCandidate, segment: string): TwigCandidate[] {
+    return this.lineage().rows.get(branchKey(c._file, segment)) ?? [];
   }
 
   /**
    * The nearest ancestor a reviewer has already rejected, if any.
    *
-   * A chain is only meaningful up to its first bad hop: if hop 2 is wrong,
-   * hop 3 attached to something that does not belong to this cell and its
-   * probability means nothing. Such rows are shown struck through rather than
-   * hidden, so the reviewer can see WHY they stopped mattering.
+   * Rows below a rejected hop no longer lead to the seed, but each is still
+   * a merge of its own onto the fragment it attaches to (doMerge allows it).
    */
-  private blockedBy(
-    candidate: TwigCandidate,
-    parents: Map<string, string>,
-  ): string | undefined {
-    let cur = candidate.parent_root;
-    const seen = new Set<string>();
-    while (cur !== undefined && !seen.has(cur)) {
-      seen.add(cur);
-      const d = findDecision(
-        this.decisions,
-        candidate._root ?? this.active?.root_id,
-        cur,
-      );
-      if (d && d.tag === "no_merge") return cur;
-      cur = parents.get(cur);
+  private blockedBy(candidate: TwigCandidate): string | undefined {
+    const decisions = candidate._lite ? this.allDecisions : this.decisions;
+    return rejectedAncestor(
+      candidate,
+      this.parentsFor(candidate),
+      (segment) =>
+        findDecision(
+          decisions,
+          candidate._root ?? this.active?.root_id,
+          segment,
+        )?.tag === "no_merge",
+    );
+  }
+
+  /**
+   * A deeper row whose parent is not part of the seed yet: not merged here,
+   * not found merged on load, not recorded as a merge, and not staged.
+   * Merging it now would join it to the parent alone. Returns the parent.
+   */
+  private parentPending(c: TwigCandidate): string | undefined {
+    if (!isDeeperRow(c) || this.parentJoined(c)) return undefined;
+    // The row above was rejected: this one joins it where it is.
+    if (
+      this.rowsOfSegment(c, c.parent_root!).some(
+        (p) => this.decisionFor(p)?.tag === "no_merge",
+      )
+    ) {
+      return undefined;
     }
-    return undefined;
+    const stage = this.activeStage();
+    const parents = this.rowsOfSegment(c, c.parent_root!);
+    if (parents.some((p) => stage?.selected.has(rowKey(p)))) return undefined;
+    return c.parent_root;
+  }
+
+  /** A deeper row's parent is part of the seed: merged, found or recorded. */
+  private parentJoined(c: TwigCandidate): boolean {
+    return this.rowsOfSegment(c, c.parent_root ?? "").some(
+      (p) => this.isJoined(p) || this.decisionFor(p)?.tag === "merge",
+    );
   }
 
   /**
@@ -4720,18 +5174,11 @@ export class TwigCaptureTab extends Tab {
    * The whole branch has to be on screen for the question to make sense.
    */
   private chainIds(candidate: TwigCandidate): string[] {
-    const parents = this.parentOf();
-    const out: string[] = [candidate.target_segment_id];
-    const seen = new Set<string>(out);
-    let cur = candidate.parent_root;
-    while (cur !== undefined && !seen.has(cur)) {
-      seen.add(cur);
-      out.push(cur);
-      cur = parents.get(cur);
-    }
-    const seed = this.active?.seed_id;
-    if (seed && !seen.has(seed)) out.push(seed);
-    return out.reverse(); // seed first, candidate last
+    return branchIds(
+      candidate,
+      this.parentsFor(candidate),
+      candidate._root ?? this.active?.seed_id,
+    );
   }
 
   private makeRow(candidate: TwigCandidate): HTMLElement {
@@ -4753,15 +5200,22 @@ export class TwigCaptureTab extends Tab {
       row.classList.add("neuroglancer-twig-capture-row-shared");
       if (!this.scrolledToShared) {
         this.scrolledToShared = true;
-        setTimeout(() => row.scrollIntoView({ block: "center" }), 0);
+        const block = this.scrollBlock;
+        this.scrollBlock = "center";
+        setTimeout(() => row.scrollIntoView({ block }), 0);
       }
+    }
+    // Judged a moment ago and kept listed for a while (lingerRow).
+    if (this.linger.has(rowKey(candidate))) {
+      row.classList.add("neuroglancer-twig-capture-row-lingering");
     }
 
     const main = document.createElement("div");
     main.classList.add("neuroglancer-twig-capture-main");
 
-    // Staged list: a tick per row, for what Merge staged will include.
-    const stage = this.activeStage();
+    // Staged list (Stage all): a tick per row, for what Merge staged will
+    // include. A list built with Stage has the row's Stage button instead.
+    const stage = this.frozenStage();
     if (stage !== undefined) {
       const box = document.createElement("input");
       box.type = "checkbox";
@@ -4801,11 +5255,32 @@ export class TwigCaptureTab extends Tab {
     // --- chain position, for orphan-first files only ---------------------
     // Keyed on parent_root too: in-browser results carry hop on every row.
     if (candidate.hop !== undefined && candidate.parent_root !== undefined) {
-      const depth = candidate.depth ?? 1;
+      const depth =
+        candidate.depth ?? Math.max(1, this.chainIds(candidate).length - 1);
       // Indent by ancestry depth so a branch reads as a branch. Capped: a
       // 10-hop chain indented 10 times would push the probability off-row.
       row.style.marginLeft = `${Math.min(depth - 1, 4) * 14}px`;
       row.classList.add("neuroglancer-twig-capture-row-chain");
+
+      // Deeper merges drop down from the row they attach to.
+      const below = stage === undefined ? this.rowsBelow.get(candidate) : 0;
+      if (below) {
+        const key = rowKey(candidate);
+        const joined = this.isJoined(candidate);
+        const isOpen = joined || this.openBranches.has(key);
+        const fold = document.createElement("button");
+        fold.classList.add("neuroglancer-twig-capture-chain-fold");
+        fold.textContent = `${isOpen ? "\u25be" : "\u25b8"} ${below}`;
+        fold.title = `${below} merge(s) continue from this one`;
+        fold.disabled = joined;
+        fold.addEventListener("click", (event: MouseEvent) => {
+          event.stopPropagation();
+          if (isOpen) this.openBranches.delete(key);
+          else this.openBranches.add(key);
+          this.render();
+        });
+        main.appendChild(fold);
+      }
 
       // A tree glyph, because indentation alone does not say WHAT a row hangs
       // off: two hops at the same depth on different branches indent
@@ -4843,19 +5318,6 @@ export class TwigCaptureTab extends Tab {
         tag.textContent = "reaches cell";
         tag.title =
           "This candidate is a catalogued cell, so the walk stopped here.";
-        main.appendChild(tag);
-      }
-
-      const blocker = this.blockedBy(candidate, this.parentOf());
-      if (blocker !== undefined) {
-        row.classList.add("neuroglancer-twig-capture-row-blocked");
-        const tag = document.createElement("span");
-        tag.classList.add("neuroglancer-twig-capture-tag");
-        tag.classList.add("neuroglancer-twig-capture-tag-warn");
-        tag.textContent = "upstream rejected";
-        tag.title =
-          `An earlier hop on this branch (${blocker}) was marked no_merge, ` +
-          `so this candidate's probability no longer means anything.`;
         main.appendChild(tag);
       }
     }
@@ -5055,6 +5517,14 @@ export class TwigCaptureTab extends Tab {
         nn.title = `Also marked new_neuron: ${decided.newNeuron.join(", ")}.`;
         main.appendChild(nn);
       }
+      if (decided.tag !== "split_needed" && decided.splitNeeded?.length) {
+        const sn = document.createElement("span");
+        sn.classList.add("neuroglancer-twig-capture-tag");
+        sn.classList.add("neuroglancer-twig-capture-tag-warn");
+        sn.textContent = "+ split needed";
+        sn.title = `Also marked split_needed: ${decided.splitNeeded.join(", ")}.`;
+        main.appendChild(sn);
+      }
     }
     row.appendChild(main);
 
@@ -5108,6 +5578,12 @@ export class TwigCaptureTab extends Tab {
               : status === "failed"
                 ? "Retry"
                 : "Merge";
+    // A deeper row's merge points are on its parent: until the parent is in
+    // (merged or staged), merging would join the two and leave the seed out.
+    const waitsFor =
+      status === undefined || status === "failed" || status === "skipped"
+        ? this.parentPending(candidate)
+        : undefined;
     // Also while a staged run is going: merges must be strictly one at a
     // time, since each changes the neuron's root.
     merge.disabled =
@@ -5115,20 +5591,56 @@ export class TwigCaptureTab extends Tab {
       status === "merging" ||
       status === "queued" ||
       status === "already" ||
+      waitsFor !== undefined ||
       this.batch !== undefined;
     merge.title =
-      "Join this candidate to the neuron in the shared segmentation, under " +
-      "your name." +
-      (allowed ? " Also records a merge in twig_capture_decisions." : "");
+      waitsFor !== undefined
+        ? `Merge ${waitsFor} first.`
+        : "Join this candidate to the neuron in the shared segmentation, " +
+          "under your name." +
+          (allowed ? " Also records a merge in twig_capture_decisions." : "");
+    // A fixed width, whatever its state says ("Merge", "Queued", "In
+    // neuron"): the buttons beside it must not move while a merge runs.
+    merge.classList.add("neuroglancer-twig-capture-merge-main");
     merge.addEventListener("click", (event: MouseEvent) => {
       event.stopPropagation();
       void this.doMerge(candidate);
       // The merge is on its way; do not make the reviewer wait for the
       // server (a second or more, longer when it is busy) before looking
       // at the next suggestion.
-      if (this.nextAfterMerge) this.advanceFrom(candidate);
+      this.afterChoice(candidate, "merge");
     });
     actions.appendChild(merge);
+    this.hotkeyButton(candidate, "merge", merge);
+
+    // Stage: add this row to the staged list, to merge with the others in
+    // one Merge staged instead of one at a time. One-neuron view only, and
+    // not in a list frozen by Stage all, which has its ticks instead.
+    if (this.active !== undefined && this.frozenStage() === undefined) {
+      const picked = this.activeStage();
+      const staged = picked?.selected.has(key) ?? false;
+      const st = document.createElement("button");
+      st.classList.add("neuroglancer-twig-capture-merge");
+      st.classList.add("neuroglancer-twig-capture-stage-button");
+      st.textContent = staged ? "Staged" : "Stage";
+      if (staged) st.classList.add("neuroglancer-twig-capture-staged");
+      st.disabled =
+        this.batch !== undefined ||
+        (!staged && (!this.stageableRow(candidate) || waitsFor !== undefined));
+      st.title = staged
+        ? "Staged for Merge staged. Click to take it out."
+        : waitsFor !== undefined
+          ? `Stage or merge ${waitsFor} first.`
+          : "Add to the staged list. Merge staged (above) merges every " +
+            "staged row in one go, so the neuron reloads once.";
+      st.addEventListener("click", (event: MouseEvent) => {
+        event.stopPropagation();
+        const now = this.stageRow(candidate);
+        this.afterChoice(candidate, now ? "stage" : "unstage");
+      });
+      actions.appendChild(st);
+      this.hotkeyButton(candidate, "stage", st);
+    }
 
     // Merging IS the merge verdict -- doMerge records it with the operation
     // id -- so these two only cover the cases that change nothing in the
@@ -5146,29 +5658,22 @@ export class TwigCaptureTab extends Tab {
         status === "done" ||
         status === "merging" ||
         status === "queued";
-      // Split needed is PROMOTED here from the per-cell line, and always
-      // means the candidate. Neuron-first, the cell under review is already
-      // proofread -- it is not the thing a reviewer is being asked to call
-      // broken -- so the twig is the only side the verdict can sensibly be
-      // about, and asking which side was a question with one answer.
+      // Split needed and New neuron are on each cell's own line below,
+      // for both sides, so the button says which cell it is about.
       //
       // Unsure moves the other way, into the overflow: it is pressed far
       // less than the other three, and a fourth button on every row to
       // carry it cost more than it was worth. It is HIDDEN, not removed.
       for (const [verdict, label, help, where] of [
         ["no_merge", "Not a merge", "these are different neurons.", "row"],
-        [
-          "split_needed",
-          "Split needed",
-          "the candidate contains a false merge, to split before this pair " +
-            "is judged.",
-          "row",
-        ],
         ["unsure", "Unsure", "this one needs a second opinion.", "overflow"],
       ] as [Verdict, string, string, "row" | "overflow"][]) {
         const b = document.createElement("button");
         b.classList.add("neuroglancer-twig-capture-merge");
-        b.textContent = pending ? "\u2026" : label;
+        // The label stays while it is saved (dimmed, not swapped for
+        // "..."), so the button keeps its width and nothing moves.
+        b.textContent = label;
+        if (pending) b.classList.add("neuroglancer-twig-capture-pending");
         b.disabled = pending || joined;
         b.title = joined
           ? "Already part of the neuron. Undo the merge first if it was wrong."
@@ -5186,8 +5691,10 @@ export class TwigCaptureTab extends Tab {
               ? { side: "source", root: candidate.target_segment_id }
               : undefined,
           );
+          this.afterChoice(candidate, verdict);
         });
         (where === "row" ? actions : overflowBox).appendChild(b);
+        this.hotkeyButton(candidate, verdict as HotkeyAction, b);
       }
 
       // Verdicts about ONE side of the pair. Each button names the cell it
@@ -5212,21 +5719,15 @@ export class TwigCaptureTab extends Tab {
         [
           "new_neuron",
           "New neuron",
-          // A neuron under review is already a neuron; only an orphan side
-          // can be newly found to be one.
-          orph ? ["sink", "source"] : ["source"],
+          ["sink", "source"],
           "is a whole neuron. The pair still needs Merge or Not a merge.",
         ],
         [
-          // SINK ONLY. The candidate's Split needed is on the main verdict
-          // row above; a second one here would write the same row from two
-          // places. What is left is the seed (orphan-first) and the via
-          // cell of a chain, which really can need splitting -- and the
-          // neuron under review, which HIDDEN_SIDED_BUTTONS then drops.
           "split_needed",
           "Split needed",
-          ["sink"],
-          "contains a false merge, to split before this pair is judged.",
+          ["sink", "source"],
+          "contains a false merge. Alone: split it before this pair is " +
+            "judged. With Merge or Not a merge: a split is needed here too.",
         ],
       ];
       for (const side of ["sink", "source"] as const) {
@@ -5249,11 +5750,9 @@ export class TwigCaptureTab extends Tab {
             : candidate.merge_source?.supervoxel_id,
           side === "sink" && !candidate.via_root ? candidate._file : undefined,
         );
-        // new_neuron goes to the overflow, every other sided verdict stays
-        // on this cell's line.
-        const onLine = mine.filter(([verdict]) => verdict !== "new_neuron");
-        const inOverflow = mine.filter(([verdict]) => verdict === "new_neuron");
-        if (onLine.length === 0 && inOverflow.length === 0) continue;
+        // Every sided verdict is on its cell's line, which names the cell.
+        const onLine = mine;
+        if (onLine.length === 0) continue;
         const group = document.createElement("div");
         group.classList.add("neuroglancer-twig-capture-side");
         const who = document.createElement("span");
@@ -5268,65 +5767,55 @@ export class TwigCaptureTab extends Tab {
           `${role === "candidate" ? "The candidate" : role === "seed" ? "The seed being grown" : "The neuron under review"}: ` +
           `${root}. The buttons beside it are about this cell only.`;
         group.appendChild(who);
-        const makeSided = (
-          verdict: Verdict,
-          label: string,
-          which: readonly ("sink" | "source")[],
-          help: string,
-        ) => {
+        const makeSided = (verdict: Verdict, label: string, help: string) => {
           const b = document.createElement("button");
           b.classList.add("neuroglancer-twig-capture-merge");
-          // Away from its cell's line a bare "New neuron" no longer says
-          // WHICH cell, so it carries the role wherever both sides can take
-          // the verdict (orphan-first: the seed can be a new neuron too).
-          const named = which.length > 1 ? `${label} (${role})` : label;
-          b.textContent = pending ? "\u2026" : named;
+          // The cell's line names the role, so the label stays plain. It
+          // stays while saving too (dimmed), so the button keeps its width.
+          b.textContent = label;
+          if (pending) b.classList.add("neuroglancer-twig-capture-pending");
           // A cell already in the proofreading table is already a neuron:
           // "new neuron" would be a false label (and a no_merge for
           // training that the table itself contradicts).
           const known = verdict === "new_neuron" && isKnownCell(mark);
-          // New neuron is about the cell, so it stays open after a merge
-          // (the seed grown by this merge can still be a new neuron);
-          // Split needed is about judging the pair, which a merge settles.
-          const blockedByJoin = joined && verdict !== "new_neuron";
+          // Both are notes about the cell, so they stay open after a merge:
+          // the seed grown by this merge can still be a new neuron, and a
+          // merge can be right while a split is still needed nearby.
           const already =
-            verdict === "new_neuron" &&
-            (decided?.newNeuron?.includes(root) ?? false);
-          if (already)
-            b.textContent =
-              which.length > 1
-                ? `New neuron \u2713 (${role})`
-                : "New neuron \u2713";
-          b.disabled = pending || blockedByJoin || known || already;
-          b.title = blockedByJoin
-            ? "Already part of the neuron. Undo the merge first if it was wrong."
-            : already
+            verdict === "new_neuron"
+              ? (decided?.newNeuron?.includes(root) ?? false)
+              : (decided?.splitNeeded?.includes(root) ?? false);
+          if (already) b.textContent = `${label} \u2713`;
+          b.disabled = pending || known || already;
+          const recorded =
+            verdict === "new_neuron"
               ? `Already recorded: the ${role} (${root}) is a new neuron.`
-              : known && mark!.labels.length === 0
-                ? `The ${role} (${mark!.now ?? root}) is already recorded ` +
-                  "as a new neuron."
-                : known
-                  ? `The ${role} (${mark!.now ?? root}) is already marked ` +
-                    `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
-                    "new neuron. If it should not join, use Not a merge."
-                  : `Record in twig_capture_decisions that the ${role} (${root}) ${help}`;
+              : `Already recorded: the ${role} (${root}) needs a split.`;
+          b.title = already
+            ? recorded
+            : known && mark!.labels.length === 0
+              ? `The ${role} (${mark!.now ?? root}) is already recorded ` +
+                "as a new neuron."
+              : known
+                ? `The ${role} (${mark!.now ?? root}) is already marked ` +
+                  `${proofreadText(mark!, this.listDataset())}, so it is not a ` +
+                  "new neuron. If it should not join, use Not a merge."
+                : `Record in twig_capture_decisions that the ${role} (${root}) ${help}`;
           b.addEventListener("click", (event: MouseEvent) => {
             event.stopPropagation();
             void this.recordDecision(candidate, verdict, undefined, {
               side,
               root,
             });
+            this.afterChoice(candidate, verdict);
           });
           return b;
         };
 
-        // The overflow first: it must be filled even when the cell's own
-        // line is not drawn at all (no tag, no other verdict).
-        for (const [verdict, label, which, help] of inOverflow) {
-          overflowBox.appendChild(makeSided(verdict, label, which, help));
-        }
-        for (const [verdict, label, which, help] of onLine) {
-          group.appendChild(makeSided(verdict, label, which, help));
+        for (const [verdict, label, , help] of onLine) {
+          const b = makeSided(verdict, label, help);
+          group.appendChild(b);
+          this.hotkeyButton(candidate, `${verdict}:${side}` as HotkeyAction, b);
         }
         if (group.childElementCount > 1 || onLine.length > 0) {
           sidesBox.appendChild(group);
@@ -5335,6 +5824,8 @@ export class TwigCaptureTab extends Tab {
     }
 
     // Undo / Redo, only where this session actually holds an operation id.
+    // On the row itself, not in the overflow: a reviewer who has just merged
+    // the wrong thing must find it at once.
     const entry = this.history.get(key);
     if (entry !== undefined && status !== "merging" && status !== "queued") {
       const undo = document.createElement("button");
@@ -5348,7 +5839,8 @@ export class TwigCaptureTab extends Tab {
         event.stopPropagation();
         void this.undoOrRedo(candidate);
       });
-      overflowBox.appendChild(undo);
+      actions.appendChild(undo);
+      this.hotkeyButton(candidate, "undo", undo);
     }
 
     // All-neurons view: open this candidate's neuron in the one-neuron view.
@@ -5371,7 +5863,13 @@ export class TwigCaptureTab extends Tab {
 
     if (status === "failed" || status === "skipped") {
       row.classList.add("neuroglancer-twig-capture-row-failed");
-    } else if (status === "done" || status === "already") {
+    } else if (
+      status === "done" ||
+      status === "already" ||
+      isNotAMerge(decided?.tag)
+    ) {
+      // Settled either way: merged, or recorded as Not a merge. The row stays
+      // usable (a later verdict still wins), only dimmed.
       row.classList.add("neuroglancer-twig-capture-row-done");
     }
 

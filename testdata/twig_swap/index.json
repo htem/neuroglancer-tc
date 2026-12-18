@@ -1,0 +1,14 @@
+{
+  "generated": "2026-12-03T10:05:00",
+  "mode": "swap",
+  "contract": 1,
+  "results": [
+    {
+      "file": "swap_brain_and_nerve_cord_20261203.json",
+      "mode": "swap",
+      "dataset": "brain_and_nerve_cord",
+      "timestamp": "2026-12-03T10:00:00",
+      "site_count": 3
+    }
+  ]
+}
