@@ -34,14 +34,14 @@ export interface SplitScan {
 }
 
 /**
- * The scan the model was evaluated with (twigcapture docs/splitter/phase3.md:
- * 240 held-out objects at 30 nodes, 20 cuts, 6 tiles at 10 nodes).
+ * The scan of the offline runs (suggest.py --K 40 --M 20 --tiles 6
+ * --tile-nodes 15), so a browser run finds what an offline one finds.
  */
 export const SPLIT_DEFAULTS: SplitScan = {
-  nodes: 30,
+  nodes: 40,
   cutsPerWindow: 20,
   tiles: 6,
-  tiledNodes: 10,
+  tiledNodes: 15,
   sites: 10,
 };
 

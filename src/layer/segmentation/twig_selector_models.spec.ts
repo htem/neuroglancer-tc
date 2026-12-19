@@ -140,10 +140,10 @@ describe("models of a Twig Selector run", () => {
     expect(runTwigCapture).not.toHaveBeenCalled();
     expect(runTwigSplitter).toHaveBeenCalledTimes(1);
     expect(vi.mocked(runTwigSplitter).mock.calls[0][5]).toMatchObject({
-      nodes: 30,
+      nodes: 40,
       cutsPerWindow: 20,
       tiles: 6,
-      tiledNodes: 10,
+      tiledNodes: 15,
     });
     expect(layer.localTwigResults.results).toEqual([]);
     expect(layer.localSplitResults.results.length).toBe(1);
@@ -160,6 +160,38 @@ describe("models of a Twig Selector run", () => {
       `browser_split_${ROOT}_x.json`,
     ]);
     expect(layer.panels.panels[0].selectedTab.value).toBe("twigSplitter");
+  });
+
+  it("lifts a saved split scan at the old default once, and keeps a chosen one", () => {
+    const key = "neuroglancer-twig-selector-settings";
+    localStorage.setItem(
+      key,
+      JSON.stringify({ splitNodes: 30, splitTiledNodes: 10 }),
+    );
+    expect(setup().state.settings).toMatchObject({
+      splitNodes: 40,
+      splitTiledNodes: 15,
+    });
+    localStorage.setItem(
+      key,
+      JSON.stringify({ splitNodes: 60, splitTiledNodes: 10 }),
+    );
+    expect(setup().state.settings).toMatchObject({
+      splitNodes: 60,
+      splitTiledNodes: 15,
+    });
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        splitNodes: 30,
+        splitTiledNodes: 10,
+        splitScanVersion: 2,
+      }),
+    );
+    expect(setup().state.settings).toMatchObject({
+      splitNodes: 30,
+      splitTiledNodes: 10,
+    });
   });
 
   it("runs the other model after the one running, also if that fails", async () => {
