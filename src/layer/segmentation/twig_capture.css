@@ -443,7 +443,8 @@
 /* v1.2: SeaTable neuron filters, a second filter row. */
 .neuroglancer-twig-capture-neuron-filters {
   border-top: 1px dotted #444;
-  padding-top: 2px;
+  margin-top: 4px;
+  padding-top: 4px;
 }
 .neuroglancer-twig-capture-neuron-head {
   font-weight: bold;

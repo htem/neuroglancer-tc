@@ -256,6 +256,17 @@ function copyRanges(r: Record<RangeKey, Range>): Record<RangeKey, Range> {
  */
 const PROOFREAD_FILTER_LOOKUPS = 2000;
 
+/**
+ * Enclosure (share of the candidate's surface on the neuron) at or above
+ * which the organelle facet counts a candidate as wrapped by its neuron.
+ * Wider than likely_mito (enclosure > 0.6 AND mean EM < 100): no EM test.
+ */
+const ORGANELLE_ENCLOSURE = 0.85;
+
+function isOrganelle(c: { enclosure?: number | null }): boolean {
+  return c.enclosure != null && c.enclosure >= ORGANELLE_ENCLOSURE;
+}
+
 /** The filter row's "i" panel: one short line per control. */
 const FILTER_INFO: readonly [string, string][] = [
   ["p", "merge probability (the score chosen under 'score')"],
@@ -265,7 +276,11 @@ const FILTER_INFO: readonly [string, string][] = [
   ["sites", "places it touches the neuron"],
   ["contact", "contact size, in voxels"],
   ["EM", "mean EM brightness of the candidate"],
-  ["mito", "likely mitochondrion"],
+  ["mito", "likely mitochondrion (enclosure > 0.6 and dark EM)"],
+  [
+    "organelle",
+    `potential organelle, wrapped by the neuron: enclosure \u2265 ${ORGANELLE_ENCLOSURE}`,
+  ],
   ["gap", "close to the neuron but not touching"],
   ["large", `over ${LARGE_MERGE_L2} L2 nodes, or size unknown`],
   ["proofread", "candidate is already a proofread cell"],
@@ -285,6 +300,8 @@ export class TwigCaptureState {
   mito = "any";
   /** "any" | "hide" | "only": rows found only through --contact_gap. */
   gap = "any";
+  /** "any" | "hide" | "only": enclosure >= ORGANELLE_ENCLOSURE. */
+  organelle = "any";
   /** "any" | "hide" | "only": partners above LARGE_MERGE_L2 (or unknown size). */
   large = "any";
   /**
@@ -320,6 +337,7 @@ export class TwigCaptureState {
     if (this.maxProb !== null) x.maxProb = this.maxProb;
     if (this.mito !== "any") x.mito = this.mito;
     if (this.gap !== "any") x.gap = this.gap;
+    if (this.organelle !== "any") x.organelle = this.organelle;
     if (this.large !== "any") x.large = this.large;
     if (this.proofread !== "any") x.proofread = this.proofread;
     if (this.review !== "none") x.review = this.review;
@@ -367,6 +385,9 @@ export class TwigCaptureState {
       o.hideMito === true ? "hide" : o.mitoOnly === true ? "only" : "any";
     if (["any", "hide", "only"].includes(o.mito)) this.mito = o.mito;
     this.gap = ["hide", "only"].includes(o.gap) ? o.gap : "any";
+    this.organelle = ["hide", "only"].includes(o.organelle)
+      ? o.organelle
+      : "any";
     this.large = ["hide", "only"].includes(o.large) ? o.large : "any";
     this.proofread = ["hide", "only"].includes(o.proofread)
       ? o.proofread
@@ -724,6 +745,12 @@ interface TwigResult {
   timestamp?: string;
   dataset?: string;
   models_used?: string;
+  /** Runner version and model files, for the summary's model name. */
+  pipeline_version?: string;
+  local_model?: string;
+  local_model_sha256?: string;
+  l2_tree?: string;
+  l2_tree_sha256?: string;
   merge_threshold?: number;
   connectivity?: number;
   candidate_count?: number;
@@ -763,6 +790,51 @@ interface TwigResult {
   binned_regions_total?: number;
   /** The store's object this was parsed from, to tell when it is stale. */
   source?: unknown;
+}
+
+/**
+ * Short names of the models in models/REGISTRY.md (twigcapture repo), by the
+ * sha256 prefix each result records. A model not listed here shows its
+ * prefix; add it when REGISTRY names it.
+ */
+const CNN_NAMES: Record<string, string> = {
+  "2ecf8ec2f9cb80ef": "M3",
+  f840b0f3bbf846a5: "M2",
+  "788c8586bbb1caca": "M1",
+};
+const L2_TREE_NAMES: Record<string, string> = {
+  "4ba0da5aed05a955": "L2gt",
+  "78d2860444f94848": "L2",
+  "8739a6beda109204": "L2",
+};
+
+/** "M3+L2gt (v2.6)"; a browser run keeps its models_used text. */
+function modelLabel(r: TwigResult): string | undefined {
+  const cnn = r.local_model_sha256
+    ? (CNN_NAMES[r.local_model_sha256] ??
+      `CNN ${r.local_model_sha256.slice(0, 7)}`)
+    : undefined;
+  if (cnn === undefined)
+    return r.models_used ? `model ${r.models_used}` : undefined;
+  const tree = r.l2_tree_sha256
+    ? `+${L2_TREE_NAMES[r.l2_tree_sha256] ?? `L2 ${r.l2_tree_sha256.slice(0, 7)}`}`
+    : "";
+  return `${cnn}${tree}${r.pipeline_version ? ` (${r.pipeline_version})` : ""}`;
+}
+
+/** The run's settings, for the summary line's tooltip. */
+function runDetails(r: TwigResult): string {
+  const lines: string[] = [];
+  if (r.pipeline_version) lines.push(`pipeline ${r.pipeline_version}`);
+  if (r.local_model) lines.push(`CNN ${r.local_model}`);
+  if (r.l2_tree) lines.push(`L2 tree ${r.l2_tree}`);
+  if (r.models_used && !r.local_model) lines.push(`model ${r.models_used}`);
+  if (r.connectivity !== undefined)
+    lines.push(`${r.connectivity === 3 ? 26 : 6}-connectivity`);
+  if (r.merge_threshold !== undefined)
+    lines.push(`saved at p >= ${r.merge_threshold}`);
+  if (r.timestamp) lines.push(`run ${r.timestamp.slice(0, 16)}`);
+  return lines.join("\n");
 }
 
 /** One list of the candidates of several neurons' results. */
@@ -807,6 +879,11 @@ function parseResultObject(name: string, obj: any): TwigResult {
     timestamp: obj.timestamp,
     dataset: obj.dataset,
     models_used: obj.models_used,
+    pipeline_version: obj.pipeline_version ?? undefined,
+    local_model: obj.local_model ?? undefined,
+    local_model_sha256: obj.local_model_sha256 ?? undefined,
+    l2_tree: obj.l2_tree ?? undefined,
+    l2_tree_sha256: obj.l2_tree_sha256 ?? undefined,
     merge_threshold: obj.merge_threshold,
     connectivity: obj.connectivity,
     candidate_count: obj.candidate_count,
@@ -945,6 +1022,7 @@ export class TwigCaptureTab extends Tab {
   private mitoSelect: HTMLSelectElement | undefined;
   private gapSelect: HTMLSelectElement | undefined;
   private largeSelect: HTMLSelectElement | undefined;
+  private organelleSelect: HTMLSelectElement | undefined;
   private proofreadSelect: HTMLSelectElement | undefined;
   private reviewSelect: HTMLSelectElement | undefined;
   private mergeAllButton = document.createElement("button");
@@ -1147,6 +1225,7 @@ export class TwigCaptureTab extends Tab {
   private mito = "any";
   private gap = "any";
   private large = "any";
+  private organelle = "any";
   /** The candidate-proofread facet (TwigCaptureState.proofread). */
   private proofreadFilter = "any";
   /** Bumped whenever proofread marks land, so the cached list is redone. */
@@ -1192,6 +1271,7 @@ export class TwigCaptureTab extends Tab {
     t.mito = this.mito;
     t.gap = this.gap;
     t.large = this.large;
+    t.organelle = this.organelle;
     t.proofread = this.proofreadFilter;
     t.review = this.review;
     t.sortKey = this.sortKey;
@@ -1211,6 +1291,7 @@ export class TwigCaptureTab extends Tab {
     this.mito = saved.mito;
     this.gap = saved.gap;
     this.large = saved.large;
+    this.organelle = saved.organelle;
     this.proofreadFilter = saved.proofread;
     this.review = saved.review;
     this.sortKey = saved.sortKey as typeof this.sortKey;
@@ -2024,7 +2105,11 @@ export class TwigCaptureTab extends Tab {
     row.classList.add("neuroglancer-twig-capture-controls");
     this.fileSelect.classList.add("neuroglancer-twig-capture-select");
     this.fileSelect.addEventListener("change", () => {
-      this.active = this.results[this.fileSelect.selectedIndex];
+      // Options carry their index into this.results; the placeholder shown
+      // while no file is open has none.
+      const value = this.fileSelect.value;
+      if (value === "") return;
+      this.active = this.results[Number(value)];
       this.publish();
       this.render();
     });
@@ -2226,6 +2311,22 @@ export class TwigCaptureTab extends Tab {
       ],
       () => this.mito,
       (v) => (this.mito = v),
+    );
+
+    this.organelleSelect = addFacet(
+      "organelle",
+      `Potential organelles: enclosure >= ${ORGANELLE_ENCLOSURE}, at least ` +
+        "that share of the candidate's surface lies on the neuron, so it is " +
+        "wrapped by it (mitochondrion, vesicle, other organelle), whatever " +
+        "its EM. A flag from shape alone, not a confirmed organelle. Rows " +
+        "without an enclosure (older results) are never hidden.",
+      [
+        ["any", "any"],
+        ["hide", "hide organelles"],
+        ["only", "organelles only"],
+      ],
+      () => this.organelle,
+      (v) => (this.organelle = v),
     );
 
     this.gapSelect = addFacet(
@@ -2707,6 +2808,7 @@ export class TwigCaptureTab extends Tab {
       else if (v === "only") out.push(`${what} only`);
     };
     facet(this.mito, "mito");
+    facet(this.organelle, "organelles");
     facet(this.gap, "gap");
     facet(this.large, "large");
     if (proofreadTables(this.listDataset()).length > 0)
@@ -2728,6 +2830,8 @@ export class TwigCaptureTab extends Tab {
     if (this.mitoSelect !== undefined) this.mitoSelect.value = this.mito;
     if (this.gapSelect !== undefined) this.gapSelect.value = this.gap;
     if (this.largeSelect !== undefined) this.largeSelect.value = this.large;
+    if (this.organelleSelect !== undefined)
+      this.organelleSelect.value = this.organelle;
     if (this.proofreadSelect !== undefined) {
       // No table to read (Aedes) or the read failed: the facet would filter
       // on nothing, so show "any" and grey it out, as review does.
@@ -5036,6 +5140,7 @@ export class TwigCaptureTab extends Tab {
         this.mito,
         this.gap,
         this.large,
+        this.organelle,
         this.proofreadFilter,
         this.proofreadFilter !== "any" ? this.proofreadVersion : 0,
         this.review,
@@ -5087,6 +5192,9 @@ export class TwigCaptureTab extends Tab {
       const gap = c.gap_contact === true;
       if (this.gap === "hide" && gap) return false;
       if (this.gap === "only" && !gap) return false;
+      const organelle = isOrganelle(c);
+      if (this.organelle === "hide" && organelle) return false;
+      if (this.organelle === "only" && !organelle) return false;
       const large = isLargeMerge(c);
       if (this.large === "hide" && large) return false;
       if (this.large === "only" && !large) return false;
@@ -5218,6 +5326,8 @@ export class TwigCaptureTab extends Tab {
   }
 
   private render() {
+    // Set again below only for a one-neuron result (its run details).
+    this.summary.title = "";
     // Keeps the facet selects in step with state restored from a link, and
     // disables `review` once we know whether any decisions can be loaded.
     this.renderFilters();
@@ -5267,8 +5377,19 @@ export class TwigCaptureTab extends Tab {
     };
     // file chooser
     removeChildren(this.fileSelect);
-    for (const result of this.results) {
+    // No file open (all-neurons view): say so, rather than showing the first
+    // opened file as if it were the one listed.
+    if (this.active === undefined && this.results.length) {
+      const none = document.createElement("option");
+      none.value = "";
+      none.textContent = `opened results (${this.results.length})`;
+      none.title =
+        "Results opened in this tab; pick one to list only its candidates.";
+      this.fileSelect.appendChild(none);
+    }
+    for (const [i, result] of this.results.entries()) {
       const option = document.createElement("option");
+      option.value = String(i);
       option.textContent =
         `${result.root_id}  (${result.candidates.length})` +
         (result.partial
@@ -5282,9 +5403,10 @@ export class TwigCaptureTab extends Tab {
       this.fileSelect.appendChild(option);
     }
     this.fileSelect.style.display = this.results.length ? "" : "none";
-    if (this.active !== undefined) {
-      this.fileSelect.selectedIndex = this.results.indexOf(this.active);
-    }
+    this.fileSelect.value =
+      this.active !== undefined
+        ? String(this.results.indexOf(this.active))
+        : "";
 
     removeChildren(this.summary);
     removeChildren(this.listEl);
@@ -5338,12 +5460,10 @@ export class TwigCaptureTab extends Tab {
     }
     const annot = this.neuronMeta?.neurons.get(result.root_id);
     if (neuronLabel(annot)) bits.push(neuronLabel(annot));
-    if (result.models_used) bits.push(`model ${result.models_used}`);
-    if (result.connectivity !== undefined)
-      bits.push(`${result.connectivity === 3 ? 26 : 6}-conn`);
-    if (result.merge_threshold !== undefined)
-      bits.push(`thr ${result.merge_threshold}`);
-    if (result.timestamp) bits.push(result.timestamp.slice(0, 16));
+    // Only the model's name on the line; the run's settings on hover.
+    const model = modelLabel(result);
+    if (model) bits.push(model);
+    this.summary.title = runDetails(result);
     // The seed / neuron id in its view colour (lime), so the id in the pane
     // and the object in the view are visibly the same thing.
     const [who, ...rest] = bits;

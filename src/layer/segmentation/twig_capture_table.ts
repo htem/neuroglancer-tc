@@ -72,7 +72,9 @@ export function newestFirstPerRoot<
   }
   const out: T[] = [];
   for (const list of byRoot.values()) {
-    list.sort((a, b) => (runStamp(a) < runStamp(b) ? 1 : runStamp(a) > runStamp(b) ? -1 : 0));
+    list.sort((a, b) =>
+      runStamp(a) < runStamp(b) ? 1 : runStamp(a) > runStamp(b) ? -1 : 0,
+    );
     out.push(...list);
   }
   return out;
@@ -109,6 +111,8 @@ export interface TableCandidate {
   contact_sites_found: number | null;
   /** Mean EM brightness over the candidate; null in older tables. */
   cand_em_mean: number | null;
+  /** Share of the candidate's surface on the neuron; null in older tables. */
+  enclosure: number | null;
   coordinate_nm: [number, number, number];
   /** Orphan-first only: the hop, depth and parent of the chain link. */
   hop?: number;
@@ -199,6 +203,7 @@ export function rowsFromTable(obj: unknown): CandidateTable {
       cand_synapses_total: col("syn", i),
       contact_sites_found: col("sites", i),
       cand_em_mean: col("em", i),
+      enclosure: col("enc", i),
       coordinate_nm: Array.isArray(xyz) ? [xyz[0], xyz[1], xyz[2]] : [0, 0, 0],
       ...(hop == null ? {} : { hop: Number(hop) }),
       ...(dep == null ? {} : { depth: Number(dep) }),
