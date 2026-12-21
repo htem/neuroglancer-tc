@@ -165,41 +165,41 @@ describe("tiles", () => {
 
 describe("the plan", () => {
   it("cuts a CPU run down only when it may", () => {
-    expect(splitPlan(SPLIT_DEFAULTS, 400, true, true).nodes).toBe(30);
+    expect(splitPlan(SPLIT_DEFAULTS, 400, true, true).nodes).toBe(40);
     expect(splitPlan(SPLIT_DEFAULTS, 12, true, true)).toMatchObject({
       nodes: 12,
-      tiledNodes: 10,
+      tiledNodes: 12,
     });
     expect(splitPlan(SPLIT_DEFAULTS, 400, false, true)).toMatchObject({
       nodes: SPLIT_CPU.nodes,
       tiles: 0,
     });
-    expect(splitPlan(SPLIT_DEFAULTS, 400, false, false).nodes).toBe(30);
+    expect(splitPlan(SPLIT_DEFAULTS, 400, false, false).nodes).toBe(40);
   });
   it("reuses a result only when it covers the plan with the same model", () => {
     const r: any = {
       params: {
         model_url: "u",
         model_precision: "f32",
-        top_k: 30,
+        top_k: 40,
         cuts_per_window: 20,
         tiles_per_node: 6,
-        tiled_nodes: 10,
+        tiled_nodes: 15,
         sites: 10,
       },
-      counts: { nodes_scanned: 30, nodes_ranked: 400 },
+      counts: { nodes_scanned: 40, nodes_ranked: 400 },
       benchmark: { device: "webgpu" },
     };
     const ok = (change: object, url = "u", precision: "f32" | "f16" = "f32") =>
       splitSatisfies(r, { ...SPLIT_DEFAULTS, ...change }, url, precision);
     expect(ok({})).toBe(true);
     expect(ok({ nodes: 10 })).toBe(true);
-    expect(ok({ nodes: 31 })).toBe(false);
+    expect(ok({ nodes: 41 })).toBe(false);
     expect(ok({ tiles: 7 })).toBe(false);
     expect(ok({ cutsPerWindow: 21 })).toBe(false);
     expect(ok({}, "other")).toBe(false);
     expect(ok({}, "u", "f16")).toBe(false);
-    r.counts.nodes_ranked = 30;
+    r.counts.nodes_ranked = 40;
     expect(ok({ nodes: 60 })).toBe(true);
   });
 });

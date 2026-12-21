@@ -22,6 +22,9 @@ import {
   newestForRoot,
   parseSplitResult,
   parseSplitResultObject,
+  separated,
+  separatedText,
+  sideSynapses,
   smallerSide,
   smallerSideText,
   splitCatalogEntries,
@@ -480,5 +483,86 @@ describe("filterAndSortSites", () => {
         ),
       ),
     ).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe("what a cut separates: size and synapses", () => {
+  const side = (sv: string, extra: Record<string, unknown>) => ({
+    point: { supervoxel_id: sv, coordinate_nm: [1, 2, 3] },
+    ...extra,
+  });
+  const site = (
+    id: string,
+    a: Record<string, unknown>,
+    b: Record<string, unknown>,
+    score = 0.5,
+  ) => rawSite({ id, score, side_a: side("1", a), side_b: side("2", b) });
+  const r = parseSites([
+    // smaller side b: 10 L2, 3 + 4 synapses
+    site(
+      "1-2",
+      { n_l2: 500, n_pre: 90, n_post: 300 },
+      { n_l2: 10, n_pre: 3, n_post: 4 },
+    ),
+    // smaller side a: 40 L2, 50 synapses (post only)
+    site("3-4", { n_l2: 40, n_post: 50 }, { n_l2: 900, n_pre: 1 }),
+    // an older result: no synapse counts
+    site("5-6", { n_l2: 200 }, { n_l2: 900 }),
+  ]);
+  const [small, mid, old] = r.sites;
+
+  it("reads n_pre and n_post per side, null when absent", () => {
+    expect(small.side_b.n_pre).toBe(3);
+    expect(small.side_b.n_post).toBe(4);
+    expect(old.side_a.n_pre).toBeNull();
+    expect(old.side_a.n_post).toBeNull();
+  });
+
+  it("sums a side's synapses; null only when neither was counted", () => {
+    expect(sideSynapses(small.side_b)).toBe(7);
+    expect(sideSynapses(mid.side_a)).toBe(50);
+    expect(sideSynapses(old.side_a)).toBeNull();
+  });
+
+  it("measures the smaller side", () => {
+    expect(separated(small)).toEqual({ l2: 10, syn: 7 });
+    expect(separated(mid)).toEqual({ l2: 40, syn: 50 });
+    expect(separated(old)).toEqual({ l2: 200, syn: null });
+  });
+
+  it("writes size then synapses, and size alone for an older result", () => {
+    expect(separatedText(small)).toBe("10 L2 · 7 syn");
+    expect(separatedText(old)).toBe("200 L2");
+  });
+
+  const base: SplitFilters = { minScore: 0, review: "any", sortKey: "score" };
+  const run = (f: Partial<SplitFilters>) =>
+    filterAndSortSites(r.sites, { ...base, ...f }, true, () => undefined).map(
+      (s) => s.id,
+    );
+
+  it("sorts by synapses cut off, most first, uncounted last", () => {
+    expect(run({ sortKey: "synapses" })).toEqual(["3-4", "1-2", "5-6"]);
+  });
+
+  it("sorts by size of the smaller side", () => {
+    expect(run({ sortKey: "size" })).toEqual(["5-6", "3-4", "1-2"]);
+  });
+
+  it("filters on a range of the separated piece's size", () => {
+    expect(run({ l2Min: 20 })).toEqual(["3-4", "5-6"]);
+    expect(run({ l2Max: 50 })).toEqual(["1-2", "3-4"]);
+    expect(run({ l2Min: 20, l2Max: 50 })).toEqual(["3-4"]);
+  });
+
+  it("filters on synapses; an uncounted site fails a minimum only", () => {
+    expect(run({ synMin: 10 })).toEqual(["3-4"]);
+    expect(run({ synMax: 10 })).toEqual(["1-2", "5-6"]);
+  });
+
+  it("with no ranges, filters nothing out", () => {
+    expect(
+      run({ l2Min: null, l2Max: null, synMin: null, synMax: null }),
+    ).toHaveLength(3);
   });
 });

@@ -52,7 +52,11 @@ describe("TwigSplitterState", () => {
       site: "76561197960265728-76561197960265999",
       minScore: 0.5,
       review: "done",
-      sortKey: "size",
+      sortKey: "synapses",
+      l2Min: 20,
+      l2Max: 500,
+      synMin: 5,
+      synMax: 1000,
     };
     expect(restored(full).toJSON()).toEqual(full);
     expect(restored(restored(full).toJSON()).toJSON()).toEqual(full);
@@ -123,5 +127,23 @@ describe("TwigSplitterState", () => {
     s.changed.add(() => n++);
     s.restoreState({ file: "split_1_20261201_101500.json" });
     expect(n).toBe(1);
+  });
+
+  it("has no size or synapse range by default, and drops bad ones", () => {
+    const s = new TwigSplitterState();
+    expect([s.l2Min, s.l2Max, s.synMin, s.synMax]).toEqual([
+      null,
+      null,
+      null,
+      null,
+    ]);
+    const bad = restored({ l2Min: "5", l2Max: -1, synMin: NaN, synMax: null });
+    expect([bad.l2Min, bad.l2Max, bad.synMin, bad.synMax]).toEqual([
+      null,
+      null,
+      null,
+      null,
+    ]);
+    expect(bad.toJSON()).toBeUndefined();
   });
 });

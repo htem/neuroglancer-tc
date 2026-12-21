@@ -46,6 +46,7 @@ import {
   TwigCaptureState,
   TwigCaptureTab,
 } from "#src/layer/segmentation/twig_capture_tab.js";
+import type { TwigEdit } from "#src/layer/segmentation/twig_layer.js";
 import {
   TWIG_LINKAGE_JSON_KEY,
   TwigLinkageState,
@@ -674,6 +675,9 @@ export class SegmentationUserLayer extends Base {
   sliceViewRenderScaleHistogram = new RenderScaleHistogram();
   sliceViewRenderScaleTarget = trackableRenderScaleTarget(1);
   codeVisible = new TrackableBoolean(true);
+
+  /** Graph edits made from the Twig panes; see TwigEdit. Never serialised. */
+  twigEdits = new Signal<(edit: TwigEdit) => void>();
 
   graphConnection = new WatchableValue<
     SegmentationGraphSourceConnection | undefined

@@ -29,6 +29,7 @@ import {
 import type { Shape } from "#src/layer/segmentation/twig_inference/volume_ops.js";
 import {
   PATCH_VOXELS,
+  checkBlankSections,
   emZeroFrac,
   organelleFeatures,
   presentLabels,
@@ -147,5 +148,39 @@ describe("the byte unpack pass", () => {
     expect(code).toContain("if (e < 884736u)");
     expect(code).toContain("if (e < 294912u) { dst[e] = lut[b]; }");
     expect(code).toContain("w >= 221184u");
+  });
+});
+
+describe("checkBlankSections (as twigcapture em_gaps.check_blank_sections)", () => {
+  const SEC = 128 * 128;
+  const patch = (blank: number[]) => {
+    const em = new Uint8Array(18 * SEC);
+    for (let z = 0; z < 18; ++z)
+      if (!blank.includes(z)) em.fill(z + 1, z * SEC, (z + 1) * SEC);
+    return em;
+  };
+  it("keeps two blank sections away from the contact, out of the zero fraction", () => {
+    expect(checkBlankSections(patch([3, 4]))).toEqual({
+      blankSections: 2,
+      zerosRest: 0,
+      voxelsRest: 16 * SEC,
+    });
+  });
+  it("drops a blank centre section or neighbour", () => {
+    for (const z of [8, 9, 10])
+      expect(checkBlankSections(patch([z]))).toBeNull();
+    expect(checkBlankSections(patch([7]))?.blankSections).toBe(1);
+  });
+  it("counts a partial blank towards the zero fraction", () => {
+    const em = patch([]);
+    em.fill(0, 2 * SEC, 2 * SEC + SEC / 2);
+    expect(checkBlankSections(em)).toEqual({
+      blankSections: 0,
+      zerosRest: SEC / 2,
+      voxelsRest: 18 * SEC,
+    });
+  });
+  it("drops an all-blank patch", () => {
+    expect(checkBlankSections(new Uint8Array(18 * SEC))).toBeNull();
   });
 });

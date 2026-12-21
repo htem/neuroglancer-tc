@@ -108,6 +108,8 @@ export interface SelectorSettings {
   maxCandidateL2: number;
   /** 2: saved after partners were uncapped (see loadSettings). */
   l2LimitVersion?: number;
+  /** 2: saved after the split scan grew to the offline one (see loadSettings). */
+  splitScanVersion?: number;
   /** contact_gap_voxels: 0 (touching only), 1 (default) or 2. */
   contactGap: number;
   /** The WebGPU network's storage precision: "f32" (default) or "f16". */
@@ -134,6 +136,7 @@ const DEFAULT_SETTINGS: SelectorSettings = {
   maxSites: 8,
   maxCandidateL2: NO_L2_LIMIT,
   l2LimitVersion: 2,
+  splitScanVersion: 2,
   contactGap: TWIG_PARAMS.contactGap,
   gpuPrecision: "f32",
   earlyStop: false,
@@ -157,6 +160,14 @@ function loadSettings(): SelectorSettings {
       if (saved.l2LimitVersion !== 2) {
         saved.maxCandidateL2 = NO_L2_LIMIT;
         saved.l2LimitVersion = 2;
+      }
+      // Settings saved before the split scan grew carry the old default
+      // (30 nodes, tiles at 10); lift it once, keeping a scan someone chose.
+      if (saved.splitScanVersion !== 2) {
+        if (saved.splitNodes === 30) saved.splitNodes = SPLIT_DEFAULTS.nodes;
+        if (saved.splitTiledNodes === 10)
+          saved.splitTiledNodes = SPLIT_DEFAULTS.tiledNodes;
+        saved.splitScanVersion = 2;
       }
       // Level always starts at 1: a deeper search is chosen per session,
       // never carried over to the next visit.

@@ -1199,13 +1199,15 @@ export async function runTwigCapture(
           P.maxEmZeroFrac,
         );
         compact[i] = checked.patch;
-        const zf = emZeroFrac(checked.zeros, PATCH_VOXELS);
-        b.row.em_zero_frac = zf;
-        if (zf > P.maxEmZeroFrac || !checked.features) {
+        b.row.em_zero_frac = emZeroFrac(checked.zeros, PATCH_VOXELS);
+        // The worker refuses a patch with a blank centre section or neighbour,
+        // or too many zeros outside whole blank sections (checkBlankSections).
+        if (!checked.features) {
           b.row._reject = "em_zero_frac";
           return;
         }
         Object.assign(b.row, checked.features);
+        b.row.em_blank_sections = checked.blankSections ?? 0;
         scoreIdx.push(i);
       });
       timer.add("em_cutout", performance.now() - tEm);
