@@ -35,11 +35,48 @@
  * newer still, for orphan-first files: the candidate's hop, its depth from
  * the seed and its parent_root (null on neuron-first rows). `acc` (1/0), with
  * them: the walk merged the row, so it is on the chain Twig Capture lists. A table without
- * them lists orphan-first rows without their chains. Ids are strings:
- * they exceed 2^53.
+ * them lists orphan-first rows without their chains. `pc` and `pl` are
+ * optional too (v2.5, 2026-12-17): the CNN's pred_local and the L2 tree's
+ * pred_l2 (null where the tree did not score the row). `p` is still the
+ * score the run decided on. Ids are strings: they exceed 2^53.
  */
 
 export const CANDIDATE_TABLE_FILE = "candidates.json.gz";
+
+/**
+ * A run's time, sortable as text: the _YYYYMMDD_HHMMSS stamp in its file
+ * name, else the header timestamp's digits in the same shape.
+ */
+export function runStamp(e: { file: string; timestamp?: string }): string {
+  const m = /_(\d{8}_\d{6})\.json$/.exec(e.file);
+  if (m) return m[1];
+  const d = (e.timestamp ?? "").replace(/\D/g, "");
+  return d.length >= 14 ? `${d.slice(0, 8)}_${d.slice(8, 14)}` : "";
+}
+
+/**
+ * Catalog entries with each root's runs newest first, roots in the order
+ * they first appear. The tabs open the FIRST entry for a root, so this is
+ * what makes "type a root id" open its latest run whatever order the index
+ * was written in (make_orph_index.py wrote file-name order until
+ * 2026-12-17, so a re-run seed opened its oldest run).
+ */
+export function newestFirstPerRoot<
+  T extends { file: string; root_id: string; timestamp?: string },
+>(entries: readonly T[]): T[] {
+  const byRoot = new Map<string, T[]>();
+  for (const e of entries) {
+    const list = byRoot.get(e.root_id);
+    if (list === undefined) byRoot.set(e.root_id, [e]);
+    else list.push(e);
+  }
+  const out: T[] = [];
+  for (const list of byRoot.values()) {
+    list.sort((a, b) => (runStamp(a) < runStamp(b) ? 1 : runStamp(a) > runStamp(b) ? -1 : 0));
+    out.push(...list);
+  }
+  return out;
+}
 
 export interface TableFile {
   file: string;
@@ -57,6 +94,10 @@ export interface TableCandidate {
   id: string;
   target_segment_id: string;
   prob_merge: number;
+  /** v2.5 tables only: the CNN's probability. */
+  pred_local?: number;
+  /** v2.5 tables only: the L2 tree's; null where it did not score the row. */
+  pred_l2?: number | null;
   num_l2_nodes: number;
   cand_size_um3: number | null;
   contact_voxels: number | null;
@@ -145,6 +186,7 @@ export function rowsFromTable(obj: unknown): CandidateTable {
     const dep = col("dep", i);
     const par = col("par", i);
     const acc = col("acc", i);
+    const pc = col("pc", i);
     rows[i] = {
       id: String(t.id[i]),
       target_segment_id: String(t.seg[i]),
@@ -162,6 +204,9 @@ export function rowsFromTable(obj: unknown): CandidateTable {
       ...(dep == null ? {} : { depth: Number(dep) }),
       ...(par == null || par === "" ? {} : { parent_root: String(par) }),
       ...(acc == null ? {} : { accepted: acc === 1 }),
+      ...(pc == null ? {} : { pred_local: Number(pc) }),
+      // Present (possibly null) only in a v2.5 table: null = not L2-scored.
+      ...(Array.isArray(t.pl) ? { pred_l2: col("pl", i) } : {}),
       _file: file?.file ?? "",
       _root: file?.root_id ?? "",
       _lite: true,

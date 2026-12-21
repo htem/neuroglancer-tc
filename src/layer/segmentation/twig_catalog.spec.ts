@@ -31,6 +31,9 @@ describe("result file names", () => {
     expect(listedFile(OLD_MERGE, MERGE_RESULT_FILE_PATTERN)?.root_id).toBe(
       "648518347555941346",
     );
+    expect(
+      listedFile(`ext_${MERGE}`, MERGE_RESULT_FILE_PATTERN)?.root_id,
+    ).toBe("648518347555941346");
     expect(listedFile(SPLIT, MERGE_RESULT_FILE_PATTERN)).toBeUndefined();
     expect(listedFile("index.json", MERGE_RESULT_FILE_PATTERN)).toBeUndefined();
   });

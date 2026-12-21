@@ -18,6 +18,9 @@ import { describe, expect, it } from "vitest";
 import type { ChainRow } from "#src/layer/segmentation/twig_linkage_chains.js";
 import {
   ancestry,
+  branchNodes,
+  branchSegments,
+  buildBranches,
   buildChains,
   chainElements,
   chainSegments,
@@ -68,6 +71,14 @@ describe("ancestry", () => {
   it("prefers the accepted row when a segment was proposed twice", () => {
     const again = link("h4_cand_9", "a", "a2", 0.3);
     expect(rowsByTarget([again, a]).get("a")).toBe(a);
+  });
+  it("prefers accepted over first-scored when every row has a depth", () => {
+    // v2.5 orphan files: depth on every row; a hop-1 row cut by the cap,
+    // then the same segment accepted on hop 2.
+    const cut = link("h1", "s", SEED, 0.913, { depth: 1, accepted: false });
+    const ok = link("h2", "s", SEED, 0.9925, { depth: 1, accepted: true });
+    expect(rowsByTarget([cut, ok]).get("s")).toBe(ok);
+    expect(rowsByTarget([ok, cut]).get("s")).toBe(ok);
   });
 });
 
@@ -145,5 +156,46 @@ describe("chainSegments", () => {
   it("is every segment of the chain, seed first, once each", () => {
     const [chain] = buildChains(all, all, SEED, PATH);
     expect(chainSegments(chain)).toEqual([SEED, "a", "b", "cell"]);
+  });
+});
+
+describe("buildBranches", () => {
+  it("lists a shared prefix once, with the fork under it", () => {
+    const a = link("a", "A", SEED, 0.9);
+    const b = link("b", "B", "A", 0.8);
+    const c = link("c", "C", "B", 0.5);
+    const d = link("d", "D", "B", 0.7);
+    const e = link("e", "E", SEED, 0.95);
+    const all = [a, b, c, d, e];
+    const chains = buildChains(all, [d, e, c], SEED);
+    expect(chains.map((ch) => ch.key)).toEqual(["d", "e", "c"]);
+    const branches = buildBranches(chains);
+    expect(branches.map((br) => br.key)).toEqual(["a", "e"]);
+    const [ab, eb] = branches;
+    expect(branchNodes(ab).map((n) => [n.row.id, n.depth])).toEqual([
+      ["a", 1],
+      ["b", 2],
+      ["d", 3],
+      ["c", 3],
+    ]);
+    expect(ab.nLinks).toBe(4);
+    expect(ab.maxDepth).toBe(3);
+    expect(ab.chains).toHaveLength(2);
+    expect(ab.probability).toBeCloseTo(0.9 * 0.8 * 0.7);
+    expect(ab.root.children[0].children.map((n) => n.pathProbability)).toEqual([
+      expect.closeTo(0.9 * 0.8 * 0.7),
+      expect.closeTo(0.9 * 0.8 * 0.5),
+    ]);
+    expect(branchSegments(ab)).toEqual([SEED, "A", "B", "D", "C"]);
+    expect(eb.nLinks).toBe(1);
+  });
+
+  it("marks the cell end", () => {
+    const a = link("a", "A", SEED, 0.9);
+    const b = link("b", "B", "A", 0.8, { is_cell: true });
+    const c = link("c", "C", "A", 0.8);
+    const [br] = buildBranches(buildChains([a, b, c], [b, c], SEED));
+    expect(br.reachesCell).toBe(true);
+    expect(branchNodes(br).map((n) => n.isCell)).toEqual([false, true, false]);
   });
 });

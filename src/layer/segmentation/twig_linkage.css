@@ -367,3 +367,11 @@
 .neuroglancer-twig-linkage-chain-body .neuroglancer-twig-linkage-row {
   border-top-color: #2a2a2a;
 }
+
+/* v2.5: the other probability (CNN or +L2) beside a link's number. */
+.neuroglancer-twig-linkage-prob-alt {
+  font-family: monospace;
+  font-size: 85%;
+  color: #999;
+  white-space: nowrap;
+}

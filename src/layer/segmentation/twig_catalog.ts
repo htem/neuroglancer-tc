@@ -27,12 +27,13 @@
 
 /**
  * Merge result files: <root>_<YYYYmmdd>_<HHMMSS>.json as run_twigcapture.py
- * writes them, plus the amp_results_ prefix it used before 2026-09-30,
+ * writes them, ext_<root>_... as run_twigcapture_walk.py --mode extend does,
+ * plus the amp_results_ prefix it used before 2026-09-30,
  * because directories written under the old name are still served. A
  * split_* name does not match.
  */
 export const MERGE_RESULT_FILE_PATTERN =
-  /^(?:amp_results_)?(\d+)_(\d{8})_(\d{6})\.json$/;
+  /^(?:amp_results_|ext_)?(\d+)_(\d{8})_(\d{6})\.json$/;
 
 /** Split result files: split_<root>_<YYYYmmdd>_<HHMMSS>.json. */
 export const SPLIT_RESULT_FILE_PATTERN = /^split_(\d+)_(\d{8})_(\d{6})\.json$/;

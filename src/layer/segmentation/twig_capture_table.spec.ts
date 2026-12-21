@@ -9,6 +9,7 @@ import {
   passesRange,
   rangeValue,
   rowsFromTable,
+  newestFirstPerRoot,
 } from "#src/layer/segmentation/twig_capture_table.js";
 
 const TABLE = {
@@ -136,5 +137,21 @@ describe("candidate table", () => {
     expect(rangeValue(t.rows[0], "sites")).toBe(2);
     expect(rangeValue(t.rows[0], "em")).toBe(150);
     expect(rowsFromTable(TABLE).rows[0].contact_sites_found).toBeNull();
+  });
+});
+
+describe("newestFirstPerRoot", () => {
+  it("puts each root's newest run first, whatever the index order", () => {
+    const e = (file: string, root_id: string) => ({ file, root_id });
+    const out = newestFirstPerRoot([
+      e("orph_7_20261217_121407.json", "7"),
+      e("5_20261201_000000.json", "5"),
+      e("orph_7_20261217_130617.json", "7"),
+    ]);
+    expect(out.map((x) => x.file)).toEqual([
+      "orph_7_20261217_130617.json",
+      "orph_7_20261217_121407.json",
+      "5_20261201_000000.json",
+    ]);
   });
 });

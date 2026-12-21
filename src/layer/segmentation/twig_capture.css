@@ -750,3 +750,12 @@ button.neuroglancer-twig-selector-split:hover:not(:disabled),
   background: var(--twig-selector-fill);
   filter: brightness(1.25);
 }
+
+/* v2.5: the other probability (CNN or +L2) beside the row's number, small
+   and grey so the score the list uses stays the one that reads first. */
+.neuroglancer-twig-capture-prob-alt {
+  font-family: monospace;
+  font-size: 85%;
+  color: #999;
+  white-space: nowrap;
+}

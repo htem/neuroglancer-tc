@@ -39,6 +39,8 @@ export interface ChainRow {
   prob_merge: number;
   is_cell?: boolean;
   depth?: number;
+  /** run_twigcapture_v2_orph.py: the walk merged this row. */
+  accepted?: boolean;
 }
 
 export interface Chain<T extends ChainRow> {
@@ -81,15 +83,20 @@ export function ancestry<T extends ChainRow>(
 
 /**
  * Rows by the segment they propose. A segment proposed twice (two hops
- * found it) keeps the row the walk accepted -- the one with a `depth` --
- * as run_twigcapture_v2_orph.py does when it computes path_probability.
+ * found it) keeps the row the walk accepted, as run_twigcapture_v2_orph.py
+ * does when it computes path_probability: `accepted: true` where the file
+ * has it; otherwise (older files, which set depth only on accepted rows) the
+ * one with a `depth`. Newer files set depth on EVERY row, so depth alone
+ * picked the first-scored row -- e.g. a hop-1 row cut by the per-hop cap
+ * instead of the same segment's accepted hop-2 row (fixed 2026-12-17).
  */
 export function rowsByTarget<T extends ChainRow>(rows: readonly T[]) {
+  const rank = (r: T) =>
+    r.accepted === true ? 2 : r.accepted === undefined && r.depth !== undefined ? 1 : 0;
   const m = new Map<string, T>();
   for (const r of rows) {
     const had = m.get(r.target_segment_id);
-    if (had === undefined || (had.depth === undefined && r.depth !== undefined))
-      m.set(r.target_segment_id, r);
+    if (had === undefined || rank(r) > rank(had)) m.set(r.target_segment_id, r);
   }
   return m;
 }
@@ -98,13 +105,14 @@ function makeChain<T extends ChainRow>(
   links: T[],
   seed: string,
   isCellPath: boolean,
+  score: (r: T) => number,
 ): Chain<T> {
   const last = links[links.length - 1];
   return {
     key: last.id,
     seed,
     links,
-    probability: links.reduce((p, l) => p * l.prob_merge, 1),
+    probability: links.reduce((p, l) => p * score(l), 1),
     reachesCell: last.is_cell === true || isCellPath,
     isCellPath,
   };
@@ -123,6 +131,8 @@ export function buildChains<T extends ChainRow>(
   shown: readonly T[],
   seed: string,
   pathToCell?: readonly string[],
+  /** A link's probability; the chain's is their product. Default prob_merge. */
+  score: (r: T) => number = (r) => r.prob_merge,
 ): Chain<T>[] {
   const byTarget = rowsByTarget(all);
   const out: Chain<T>[] = [];
@@ -141,7 +151,7 @@ export function buildChains<T extends ChainRow>(
       links.push(r);
     }
     if (links.some((l) => shownSet.has(l))) {
-      out.push(makeChain(links, seed, true));
+      out.push(makeChain(links, seed, true, score));
       onCellPath = new Set(links);
     }
   }
@@ -152,7 +162,7 @@ export function buildChains<T extends ChainRow>(
   for (const r of shown) if (r.parent_root) parents.add(r.parent_root);
   for (const r of shown) {
     if (parents.has(r.target_segment_id) || onCellPath.has(r)) continue;
-    out.push(makeChain(ancestry(r, byTarget, seed), seed, false));
+    out.push(makeChain(ancestry(r, byTarget, seed), seed, false, score));
   }
   return out;
 }
@@ -201,5 +211,123 @@ export function chainSegments(chain: Chain<ChainRow>): string[] {
   const out: string[] = [];
   for (const s of [chain.seed, ...chain.links.map((l) => l.target_segment_id)])
     if (s && !out.includes(s)) out.push(s);
+  return out;
+}
+
+/** One link in a branch tree. */
+export interface TreeNode<T extends ChainRow> {
+  row: T;
+  /** 1 for the link that touches the seed. */
+  depth: number;
+  /** Product of the scores from the seed down to and including this link. */
+  pathProbability: number;
+  /** The last link of a chain that reaches a cell. */
+  isCell: boolean;
+  children: TreeNode<T>[];
+}
+
+/**
+ * The chains that share a first link, drawn as one tree: a prefix two
+ * chains share (a -> b -> c, a -> b -> d) appears once, with the fork under
+ * it. One branch per distinct hop-1 link.
+ */
+export interface Branch<T extends ChainRow> {
+  /** Stable while the file is open: the id of the hop-1 row. */
+  key: string;
+  seed: string;
+  root: TreeNode<T>;
+  /** The chains it merges, in list order. */
+  chains: Chain<T>[];
+  /** The best chain's probability. */
+  probability: number;
+  reachesCell: boolean;
+  isCellPath: boolean;
+  /** Distinct links in the tree. */
+  nLinks: number;
+  /** The longest chain's hop count. */
+  maxDepth: number;
+}
+
+/**
+ * Merge chains into branches. Order is kept: branches, and the children
+ * under each link, come in the order of the first chain through them, so
+ * the sort control (and the path to the cell first) still decides it.
+ */
+export function buildBranches<T extends ChainRow>(
+  chains: readonly Chain<T>[],
+  score: (r: T) => number = (r) => r.prob_merge,
+): Branch<T>[] {
+  const branches = new Map<string, Branch<T>>();
+  for (const chain of chains) {
+    if (chain.links.length === 0) continue;
+    const first = chain.links[0];
+    let branch = branches.get(first.id);
+    if (branch === undefined) {
+      branch = {
+        key: first.id,
+        seed: chain.seed,
+        root: {
+          row: first,
+          depth: 1,
+          pathProbability: score(first),
+          isCell: false,
+          children: [],
+        },
+        chains: [],
+        probability: chain.probability,
+        reachesCell: false,
+        isCellPath: false,
+        nLinks: 1,
+        maxDepth: 0,
+      };
+      branches.set(first.id, branch);
+    }
+    branch.chains.push(chain);
+    branch.probability = Math.max(branch.probability, chain.probability);
+    branch.reachesCell ||= chain.reachesCell;
+    branch.isCellPath ||= chain.isCellPath;
+    branch.maxDepth = Math.max(branch.maxDepth, chain.links.length);
+    let node = branch.root;
+    for (let i = 1; i < chain.links.length; i++) {
+      const row = chain.links[i];
+      let child = node.children.find((c) => c.row.id === row.id);
+      if (child === undefined) {
+        child = {
+          row,
+          depth: i + 1,
+          pathProbability: node.pathProbability * score(row),
+          isCell: false,
+          children: [],
+        };
+        node.children.push(child);
+        branch.nLinks++;
+      }
+      node = child;
+    }
+    if (chain.reachesCell) node.isCell = true;
+  }
+  return [...branches.values()];
+}
+
+/** A branch's nodes, depth first, in display order. */
+export function branchNodes<T extends ChainRow>(
+  branch: Branch<T>,
+): TreeNode<T>[] {
+  const out: TreeNode<T>[] = [];
+  const walk = (n: TreeNode<T>) => {
+    out.push(n);
+    for (const c of n.children) walk(c);
+  };
+  walk(branch.root);
+  return out;
+}
+
+/** Every segment of a branch, seed first: what showing it displays. */
+export function branchSegments(branch: Branch<ChainRow>): string[] {
+  const out = [branch.seed];
+  for (const n of branchNodes(branch)) {
+    const s = n.row.target_segment_id;
+    if (s && !out.includes(s)) out.push(s);
+  }
   return out;
 }

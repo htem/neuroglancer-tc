@@ -135,6 +135,7 @@ import {
   CANDIDATE_TABLE_FILE,
   fetchCandidateTable,
   emptyRanges,
+  newestFirstPerRoot,
   passesRange,
   RANGE_KEYS,
   rangeValue,
@@ -197,6 +198,11 @@ export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
  *                runs, and a followed-forward root means the file may be
  *                named after a successor. This is what makes the tab
  *                non-empty.
+ *   minHops      Twig Linkage: chains with at least this many links; absent = 1.
+ *   score        "cnn" when the shared view ranks and filters on the CNN's
+ *                probability (pred_local) instead of the default "l2", the
+ *                score the run decided on (prob_merge: the L2 tree's where
+ *                it ran). Same thing on files without L2 scores.
  *   maxProb      upper bound on p; with minProb a range. Links made before
  *                2026-12-09 may carry probOp "<=" instead, read as 0..minProb.
  *   l2Min, l2Max, synMin, synMax, sitesMin, sitesMax, contactMin,
@@ -256,6 +262,10 @@ export class TwigCaptureState {
    */
   review = "none";
   sortKey = "prob";
+  /** "l2" (prob_merge, the decided score) | "cnn" (pred_local). */
+  score = "l2";
+  /** Twig Linkage: chains with at least this many links. */
+  minHops = 1;
   /** Min-max ranges on candidate fields; null = no bound on that side. */
   ranges: Record<RangeKey, Range> = emptyRanges();
   /** SeaTable neuron filters: field -> value; absent means any. */
@@ -275,6 +285,8 @@ export class TwigCaptureState {
     if (this.gap !== "any") x.gap = this.gap;
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "prob") x.sortKey = this.sortKey;
+    if (this.score !== "l2") x.score = this.score;
+    if (this.minHops !== 1) x.minHops = this.minHops;
     for (const k of RANGE_KEYS) {
       const [lo, hi] = this.ranges[k];
       if (lo !== null) x[`${k}Min`] = lo;
@@ -330,6 +342,11 @@ export class TwigCaptureState {
       : "none";
     if (["prob", "size", "contact", "synapses"].includes(o.sortKey))
       this.sortKey = o.sortKey;
+    this.score = o.score === "cnn" ? "cnn" : "l2";
+    this.minHops =
+      typeof o.minHops === "number" && o.minHops >= 1
+        ? Math.round(o.minHops)
+        : 1;
     this.ranges = emptyRanges();
     for (const k of RANGE_KEYS) {
       this.ranges[k] = [num(o[`${k}Min`]), num(o[`${k}Max`])];
@@ -372,6 +389,21 @@ export class TwigCaptureState {
  * a false merge too). It hid split_needed:neuron before.
  */
 const HIDDEN_SIDED_BUTTONS: ReadonlySet<string> = new Set<string>([]);
+
+/**
+ * Datastacks whose rows offer the "New neuron" button. BANC only for now
+ * (2026-12-17); add a datastack here to turn it on there. Hiding, not
+ * removing, as for HIDDEN_SIDED_BUTTONS: rows already tagged new_neuron are
+ * still read back, shown as chips and selectable in the review filter on
+ * every dataset -- only the button that would write a new one is withheld.
+ */
+const NEW_NEURON_DATASTACKS: ReadonlySet<string> = new Set<string>([
+  "brain_and_nerve_cord",
+]);
+
+function newNeuronOffered(datastack: string | undefined): boolean {
+  return datastack !== undefined && NEW_NEURON_DATASTACKS.has(datastack);
+}
 
 /**
  * Draw the per-candidate synapse line ("syn  orphan total 7  .  wide T 3/1
@@ -429,6 +461,14 @@ interface TwigCandidate {
   confidence?: number;
   prob_merge: number;
   pred_local?: number;
+  /**
+   * v2.5 (run_twigcapture_v2_5.py): the L2-context tree's probability,
+   * tree(logit(pred_local), L2 features). null where the tree did not score
+   * the row (l2_status says why), absent in older files. prob_merge is this
+   * where it is set, else pred_local.
+   */
+  pred_l2?: number | null;
+  l2_status?: string;
   pred_context?: number;
   coordinate_nm: [number, number, number];
   num_l2_nodes: number;
@@ -834,6 +874,16 @@ function fmt(x: number | null | undefined, digits = 3): string {
     : x.toFixed(digits);
 }
 
+/** The CNN's probability: pred_local, or prob_merge in files without it. */
+function cnnProb(c: TwigCandidate): number {
+  return c.pred_local ?? c.prob_merge;
+}
+
+/** Was the row written by a v2.5 run, i.e. does it carry an L2 field? */
+function hasL2Field(c: TwigCandidate): boolean {
+  return c.pred_l2 !== undefined;
+}
+
 export class TwigCaptureTab extends Tab {
   private results: TwigResult[] = [];
   private active: TwigResult | undefined;
@@ -1046,6 +1096,12 @@ export class TwigCaptureTab extends Tab {
   private gap = "any";
   private review = "none";
   private sortKey: "prob" | "size" | "contact" | "synapses" = "prob";
+  /**
+   * Which probability the "p" range, the probability sort and the row's
+   * number use: "l2" = prob_merge (the L2 tree's where it ran -- what the
+   * run decided on), "cnn" = pred_local. The other is shown small beside it.
+   */
+  private score: "l2" | "cnn" = "l2";
   private ranges: Record<RangeKey, Range> = emptyRanges();
   private boundControls: (() => void)[] = [];
 
@@ -1066,6 +1122,7 @@ export class TwigCaptureTab extends Tab {
     t.gap = this.gap;
     t.review = this.review;
     t.sortKey = this.sortKey;
+    t.score = this.score;
     t.ranges = copyRanges(this.ranges);
     t.neuron = { ...this.neuronFilters };
     t.changed.dispatch();
@@ -1082,6 +1139,7 @@ export class TwigCaptureTab extends Tab {
     this.gap = saved.gap;
     this.review = saved.review;
     this.sortKey = saved.sortKey as typeof this.sortKey;
+    this.score = saved.score === "cnn" ? "cnn" : "l2";
     this.ranges = copyRanges(saved.ranges);
     this.neuronFilters = { ...saved.neuron };
     const { element } = this;
@@ -1389,7 +1447,7 @@ export class TwigCaptureTab extends Tab {
         force,
         MERGE_RESULT_FILE_PATTERN,
       );
-      this.catalog = index.results as CatalogEntry[];
+      this.catalog = newestFirstPerRoot(index.results as CatalogEntry[]);
       this.rootInput.disabled = this.catalog.length === 0;
       this.allButton.disabled = this.catalog.length === 0;
       // A different catalog, or a forced reload: the table is stale.
@@ -1438,8 +1496,17 @@ export class TwigCaptureTab extends Tab {
    */
   private rebuildRootList() {
     removeChildren(this.rootList);
+    // One option per root: its newest run (first, see newestFirstPerRoot),
+    // which is what picking it opens. Every run of a root used to get its own
+    // option, all with the same value, so they looked choosable but were not.
+    const runs = new Map<string, number>();
+    for (const e of this.catalog)
+      runs.set(e.root_id, (runs.get(e.root_id) ?? 0) + 1);
+    const listed = new Set<string>();
     for (const entry of this.catalog) {
       if (!this.neuronPasses(entry.root_id)) continue;
+      if (listed.has(entry.root_id)) continue;
+      listed.add(entry.root_id);
       const option = document.createElement("option");
       option.value = entry.root_id;
       const bits: string[] = [];
@@ -1449,6 +1516,8 @@ export class TwigCaptureTab extends Tab {
       if (entry.n_review !== undefined)
         bits.push(`${entry.n_review} to review`);
       if (entry.timestamp) bits.push(entry.timestamp.slice(0, 10));
+      const n = runs.get(entry.root_id) ?? 1;
+      if (n > 1) bits.push(`newest of ${n} runs`);
       option.label = bits.join(", ");
       this.rootList.appendChild(option);
     }
@@ -1924,7 +1993,7 @@ export class TwigCaptureTab extends Tab {
     };
     addRange(
       "p",
-      "Merge probability",
+      "Merge probability: the score chosen under 'score' (+L2 or CNN)",
       0.05,
       () => [this.minProb, this.maxProb],
       ([a, b]) => {
@@ -1990,6 +2059,28 @@ export class TwigCaptureTab extends Tab {
       row.appendChild(wrap);
       return sel;
     };
+
+    // One switch for which probability the list uses, rather than two
+    // probability filters: "p" range, probability sort and each row's
+    // number follow it, and the other score is shown small on the row.
+    const scoreSelect = addFacet(
+      "score",
+      "Which probability the p range, the probability sort and each row's " +
+        "number use. +L2: the score the run decided on (v2.5: the L2-context " +
+        "tree on top of the CNN; rows the tree skipped keep the CNN's). CNN: " +
+        "the CNN alone. Disabled for results without L2 scores, where the " +
+        "two are the same.",
+      [
+        ["l2", "+L2"],
+        ["cnn", "CNN"],
+      ],
+      () => this.score,
+      (v) => (this.score = v === "cnn" ? "cnn" : "l2"),
+    );
+    this.boundControls.push(() => {
+      scoreSelect.value = this.score;
+      scoreSelect.disabled = !this.sourceRows().some(hasL2Field);
+    });
 
     this.mitoSelect = addFacet(
       "mito",
@@ -2270,7 +2361,7 @@ export class TwigCaptureTab extends Tab {
     if (
       candidate._lite &&
       candidate.parent_root === undefined &&
-      (candidate._file ?? "").startsWith("orph_")
+      /^(?:orph|ext)_/.test(candidate._file ?? "")
     ) {
       void this.showBranchFromFile(candidate);
     }
@@ -4005,7 +4096,7 @@ export class TwigCaptureTab extends Tab {
           "contains a false merge, to split later.",
         ],
       ];
-      {
+      if (newNeuronOffered(result.dataset ?? this.listDataset())) {
         verdicts.unshift([
           "new_neuron",
           "New neuron",
@@ -4679,6 +4770,7 @@ export class TwigCaptureTab extends Tab {
         this.gap,
         this.review,
         this.sortKey,
+        this.score,
         this.neuronFiltersActive() ? this.neuronFilters : null,
         this.neuronMeta?.generated ?? null,
       ]);
@@ -4702,10 +4794,16 @@ export class TwigCaptureTab extends Tab {
     return this.filterAndSort(this.sourceRows());
   }
 
+  /** The probability the list filters and sorts on (see `score`). */
+  private scoreOf(c: TwigCandidate): number {
+    return this.score === "cnn" ? cnnProb(c) : c.prob_merge;
+  }
+
   private filterAndSort(source: TwigCandidate[]): TwigCandidate[] {
     const rows = source.filter((c) => {
       if (!isActionable(c)) return false;
-      if (!passesRange(c.prob_merge, this.minProb, this.maxProb)) return false;
+      if (!passesRange(this.scoreOf(c), this.minProb, this.maxProb))
+        return false;
       // Neuron filters pick neurons, so they apply to the all-neurons list
       // only; an opened neuron was chosen explicitly.
       if (c._lite && !this.neuronPasses(c._root ?? "")) return false;
@@ -4751,8 +4849,9 @@ export class TwigCaptureTab extends Tab {
       return true;
     });
     const key = this.sortKey;
+    const sc = (c: TwigCandidate) => this.scoreOf(c);
     rows.sort((a, b) => {
-      if (key === "prob") return b.prob_merge - a.prob_merge;
+      if (key === "prob") return sc(b) - sc(a);
       if (key === "size")
         return (b.cand_size_um3 ?? 0) - (a.cand_size_um3 ?? 0);
       if (key === "synapses") {
@@ -4760,7 +4859,7 @@ export class TwigCaptureTab extends Tab {
         // Ties are the common case -- most candidates carry no synapses at
         // all -- so fall through to probability rather than leaving hundreds
         // of rows in whatever order the file happened to list them.
-        return d !== 0 ? d : b.prob_merge - a.prob_merge;
+        return d !== 0 ? d : sc(b) - sc(a);
       }
       return (b.contact_voxels ?? 0) - (a.contact_voxels ?? 0);
     });
@@ -5324,8 +5423,30 @@ export class TwigCaptureTab extends Tab {
 
     const prob = document.createElement("span");
     prob.classList.add("neuroglancer-twig-capture-prob");
-    prob.textContent = fmt(candidate.prob_merge);
+    prob.textContent = fmt(this.scoreOf(candidate));
     main.appendChild(prob);
+    // v2.5 rows: the other score, small, so a disagreement between the CNN
+    // and the L2 tree (a rescue or a veto) is visible without switching.
+    if (hasL2Field(candidate)) {
+      const alt = document.createElement("span");
+      alt.classList.add("neuroglancer-twig-capture-prob-alt");
+      const l2 = candidate.pred_l2;
+      const why = candidate.l2_status ? ` (l2_status: ${candidate.l2_status})` : "";
+      if (this.score === "cnn") {
+        alt.textContent = l2 == null ? "no L2" : `+L2 ${fmt(l2)}`;
+        alt.title =
+          l2 == null
+            ? `The L2 tree did not score this row${why}; the run used the CNN's ${fmt(cnnProb(candidate))}.`
+            : `With L2 context: ${fmt(l2)}, the score the run decided on.`;
+      } else {
+        alt.textContent = l2 == null ? "CNN only" : `CNN ${fmt(cnnProb(candidate))}`;
+        alt.title =
+          l2 == null
+            ? `The L2 tree did not score this row${why}: the number is the CNN's.`
+            : `The CNN alone: ${fmt(cnnProb(candidate))}. The number is the L2 tree's.`;
+      }
+      main.appendChild(alt);
+    }
 
     const id = document.createElement("span");
     id.classList.add("neuroglancer-twig-capture-id");
@@ -5736,7 +5857,8 @@ export class TwigCaptureTab extends Tab {
         const mine = sided.filter(
           ([verdict, , which]) =>
             which.includes(side) &&
-            !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`),
+            !HIDDEN_SIDED_BUTTONS.has(`${verdict}:${role}`) &&
+            (verdict !== "new_neuron" || newNeuronOffered(this.listDataset())),
         );
         // `mark` is still needed: it decides whether "New neuron" is
         // offered at all (a cell already in a proofreading table is not a

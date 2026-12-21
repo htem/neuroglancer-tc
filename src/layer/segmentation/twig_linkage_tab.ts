@@ -75,12 +75,19 @@ import {
   decisionsAllowed,
 } from "#src/layer/segmentation/twig_capture_decisions.js";
 import { datasetForUrls } from "#src/layer/segmentation/twig_inference/datasets.js";
-import type { Chain } from "#src/layer/segmentation/twig_linkage_chains.js";
-import {
-  buildChains,
-  chainElements,
-  chainSegments,
+import type {
+  Branch,
+  Chain,
+  TreeNode,
 } from "#src/layer/segmentation/twig_linkage_chains.js";
+import {
+  ancestry,
+  branchSegments,
+  buildBranches,
+  buildChains,
+  rowsByTarget,
+} from "#src/layer/segmentation/twig_linkage_chains.js";
+import { newestFirstPerRoot } from "#src/layer/segmentation/twig_capture_table.js";
 import type { LocalResultJson } from "#src/layer/segmentation/twig_local_results.js";
 import {
   isChained,
@@ -200,6 +207,13 @@ interface TwigCandidate {
   confidence?: number;
   prob_merge: number;
   pred_local?: number;
+  /**
+   * v2.5: the L2-context tree's probability; null where the tree did not
+   * score the row (l2_status says why), absent in older files. prob_merge is
+   * this where it is set, else pred_local. As in twig_capture_tab.ts.
+   */
+  pred_l2?: number | null;
+  l2_status?: string;
   pred_context?: number;
   coordinate_nm: [number, number, number];
   num_l2_nodes: number;
@@ -510,10 +524,11 @@ async function fetchDirectoryListing(base: string): Promise<CatalogEntry[]> {
     // Take the last path component: Apache emits absolute hrefs, nginx
     // relative ones, and a query string is used for column sorting.
     const file = decodeURIComponent(href.split("?")[0].split("/").pop() ?? "");
-    // <root>_<YYYYmmdd>_<HHMMSS>.json as run_twigcapture.py writes it, plus
+    // <root>_<YYYYmmdd>_<HHMMSS>.json as run_twigcapture.py writes it,
+    // ext_<root>_... from run_twigcapture_walk.py --mode extend, plus
     // the amp_results_ prefix it used before 2026-09-30, because directories
     // written under the old name are still served.
-    const m = /^(?:amp_results_)?(\d+)_(\d{8})_(\d{6})\.json$/.exec(file);
+    const m = /^(?:amp_results_|ext_)?(\d+)_(\d{8})_(\d{6})\.json$/.exec(file);
     if (m === null || seen.has(file)) continue;
     seen.add(file);
     entries.push({
@@ -552,6 +567,16 @@ function candSynapses(c: TwigCandidate): number {
   if (c.cand_synapses_total != null) return c.cand_synapses_total;
   const w = c.synapses_wide ?? c.synapses_context ?? c.synapses_local;
   return w === null || w === undefined ? 0 : w.cand_pre + w.cand_post;
+}
+
+/** The CNN's probability: pred_local, or prob_merge in files without it. */
+function cnnProb(c: TwigCandidate): number {
+  return c.pred_local ?? c.prob_merge;
+}
+
+/** Written by a v2.5 run, i.e. carries an L2 field (possibly null)? */
+function hasL2Field(c: TwigCandidate): boolean {
+  return c.pred_l2 !== undefined;
 }
 
 function fmt(x: number | null | undefined, digits = 3): string {
@@ -632,6 +657,16 @@ export class TwigLinkageTab extends Tab {
   private mito = "any";
   private review = "any";
   private sortKey: "prob" | "size" | "contact" | "synapses" = "prob";
+  /**
+   * Which probability the p filter, the probability sort, each link's number
+   * and the chain probability use: "l2" = prob_merge (the L2 tree's where it
+   * ran), "cnn" = pred_local. Shared with Twig Capture through
+   * layer.twigCapture, like the other filters here.
+   */
+  private score: "l2" | "cnn" = "l2";
+  /** Chains with at least this many links (the "hop ≥" box). */
+  private minHops = 1;
+  private scoreSelect: HTMLSelectElement | undefined;
 
   /**
    * Copy the tab's shareable fields onto the layer, so a link carries them.
@@ -648,6 +683,8 @@ export class TwigLinkageTab extends Tab {
     t.mito = this.mito;
     t.review = this.review;
     t.sortKey = this.sortKey;
+    t.score = this.score;
+    t.minHops = this.minHops;
     t.changed.dispatch();
   }
 
@@ -660,6 +697,8 @@ export class TwigLinkageTab extends Tab {
     this.mito = saved.mito;
     this.review = saved.review;
     this.sortKey = saved.sortKey as typeof this.sortKey;
+    this.score = saved.score === "cnn" ? "cnn" : "l2";
+    this.minHops = saved.minHops;
     const { element } = this;
     element.classList.add("neuroglancer-twig-linkage-tab");
     element.appendChild(this.makeCatalogRow());
@@ -944,7 +983,7 @@ export class TwigLinkageTab extends Tab {
         index = { results: await fetchDirectoryListing(base) };
       }
       const results = Array.isArray(index?.results) ? index.results : [];
-      this.catalog = results as CatalogEntry[];
+      this.catalog = newestFirstPerRoot(results as CatalogEntry[]);
       this.rootInput.disabled = this.catalog.length === 0;
       this.catalogStatus.textContent = `${this.catalog.length} file(s)`;
       this.catalogStatus.title = index?.generated
@@ -963,13 +1002,22 @@ export class TwigLinkageTab extends Tab {
         void this.loadUrl(base + want);
       }
       removeChildren(this.rootList);
+      // One option per root, its newest run: picking a root opens that.
+      const runs = new Map<string, number>();
+      for (const e of this.catalog)
+        runs.set(e.root_id, (runs.get(e.root_id) ?? 0) + 1);
+      const listed = new Set<string>();
       for (const entry of this.catalog) {
+        if (listed.has(entry.root_id)) continue;
+        listed.add(entry.root_id);
         const option = document.createElement("option");
         option.value = entry.root_id;
         const bits = [`${entry.candidate_count ?? "?"} cands`];
         if (entry.n_review !== undefined)
           bits.push(`${entry.n_review} to review`);
         if (entry.timestamp) bits.push(entry.timestamp.slice(0, 10));
+        const n = runs.get(entry.root_id) ?? 1;
+        if (n > 1) bits.push(`newest of ${n} runs`);
         option.label = bits.join(", ");
         this.rootList.appendChild(option);
       }
@@ -1072,6 +1120,18 @@ export class TwigLinkageTab extends Tab {
       },
       "Minimum merge probability",
     );
+    addNumber(
+      "hop ≥",
+      this.minHops,
+      1,
+      1,
+      50,
+      (v) => {
+        this.minHops = Number.isFinite(v) && v >= 1 ? Math.round(v) : 1;
+        this.publish();
+      },
+      "Only chains with at least this many links (hops from the orphan).",
+    );
     // Two facets, each a SELECT rather than checkboxes.
     //
     // hide-mito and mito-only were a pair of booleans that could both be
@@ -1111,6 +1171,21 @@ export class TwigLinkageTab extends Tab {
       row.appendChild(wrap);
       return sel;
     };
+
+    this.scoreSelect = addFacet(
+      "score",
+      "Which probability the p filter, the probability sort, each link's " +
+        "number and the chain probability use. +L2: the score the run " +
+        "decided on (v2.5: the L2-context tree on top of the CNN; links the " +
+        "tree skipped keep the CNN's). CNN: the CNN alone. Disabled for " +
+        "results without L2 scores, where the two are the same.",
+      [
+        ["l2", "+L2"],
+        ["cnn", "CNN"],
+      ],
+      () => this.score,
+      (v) => (this.score = v === "cnn" ? "cnn" : "l2"),
+    );
 
     this.mitoSelect = addFacet(
       "mito",
@@ -1275,13 +1350,23 @@ export class TwigLinkageTab extends Tab {
     let ids: bigint[];
     try {
       if (candidate.parent_root !== undefined) {
-        // Orphan-first: the pair under review is (this hop, its PARENT), and
-        // neither is the seed once past hop 1. A link is focused on its own:
-        // the hop and the segment it joins, which touch. The whole chain is
-        // what clicking the chain's entry shows (showChain).
-        ids = [candidate.parent_root, candidate.target_segment_id].map((x) =>
-          BigInt(x),
-        );
+        // Orphan-first: the link and EVERYTHING it hangs from -- the orphan,
+        // then each earlier hop -- so hop 4 is seen attached to hops 3, 2, 1
+        // and the seed, not floating beside hop 3 alone (2026-12-17; it used
+        // to show only {parent, link}). Ancestry follows parent_root through
+        // the file's rows; a broken link stops it and the parent is kept.
+        const result = this.active!;
+        const seed = result.seed_id ?? result.root_id;
+        const branch = ancestry(
+          candidate,
+          rowsByTarget(result.candidates),
+          seed,
+        ).map((r) => r.target_segment_id);
+        const segs: string[] = [];
+        for (const x of [seed, candidate.parent_root, ...branch]) {
+          if (x && !segs.includes(x)) segs.push(x);
+        }
+        ids = segs.map((x) => BigInt(x));
       } else {
         // activeTargetRoot tracks merges made in this session; fall back to
         // the root recorded in the file.
@@ -1362,6 +1447,12 @@ export class TwigLinkageTab extends Tab {
    * the review facet when there are no decisions to filter on.
    */
   private renderFilters() {
+    if (this.scoreSelect !== undefined) {
+      this.scoreSelect.value = this.score;
+      this.scoreSelect.disabled = !(
+        this.active?.candidates.some(hasL2Field) ?? false
+      );
+    }
     if (this.mitoSelect !== undefined) this.mitoSelect.value = this.mito;
     if (this.reviewSelect !== undefined) {
       this.reviewSelect.value = this.review;
@@ -1923,11 +2014,16 @@ export class TwigLinkageTab extends Tab {
     }
   }
 
+  /** The probability the list filters, sorts and multiplies (see `score`). */
+  private scoreOf(c: TwigCandidate): number {
+    return this.score === "cnn" ? cnnProb(c) : c.prob_merge;
+  }
+
   private filtered(): TwigCandidate[] {
     const result = this.active;
     if (result === undefined) return [];
     const rows = result.candidates.filter((c) => {
-      if (c.prob_merge < this.minProb) return false;
+      if (this.scoreOf(c) < this.minProb) return false;
       // No L2-node filter. The candidate search already caps it at
       // max_candidate_l2_nodes (20), so every row here is a twig by
       // construction and the control only ever hid real candidates.
@@ -1954,8 +2050,9 @@ export class TwigLinkageTab extends Tab {
       return true;
     });
     const key = this.sortKey;
+    const sc = (c: TwigCandidate) => this.scoreOf(c);
     rows.sort((a, b) => {
-      if (key === "prob") return b.prob_merge - a.prob_merge;
+      if (key === "prob") return sc(b) - sc(a);
       if (key === "size")
         return (b.cand_size_um3 ?? 0) - (a.cand_size_um3 ?? 0);
       if (key === "synapses") {
@@ -1963,7 +2060,7 @@ export class TwigLinkageTab extends Tab {
         // Ties are the common case -- most candidates carry no synapses at
         // all -- so fall through to probability rather than leaving hundreds
         // of rows in whatever order the file happened to list them.
-        return d !== 0 ? d : b.prob_merge - a.prob_merge;
+        return d !== 0 ? d : sc(b) - sc(a);
       }
       return (b.contact_voxels ?? 0) - (a.contact_voxels ?? 0);
     });
@@ -2109,25 +2206,38 @@ export class TwigLinkageTab extends Tab {
     }
 
     if (this.isChainFile(result)) {
-      // One entry per chain; its links in its drop-down.
+      // One entry per hop-1 branch; its chains drawn as a tree, so a shared
+      // prefix (a -> b -> c, a -> b -> d) is listed once with the fork under it.
       const chains = this.chains(result, rows);
+      const branches = buildBranches(chains, (c) => this.scoreOf(c));
       this.countEl.textContent =
-        `${chains.length} chain(s)  ·  ` + this.countEl.textContent;
+        `${branches.length} branch(es), ${chains.length} chain end(s)  ·  ` +
+        this.countEl.textContent;
       if (this.openChainsFor !== result.name) {
-        // A new file: everything closed, except the chain a link points at.
+        // A new file: everything closed, except the branch a link points at.
         this.openChainsFor = result.name;
         this.openChains.clear();
         this.shownChain = undefined;
         const want = this.layer.twigCapture.candidate;
         const hit = want
-          ? chains.find((c) =>
-              c.links.some((l) => l.target_segment_id === want),
+          ? branches.find((br) =>
+              br.chains.some((c) =>
+                c.links.some((l) => l.target_segment_id === want),
+              ),
             )
           : undefined;
         if (hit !== undefined) this.openChains.add(hit.key);
       }
-      for (const chain of chains) {
-        this.listEl.appendChild(this.makeChainEntry(result, chain));
+      for (const branch of branches) {
+        this.listEl.appendChild(this.makeBranchEntry(result, branch));
+      }
+      if (chains.length === 0 && rows.length > 0) {
+        const none = document.createElement("div");
+        none.classList.add("neuroglancer-twig-linkage-hint");
+        none.textContent =
+          "No chain passes the hop ≥ and mito filters " +
+          `(${rows.length} link(s) pass the others).`;
+        this.listEl.appendChild(none);
       }
     } else {
       for (const candidate of rows) {
@@ -2217,26 +2327,37 @@ export class TwigLinkageTab extends Tab {
     result: TwigResult,
     rows: TwigCandidate[],
   ): Chain<TwigCandidate>[] {
-    return buildChains(
+    const chains = buildChains(
       result.candidates,
       rows,
       result.seed_id ?? result.root_id,
       result.path_to_cell,
+      (c) => this.scoreOf(c),
     );
+    // Chain-level filters. The row filter only sees a chain's END; its
+    // earlier links come back through ancestry, so "hide mito" must look at
+    // every link or a chain through a mitochondrion still shows.
+    return chains.filter((ch) => {
+      if (ch.links.length < this.minHops) return false;
+      const mito = ch.links.some((l) => l.likely_mito === true);
+      if (this.mito === "hide" && mito) return false;
+      if (this.mito === "only" && !mito) return false;
+      return true;
+    });
   }
 
-  /** Show every segment of a chain, and fly to its first contact. */
-  private showChain(chain: Chain<TwigCandidate>) {
-    this.shownChain = chain.key;
+  /** Show every segment of a branch, and fly to its first contact. */
+  private showBranch(branch: Branch<TwigCandidate>) {
+    this.shownChain = branch.key;
     const ids: bigint[] = [];
-    for (const x of chainSegments(chain)) {
+    for (const x of branchSegments(branch)) {
       try {
         ids.push(BigInt(x));
       } catch {
-        // A malformed id in one row must not take the whole chain down.
+        // A malformed id in one row must not take the whole branch down.
       }
     }
-    const position = this.nmToPosition(chain.links[0].coordinate_nm);
+    const position = this.nmToPosition(branch.root.row.coordinate_nm);
     if (position !== undefined) {
       const { globalPosition } = this.layer.manager.root;
       globalPosition.value.set(position);
@@ -2246,21 +2367,21 @@ export class TwigLinkageTab extends Tab {
   }
 
   /**
-   * One chain: a line to click (shows the whole chain and opens it), and
-   * under it, when open, the orphan and each link in order, every link with
-   * its own probability and its usual buttons. Clicking a link focuses its
-   * pair.
+   * One hop-1 branch: a line to click (shows every segment of the branch and
+   * opens it), and under it, when open, the orphan and the branch's links as
+   * a tree -- each link once, indented under the link it joins, with its own
+   * probability and its usual buttons. Clicking a link focuses its pair.
    */
-  private makeChainEntry(
+  private makeBranchEntry(
     result: TwigResult,
-    chain: Chain<TwigCandidate>,
+    branch: Branch<TwigCandidate>,
   ): HTMLElement {
     const entry = document.createElement("div");
     entry.classList.add("neuroglancer-twig-linkage-chain");
-    const open = this.openChains.has(chain.key);
+    const open = this.openChains.has(branch.key);
     const head = document.createElement("div");
     head.classList.add("neuroglancer-twig-linkage-chain-head");
-    if (this.shownChain === chain.key) {
+    if (this.shownChain === branch.key) {
       head.classList.add("neuroglancer-twig-linkage-chain-shown");
     }
     const fold = document.createElement("span");
@@ -2269,43 +2390,59 @@ export class TwigLinkageTab extends Tab {
     fold.title = open ? "Close" : "Open";
     fold.addEventListener("click", (event: MouseEvent) => {
       event.stopPropagation();
-      if (open) this.openChains.delete(chain.key);
-      else this.openChains.add(chain.key);
+      if (open) this.openChains.delete(branch.key);
+      else this.openChains.add(branch.key);
       this.render();
     });
     const prob = document.createElement("span");
     prob.classList.add("neuroglancer-twig-linkage-prob");
-    prob.textContent = fmt(chain.probability);
+    prob.textContent = fmt(branch.probability);
     prob.title =
-      "Chain probability: the product of its links' merge probabilities.";
-    const n = chain.links.length;
+      "Best chain probability in this branch: the product of a chain's " +
+      "links' merge probabilities (the score chosen under 'score': +L2 or CNN).";
     const what = document.createElement("span");
     what.classList.add("neuroglancer-twig-linkage-id");
-    const end = chain.links[n - 1].target_segment_id;
-    what.textContent = `${n} hop${n === 1 ? "" : "s"} → ${end}`;
+    const nEnds = branch.chains.length;
+    what.textContent =
+      nEnds === 1
+        ? `${branch.maxDepth} hop${branch.maxDepth === 1 ? "" : "s"} → ` +
+          branch.chains[0].links[branch.chains[0].links.length - 1]
+            .target_segment_id
+        : `${branch.root.row.target_segment_id}  ·  ${branch.nLinks} links, ` +
+          `${nEnds} ends, ≤${branch.maxDepth} hops`;
+    what.title =
+      `Branch from hop 1 ${branch.root.row.target_segment_id}: ` +
+      `${branch.nLinks} distinct link(s), ${nEnds} chain end(s), ` +
+      `longest ${branch.maxDepth} hop(s).`;
     head.append(fold, prob, what);
-    if (chain.reachesCell) {
+    if (branch.reachesCell) {
       const tag = document.createElement("span");
       tag.classList.add("neuroglancer-twig-linkage-tag");
       tag.textContent = "cell";
-      tag.title = `Reaches the catalogued cell ${end}.`;
+      tag.title = "A chain of this branch reaches a catalogued cell.";
       head.appendChild(tag);
     }
-    const rejected = chain.links.find(
-      (l) => this.decisions.get(l.target_segment_id)?.tag === "no_merge",
+    const nodes: TreeNode<TwigCandidate>[] = [];
+    const walk = (n: TreeNode<TwigCandidate>) => {
+      nodes.push(n);
+      for (const c of n.children) walk(c);
+    };
+    walk(branch.root);
+    const rejected = nodes.find(
+      (n) => this.decisions.get(n.row.target_segment_id)?.tag === "no_merge",
     );
     if (rejected !== undefined) {
       const tag = document.createElement("span");
       tag.classList.add("neuroglancer-twig-linkage-tag");
       tag.classList.add("neuroglancer-twig-linkage-tag-warn");
       tag.textContent = "rejected";
-      tag.title = `A link of this chain (${rejected.target_segment_id}) was marked no_merge.`;
+      tag.title = `A link of this branch (${rejected.row.target_segment_id}) was marked no_merge.`;
       head.appendChild(tag);
     }
-    head.title = "Show the whole chain";
+    head.title = "Show the whole branch";
     head.addEventListener("click", () => {
-      this.openChains.add(chain.key);
-      this.showChain(chain);
+      this.openChains.add(branch.key);
+      this.showBranch(branch);
       this.render();
     });
     entry.appendChild(head);
@@ -2313,42 +2450,50 @@ export class TwigLinkageTab extends Tab {
 
     const body = document.createElement("div");
     body.classList.add("neuroglancer-twig-linkage-chain-body");
-    for (const el of chainElements(chain)) {
-      if (el.kind === "orphan") {
-        const line = document.createElement("div");
-        line.classList.add("neuroglancer-twig-linkage-chain-orphan");
-        const label = document.createElement("span");
-        label.classList.add("neuroglancer-twig-linkage-tag");
-        label.classList.add("neuroglancer-twig-linkage-tag-hop");
-        label.textContent =
-          result.mode === "orphan_first" ? "orphan" : "neuron";
-        const id = document.createElement("span");
-        id.classList.add("neuroglancer-twig-linkage-id");
-        id.textContent = el.segment;
-        line.append(label, id);
-        line.title = "Show the whole chain";
-        line.addEventListener("click", () => {
-          this.showChain(chain);
-          this.render();
-        });
-        body.appendChild(line);
-      } else {
-        body.appendChild(
-          this.makeRow(el.row, {
-            index: el.index,
-            cell: el.kind === "cell",
-            parent: el.parent,
-          }),
-        );
-      }
-    }
+    const line = document.createElement("div");
+    line.classList.add("neuroglancer-twig-linkage-chain-orphan");
+    const label = document.createElement("span");
+    label.classList.add("neuroglancer-twig-linkage-tag");
+    label.classList.add("neuroglancer-twig-linkage-tag-hop");
+    label.textContent = result.mode === "orphan_first" ? "orphan" : "neuron";
+    const id = document.createElement("span");
+    id.classList.add("neuroglancer-twig-linkage-id");
+    id.textContent = branch.seed;
+    line.append(label, id);
+    line.title = "Show the whole branch";
+    line.addEventListener("click", () => {
+      this.showBranch(branch);
+      this.render();
+    });
+    body.appendChild(line);
+    const draw = (n: TreeNode<TwigCandidate>, parent: string) => {
+      body.appendChild(
+        this.makeRow(n.row, {
+          index: n.depth,
+          cell: n.isCell,
+          parent: n.row.parent_root ?? parent,
+          pathProbability: n.pathProbability,
+          fork: n.children.length > 1,
+        }),
+      );
+      for (const c of n.children) draw(c, n.row.target_segment_id);
+    };
+    draw(branch.root, branch.seed);
     entry.appendChild(body);
     return entry;
   }
 
   private makeRow(
     candidate: TwigCandidate,
-    link?: { index: number; cell: boolean; parent: string },
+    link?: {
+      index: number;
+      cell: boolean;
+      parent: string;
+      /** Product of scores from the seed through this link. */
+      pathProbability?: number;
+      /** More than one link hangs from this one. */
+      fork?: boolean;
+    },
   ): HTMLElement {
     const row = document.createElement("div");
     row.classList.add("neuroglancer-twig-linkage-row");
@@ -2377,9 +2522,18 @@ export class TwigLinkageTab extends Tab {
 
     // --- chain position, for orphan-first files only ---------------------
     if (link !== undefined) {
-      // A link in a chain's drop-down: its place in that chain, not the
-      // walk's iteration. The chain is a straight line, so no indent.
+      // A link in a branch tree: its depth from the seed, not the walk's
+      // iteration. Indented under the link it joins (capped, so a deep
+      // branch does not push the probability off the row), with a tee.
       row.classList.add("neuroglancer-twig-linkage-row-link");
+      if (link.index > 1) {
+        row.style.marginLeft = `${Math.min(link.index - 1, 8) * 12}px`;
+        const tee = document.createElement("span");
+        tee.classList.add("neuroglancer-twig-linkage-chain-tee");
+        tee.textContent = "\u2514\u2500";
+        tee.title = `attaches to ${link.parent}`;
+        main.appendChild(tee);
+      }
       const hop = document.createElement("span");
       hop.classList.add("neuroglancer-twig-linkage-tag");
       hop.classList.add("neuroglancer-twig-linkage-tag-hop");
@@ -2390,8 +2544,20 @@ export class TwigLinkageTab extends Tab {
         (candidate.hop !== undefined
           ? `, found in iteration ${candidate.hop} of the walk`
           : "") +
+        (link.pathProbability !== undefined
+          ? `. Chain probability to here: ${fmt(link.pathProbability)}`
+          : "") +
+        (link.fork ? ". The branch forks here" : "") +
         ". Click to show this pair.";
       main.appendChild(hop);
+      if (link.fork) {
+        const fork = document.createElement("span");
+        fork.classList.add("neuroglancer-twig-linkage-tag");
+        fork.classList.add("neuroglancer-twig-linkage-tag-hop");
+        fork.textContent = "fork";
+        fork.title = "More than one link hangs from this one.";
+        main.appendChild(fork);
+      }
       const blocker = this.blockedBy(candidate, this.parentOf());
       if (blocker !== undefined) {
         row.classList.add("neuroglancer-twig-linkage-row-blocked");
@@ -2484,8 +2650,29 @@ export class TwigLinkageTab extends Tab {
 
     const prob = document.createElement("span");
     prob.classList.add("neuroglancer-twig-linkage-prob");
-    prob.textContent = fmt(candidate.prob_merge);
+    prob.textContent = fmt(this.scoreOf(candidate));
     main.appendChild(prob);
+    // v2.5 rows: the other score, small, so a CNN/L2 disagreement shows.
+    if (hasL2Field(candidate)) {
+      const alt = document.createElement("span");
+      alt.classList.add("neuroglancer-twig-linkage-prob-alt");
+      const l2 = candidate.pred_l2;
+      const why = candidate.l2_status ? ` (l2_status: ${candidate.l2_status})` : "";
+      if (this.score === "cnn") {
+        alt.textContent = l2 == null ? "no L2" : `+L2 ${fmt(l2)}`;
+        alt.title =
+          l2 == null
+            ? `The L2 tree did not score this link${why}; the run used the CNN's.`
+            : `With L2 context: ${fmt(l2)}, the score the run decided on.`;
+      } else {
+        alt.textContent = l2 == null ? "CNN only" : `CNN ${fmt(cnnProb(candidate))}`;
+        alt.title =
+          l2 == null
+            ? `The L2 tree did not score this link${why}: the number is the CNN's.`
+            : `The CNN alone: ${fmt(cnnProb(candidate))}. The number is the L2 tree's.`;
+      }
+      main.appendChild(alt);
+    }
 
     const id = document.createElement("span");
     id.classList.add("neuroglancer-twig-linkage-id");
