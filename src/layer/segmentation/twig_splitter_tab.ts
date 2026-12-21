@@ -75,7 +75,7 @@ import {
   newestByRoot,
   parseSplitResult,
   parseSplitResultObject,
-  smallerSideText,
+  separatedText,
   splitCatalogEntries,
 } from "#src/layer/segmentation/twig_splitter_result.js";
 import type {
@@ -279,6 +279,8 @@ export class TwigSplitterTab extends Tab {
   private runSelect = document.createElement("select");
   private scoreInput = document.createElement("input");
   private reviewSelect = document.createElement("select");
+  /** Re-show the L2 and syn ranges from the state. */
+  private boundControls: (() => void)[] = [];
   private sortSelect = document.createElement("select");
   private summary = document.createElement("div");
   private countEl = document.createElement("span");
@@ -1152,10 +1154,79 @@ export class TwigSplitterTab extends Tab {
       [
         ["score", "score"],
         ["size", "smaller side"],
+        ["synapses", "synapses cut off"],
         ["file", "file order"],
       ],
       (v) => {
         this.state.sortKey = v as SplitSortKey;
+      },
+    );
+    // Ranges on what a cut separates (its smaller side), min then max; an
+    // empty box is no bound. As the Twig Capture list's L2 and syn.
+    const addRange = (
+      label: string,
+      title: string,
+      get: () => [number | null, number | null],
+      set: (lo: number | null, hi: number | null) => void,
+    ) => {
+      const wrap = document.createElement("label");
+      wrap.textContent = label;
+      wrap.title = title;
+      const box = (side: string) => {
+        const input = document.createElement("input");
+        input.type = "number";
+        input.min = "0";
+        input.step = "1";
+        input.placeholder = side;
+        input.classList.add("neuroglancer-twig-capture-bound");
+        return input;
+      };
+      const lo = box("min");
+      const hi = box("max");
+      const dash = document.createElement("span");
+      dash.textContent = "–";
+      const sync = () => {
+        const [a, b] = get();
+        if (document.activeElement !== lo) {
+          lo.value = a === null ? "" : String(a);
+        }
+        if (document.activeElement !== hi) {
+          hi.value = b === null ? "" : String(b);
+        }
+      };
+      const read = (input: HTMLInputElement) => {
+        if (input.value.trim() === "") return null;
+        const v = Number(input.value);
+        return Number.isFinite(v) && v >= 0 ? v : null;
+      };
+      const apply = () => {
+        set(read(lo), read(hi));
+        this.page = 0;
+        this.publish();
+        this.render();
+      };
+      lo.addEventListener("change", apply);
+      hi.addEventListener("change", apply);
+      wrap.append(lo, dash, hi);
+      row.appendChild(wrap);
+      this.boundControls.push(sync);
+    };
+    addRange(
+      "L2",
+      "Size of the piece the cut separates, in L2 nodes",
+      () => [this.state.l2Min, this.state.l2Max],
+      (a, b) => {
+        this.state.l2Min = a;
+        this.state.l2Max = b;
+      },
+    );
+    addRange(
+      "syn",
+      "Synapses on the piece the cut separates",
+      () => [this.state.synMin, this.state.synMax],
+      (a, b) => {
+        this.state.synMin = a;
+        this.state.synMax = b;
       },
     );
     this.syncFilterControls();
@@ -1168,6 +1239,7 @@ export class TwigSplitterTab extends Tab {
     }
     this.reviewSelect.value = this.state.review;
     this.sortSelect.value = this.state.sortKey;
+    for (const sync of this.boundControls) sync();
   }
 
   /** May verdicts be written for the open file? Buttons and filter follow. */
@@ -1191,6 +1263,10 @@ export class TwigSplitterTab extends Tab {
         minScore: this.state.minScore,
         review: this.state.review,
         sortKey: this.state.sortKey,
+        l2Min: this.state.l2Min,
+        l2Max: this.state.l2Max,
+        synMin: this.state.synMin,
+        synMax: this.state.synMax,
       },
       // With no verdicts to filter on, "reviewed" would hide every row.
       results.some((result) => this.allowed(result)),
@@ -1553,7 +1629,7 @@ export class TwigSplitterTab extends Tab {
     metaline.classList.add("neuroglancer-twig-splitter-metaline");
     const meta = document.createElement("span");
     meta.classList.add("neuroglancer-twig-capture-meta");
-    const size = smallerSideText(site);
+    const size = separatedText(site);
     meta.textContent = [
       size ? `smaller side ${size}` : "",
       site.cut.area_nm2 !== null ? `cut ${areaText(site.cut.area_nm2)}` : "",

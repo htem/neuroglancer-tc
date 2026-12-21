@@ -102,6 +102,10 @@ import {
   strokeOf,
   writeHotkeys,
 } from "#src/layer/segmentation/twig_capture_hotkeys.js";
+import {
+  pairIds,
+  sinkRoots,
+} from "#src/layer/segmentation/twig_capture_live.js";
 import type {
   NeuronField,
   NeuronFilters,
@@ -179,6 +183,9 @@ import { NullarySignal } from "#src/util/signal.js";
 import { Tab } from "#src/widget/tab_view.js";
 
 /** The layer JSON key this tab's state lives under. */
+/** Wait this long after an edit in the other pane before re-checking. */
+export const EDIT_REFRESH_MS = 800;
+
 export const TWIG_CAPTURE_JSON_KEY = "twigCapture";
 
 /**
@@ -906,6 +913,8 @@ export class TwigCaptureTab extends Tab {
    * merges into many neurons.
    */
   private targetRoots = new Map<string, bigint>();
+  /** The re-check after an edit in the Twig Splitter, pending. */
+  private editRefresh: ReturnType<typeof setTimeout> | undefined;
 
   // ---- all-neurons view ----------------------------------------------------
   /** The catalog's candidates.json.gz, once fetched. */
@@ -1219,6 +1228,22 @@ export class TwigCaptureTab extends Tab {
     this.registerDisposer(
       display.segmentSelectionState.changed.add(() => this.onViewHover()),
     );
+    // A cut made in the Twig Splitter changes which object each row's
+    // contact is on: re-check the rows, once the edits stop coming.
+    this.registerDisposer(
+      layer.twigEdits.add((edit) => {
+        if (edit.by === "capture") return;
+        this.targetRoots.clear();
+        clearTimeout(this.editRefresh);
+        this.editRefresh = setTimeout(() => {
+          if (this.wasDisposed) return;
+          if (this.active !== undefined || this.isAllMode()) {
+            void this.refreshAgainstGraph();
+          }
+        }, EDIT_REFRESH_MS);
+      }),
+    );
+    this.registerDisposer(() => clearTimeout(this.editRefresh));
     this.registerDisposer(
       display.segmentationGroupState.value.visibleSegments.changed.add(
         (x, add) => this.onVisibleChanged(x, add),
@@ -2236,6 +2261,7 @@ export class TwigCaptureTab extends Tab {
     // Show both sides of the proposed merge: the neuron under review and the
     // candidate.
     let ids: bigint[];
+    let pairSupervoxels = new Set<bigint>();
     try {
       if (candidate.parent_root !== undefined) {
         // Orphan-first: the pair under review is (this hop, its PARENT), and
@@ -2243,14 +2269,20 @@ export class TwigCaptureTab extends Tab {
         // contact being judged is actually visible in context.
         ids = this.chainIds(candidate).map((x) => BigInt(x));
       } else {
-        // targetRoots tracks merges made in this session; fall back to the
-        // root recorded in the file (showSegments resolves it to today's).
+        // Both sides by SUPERVOXEL when the row has them: showSegments
+        // resolves each to its root today. After a split, the row's own
+        // sink supervoxel is on whichever piece its contact now belongs to,
+        // which a neuron-wide root would not say. Otherwise targetRoots
+        // (merges made in this session), then the file's root.
         const file = candidate._file ?? this.active?.name ?? "";
-        ids = [
-          this.targetRoots.get(file) ??
+        const pair = pairIds(
+          candidate,
+          () =>
+            this.targetRoots.get(file) ??
             BigInt(candidate._root ?? this.active!.root_id),
-          BigInt(candidate.target_segment_id),
-        ];
+        );
+        ids = pair.ids;
+        pairSupervoxels = pair.supervoxels;
       }
     } catch {
       StatusMessage.showTemporaryMessage(
@@ -2264,6 +2296,7 @@ export class TwigCaptureTab extends Tab {
     void this.showSegments(
       ids,
       ids.map((_, i) => (i === ids.length - 1 ? "candidate" : "seed")),
+      pairSupervoxels,
     );
     // An All-list row from a table without chain columns: the branch is in
     // the seed's own file.
@@ -2324,7 +2357,12 @@ export class TwigCaptureTab extends Tab {
    * earlier ones there, so leaving it would re-accumulate the same pile one
    * layer down.
    */
-  private async showSegments(ids: bigint[], roles?: PairRole[]) {
+  private async showSegments(
+    ids: bigint[],
+    roles?: PairRole[],
+    /** Ids that are supervoxels: always resolved, never "edited since". */
+    supervoxels: ReadonlySet<bigint> = new Set(),
+  ) {
     const group = this.layer.displayState.segmentationGroupState.value;
     group.visibleSegments.clear();
     group.selectedSegments.clear();
@@ -2339,7 +2377,7 @@ export class TwigCaptureTab extends Tab {
       if (graph?.getRoot !== undefined) {
         try {
           show = await graph.getRoot(id);
-          if (show !== id) remapped++;
+          if (show !== id && !supervoxels.has(id)) remapped++;
         } catch {
           show = id; // keep the stored id; it may still be current
         }
@@ -2459,6 +2497,7 @@ export class TwigCaptureTab extends Tab {
       });
       // The neuron's root changed again; let the next check resolve it.
       this.targetRoots.delete(candidate._file ?? "");
+      this.layer.twigEdits.dispatch({ by: "capture", roots: [] });
       if (redoing) {
         this.mergeStatus.set(key, "done");
       } else {
@@ -2566,6 +2605,11 @@ export class TwigCaptureTab extends Tab {
         );
       }
 
+      // Sink roots, looked up once per supervoxel: many rows share one.
+      const sinkRootOf = sinkRoots((sv) => graph.getRoot!(sv), {
+        sv: anySink?.supervoxel_id,
+        root: targetRoot,
+      });
       let already = 0;
       let checked = 0;
       // Bounded concurrency: this is one request per candidate against a
@@ -2580,6 +2624,9 @@ export class TwigCaptureTab extends Tab {
             const root = sv
               ? await graph.getRoot!(BigInt(sv))
               : await graph.getRoot!(BigInt(candidate.target_segment_id));
+            // The object this row joins: its own sink's root. After a split
+            // that may be a cut-off piece, not the neuron's main root.
+            const rowTarget = await sinkRootOf(candidate);
             checked++;
             if (this.checking !== undefined) {
               this.checking.done = checked;
@@ -2595,7 +2642,7 @@ export class TwigCaptureTab extends Tab {
               }
             }
             const key = rowKey(candidate);
-            if (root === targetRoot) {
+            if (root === rowTarget) {
               already++;
               // Do not overwrite a merge this session already recorded.
               if (this.mergeStatus.get(key) !== "done") {
@@ -3599,6 +3646,7 @@ export class TwigCaptureTab extends Tab {
         if (a !== b) throw e;
         this.targetRoots.set(result.name, a);
         this.mergeStatus.set(key, "done");
+        this.layer.twigEdits.dispatch({ by: "capture", roots: [a] });
         StatusMessage.showTemporaryMessage(
           `Twig Capture: ${candidate.target_segment_id} IS merged (now ${a}), ` +
             "but the server's reply was lost, so there is no operation id " +
@@ -3655,6 +3703,10 @@ export class TwigCaptureTab extends Tab {
       });
       this.targetRoots.set(result.name, newRoot);
       this.mergeStatus.set(key, "done");
+      this.layer.twigEdits.dispatch({
+        by: "capture",
+        roots: [sinkRoot, sourceRoot, newRoot],
+      });
       // The edit happened; record the judgement that caused it, carrying the
       // operation id so the row is evidence of a real graph change rather
       // than an opinion. Deliberately not awaited into the merge's own

@@ -39,6 +39,7 @@
  * Dropped sites are counted, with reasons, so the pane can say so.
  */
 
+import { passesRange } from "#src/layer/segmentation/twig_capture_table.js";
 import { scrubNonFinite } from "#src/layer/segmentation/twig_catalog.js";
 
 export const SPLIT_CONTRACT = 1;
@@ -60,6 +61,12 @@ export interface SplitSide {
   /** Up to MAX_EXTRA_POINTS more points on this side, deduplicated. */
   extra_points: SplitPoint[];
   n_l2: number | null;
+  /**
+   * The neuron's synapses on this side, pre and post; null when not counted.
+   * Absent from sites the browser scan makes, which count none.
+   */
+  n_pre?: number | null;
+  n_post?: number | null;
   n_supervoxels: number | null;
   volume_um3: number | null;
   volume_scope: "window" | "neuron" | null;
@@ -184,6 +191,8 @@ function side(x: unknown, name: string): SplitSide | string {
     point: p,
     extra_points: extra,
     n_l2: int(x.n_l2),
+    n_pre: int(x.n_pre),
+    n_post: int(x.n_post),
     n_supervoxels: int(x.n_supervoxels),
     volume_um3: num(x.volume_um3),
     volume_scope:
@@ -505,6 +514,32 @@ export function smallerSideText(s: SplitSite): string {
   return "";
 }
 
+/** A side's synapses, pre plus post; null when neither was counted. */
+export function sideSynapses(side: SplitSide): number | null {
+  if ((side.n_pre ?? null) === null && (side.n_post ?? null) === null) {
+    return null;
+  }
+  return (side.n_pre ?? 0) + (side.n_post ?? 0);
+}
+
+/** The piece a cut separates: the smaller side's L2 nodes and synapses. */
+export function separated(s: SplitSite): {
+  l2: number | null;
+  syn: number | null;
+} {
+  const small = smallerSide(s);
+  if (small === undefined) return { l2: null, syn: null };
+  return { l2: small.n_l2, syn: sideSynapses(small) };
+}
+
+/** "120 L2 · 45 syn": the smaller side's size, then its synapses if counted. */
+export function separatedText(s: SplitSite): string {
+  const size = smallerSideText(s);
+  const small = smallerSide(s);
+  const syn = small === undefined ? null : sideSynapses(small);
+  return [size, syn === null ? "" : `${syn} syn`].filter(Boolean).join(" · ");
+}
+
 export type SplitReviewFilter =
   | "none"
   | "any"
@@ -513,12 +548,18 @@ export type SplitReviewFilter =
   | "split_rejected"
   | "split_unsure";
 
-export type SplitSortKey = "score" | "size" | "file";
+export type SplitSortKey = "score" | "size" | "synapses" | "file";
 
 export interface SplitFilters {
   minScore: number;
   review: SplitReviewFilter;
   sortKey: SplitSortKey;
+  /** Range on the separated piece's L2 nodes; null or absent = no bound. */
+  l2Min?: number | null;
+  l2Max?: number | null;
+  /** Range on the separated piece's synapses; null or absent = no bound. */
+  synMin?: number | null;
+  synMax?: number | null;
 }
 
 /**
@@ -542,6 +583,13 @@ export function filterAndSortSites(
     if (s.score === null ? filters.minScore > 0 : s.score < filters.minScore) {
       return false;
     }
+    const cut = separated(s);
+    if (!passesRange(cut.l2, filters.l2Min ?? null, filters.l2Max ?? null)) {
+      return false;
+    }
+    if (!passesRange(cut.syn, filters.synMin ?? null, filters.synMax ?? null)) {
+      return false;
+    }
     if (!decisionsAllowed || filters.review === "any") return true;
     const verdict = verdictOf(s);
     if (filters.review === "none") return verdict === undefined;
@@ -550,6 +598,18 @@ export function filterAndSortSites(
   });
   const byFile = (a: SplitSite, b: SplitSite) => a.index - b.index;
   if (filters.sortKey === "file") return rows.sort(byFile);
+  if (filters.sortKey === "synapses") {
+    const syn = new Map(rows.map((s) => [s, separated(s).syn]));
+    return rows.sort((a, b) => {
+      const x = syn.get(a)!;
+      const y = syn.get(b)!;
+      if (x === null || y === null) {
+        if (x === y) return byFile(a, b);
+        return x === null ? 1 : -1;
+      }
+      return y - x || byFile(a, b);
+    });
+  }
   if (filters.sortKey === "size") {
     const key = (s: SplitSite): [number, number] => {
       const small = smallerSide(s);

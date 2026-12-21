@@ -330,6 +330,17 @@ export class TwigSplitterSession extends RefCounted {
     // completion signal lives on its state: follow it. Only graphConnection
     // is touched here, because the layer is still being constructed.
     this.registerDisposer(layer.graphConnection.changed.add(() => this.bind()));
+    // A merge made in Twig Capture retires roots looked up here.
+    const edits = layer.twigEdits;
+    if (edits !== undefined) {
+      this.registerDisposer(
+        edits.add((edit) => {
+          if (edit.by === "splitter") return;
+          this.forgetRoots();
+          this.changed.dispatch();
+        }),
+      );
+    }
     this.registerDisposer(() => this.unbind?.());
     this.bind();
   }
@@ -1066,6 +1077,8 @@ export class TwigSplitterSession extends RefCounted {
         failure = e;
       }
       this.cuts++;
+      // Whatever the reply, the graph may have changed under Twig Capture.
+      this.layer.twigEdits?.dispatch({ by: "splitter", roots: [] });
       const { result, site } = last;
       // A cut that separated a site's sides can be read off the graph,
       // whatever the reply was. For any other cut the reply is all there is.
@@ -1133,6 +1146,12 @@ export class TwigSplitterSession extends RefCounted {
   ): Promise<CutOutcome> {
     // A root looked up before this moment may be from before the cut.
     this.cuts++;
+    // The Twig Capture pane re-reads its rows: a contact may now be on the
+    // cut-off piece.
+    this.layer.twigEdits?.dispatch({
+      by: "splitter",
+      roots: [completion.oldRoot, ...completion.newRoots],
+    });
     const armed = this.armed;
     // Every cut made here, at once and whatever it turns out to have done, so
     // that Undo never reaches past the newest one.

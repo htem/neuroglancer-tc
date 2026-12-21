@@ -29,8 +29,9 @@
  *               that names a site opens the file, marks the row and scrolls
  *               to it. It NEVER pre-fills the multicut: following a link
  *               must not arm a graph edit.
- *   minScore, review, sortKey
- *               which rows are shown and in what order.
+ *   minScore, review, sortKey, l2Min, l2Max, synMin, synMax
+ *               which rows are shown and in what order. the ranges bound
+ *               the piece a cut separates (its smaller side); absent = none.
  *   hideProofread
  *               leaves out the neuron's proofread label, for a blind review
  *               set that mixes in proofread cells. Set by a link only.
@@ -61,6 +62,7 @@ export const SPLIT_REVIEW_FILTERS: readonly SplitReviewFilter[] = [
 export const SPLIT_SORT_KEYS: readonly SplitSortKey[] = [
   "score",
   "size",
+  "synapses",
   "file",
 ];
 
@@ -80,6 +82,12 @@ export class TwigSplitterState {
    */
   review: SplitReviewFilter = "none";
   sortKey: SplitSortKey = "score";
+  /** Range on the separated piece's L2 nodes; null = no bound. */
+  l2Min: number | null = null;
+  l2Max: number | null = null;
+  /** Range on the separated piece's synapses; null = no bound. */
+  synMin: number | null = null;
+  synMax: number | null = null;
   hideProofread = false;
   /** The all-neurons list is open, so a reload opens it again. */
   all = false;
@@ -94,6 +102,9 @@ export class TwigSplitterState {
     if (this.minScore !== 0) x.minScore = this.minScore;
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "score") x.sortKey = this.sortKey;
+    for (const k of ["l2Min", "l2Max", "synMin", "synMax"] as const) {
+      if (this[k] !== null) x[k] = this[k];
+    }
     if (this.hideProofread) x.hideProofread = true;
     if (this.all) x.all = true;
     return Object.keys(x).length ? x : undefined;
@@ -119,6 +130,12 @@ export class TwigSplitterState {
     this.sortKey = SPLIT_SORT_KEYS.includes(o.sortKey as SplitSortKey)
       ? (o.sortKey as SplitSortKey)
       : "score";
+    const bound = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+    this.l2Min = bound(o.l2Min);
+    this.l2Max = bound(o.l2Max);
+    this.synMin = bound(o.synMin);
+    this.synMax = bound(o.synMax);
     this.hideProofread = o.hideProofread === true;
     this.all = o.all === true;
     this.changed.dispatch();

@@ -23,6 +23,20 @@
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 
 /** Every data source URL on this layer. */
+/**
+ * A graph edit made from one of the Twig panes. The panes are tabs of one
+ * layer, and an edit in one changes the roots the other shows: a split in the
+ * Twig Splitter can move a Twig Capture row's contact onto a cut-off piece,
+ * and a merge in Twig Capture retires the roots the Twig Splitter looked up.
+ * Each pane dispatches its own edits on SegmentationUserLayer.twigEdits and
+ * re-reads the graph on the other's.
+ */
+export interface TwigEdit {
+  by: "capture" | "splitter";
+  /** Roots the edit retired or made, when known. */
+  roots: bigint[];
+}
+
 export function sourceUrls(layer: SegmentationUserLayer): string[] {
   return layer.dataSources.map((ds) => ds.spec?.url ?? "");
 }

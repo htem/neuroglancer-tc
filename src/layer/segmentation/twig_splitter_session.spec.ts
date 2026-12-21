@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 import type { DecisionStore } from "#src/layer/segmentation/twig_capture_decisions.js";
 import { candOf } from "#src/layer/segmentation/twig_capture_decisions.js";
+import type { TwigEdit } from "#src/layer/segmentation/twig_layer.js";
 import {
   SPLIT_QUERY_FRAGMENT,
   splitKey,
@@ -28,7 +29,7 @@ import type {
 import { parseSplitResult } from "#src/layer/segmentation/twig_splitter_result.js";
 import { TwigSplitterSession } from "#src/layer/segmentation/twig_splitter_session.js";
 import { WatchableValue } from "#src/trackable_value.js";
-import { NullarySignal } from "#src/util/signal.js";
+import { NullarySignal, Signal } from "#src/util/signal.js";
 
 const BANC =
   "graphene://middleauth+https://cave.fanc-fly.com/segmentation/table/wclee_fly_cns_001";
@@ -174,8 +175,12 @@ function world(url = BANC) {
     },
   };
 
+  const twigEdits = new Signal<(edit: TwigEdit) => void>();
+  const edits: TwigEdit[] = [];
+  twigEdits.add((e) => edits.push(e));
   const layer = {
     dataSources: [{ spec: { url } }],
+    twigEdits,
     graphConnection: new WatchableValue<unknown>(connection),
     displayState: { segmentationGroupState: { value: group } },
   } as unknown as SegmentationUserLayer;
@@ -275,6 +280,8 @@ function world(url = BANC) {
   return {
     session,
     layer,
+    twigEdits,
+    edits,
     connection,
     graphServer,
     subgraph,
@@ -2033,5 +2040,39 @@ describe("reading verdicts", () => {
       ),
     ).toBeUndefined();
     expect(splitKey(w.res.src, w.res.sites[0].id)).toContain(";");
+  });
+});
+
+describe("edits in the other Twig pane", () => {
+  it("tells Twig Capture about every finished multicut, with its roots", async () => {
+    const w = world();
+    await w.complete({});
+    expect(w.edits).toEqual([{ by: "splitter", roots: [ROOT, NEW_A, NEW_B] }]);
+  });
+
+  it("tells Twig Capture when a cut is undone", async () => {
+    const w = world();
+    expect(await w.session.arm(w.res, w.res.sites[0])).toBe("armed");
+    await w.complete({});
+    w.edits.length = 0;
+    await w.session.undoLastCut();
+    expect(w.edits.map((e) => e.by)).toEqual(["splitter"]);
+  });
+
+  it("looks its roots up again after a merge in Twig Capture", () => {
+    const w = world();
+    const epoch = w.session.rootsEpoch;
+    let changed = 0;
+    w.session.changed.add(() => changed++);
+    w.twigEdits.dispatch({ by: "capture", roots: [ROOT] });
+    expect(w.session.rootsEpoch).toBeGreaterThan(epoch);
+    expect(changed).toBe(1);
+  });
+
+  it("ignores its own edits", () => {
+    const w = world();
+    const epoch = w.session.rootsEpoch;
+    w.twigEdits.dispatch({ by: "splitter", roots: [] });
+    expect(w.session.rootsEpoch).toBe(epoch);
   });
 });
