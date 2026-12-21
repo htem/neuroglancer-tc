@@ -760,7 +760,7 @@ button.neuroglancer-twig-selector-split:hover:not(:disabled),
   white-space: nowrap;
 }
 
-/* v1.4: the candidate filter row collapses too ("filters ▸"), with the same
+/* v2.0: the candidate filter row collapses too ("filters ▸"), with the same
    head and chips as the neuron row. The body and chips are display:contents
    so their children wrap with the head in the one flex row. */
 .neuroglancer-twig-capture-filter-body,
@@ -768,7 +768,7 @@ button.neuroglancer-twig-selector-split:hover:not(:disabled),
   display: contents;
 }
 
-/* v1.4: the filter row's "i" key: a small round button and a two-column
+/* v2.0: the filter row's "i" key: a small round button and a two-column
    panel under the row. */
 .neuroglancer-twig-capture-info-button {
   min-width: 1.6em;

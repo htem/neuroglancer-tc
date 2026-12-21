@@ -865,9 +865,14 @@ const CATALOG_URL_KEY = "neuroglancer-twig-capture-catalog-url";
  * time, replacing the never-enabled Merge all; and optional neuron filters
  * (super class, class, type, status, flow) from the catalog's neurons.json,
  * a cache of the project's SeaTable.
+ *
+ * v2.0 (2026-12-21): the review flow since v1.3 -- hotkeys and auto next,
+ * Undo on the row, Split needed and New neuron per cell, the CNN / +L2
+ * score switch, Twig Linkage chains -- plus collapsible filters with an
+ * "i" key and the large and proofread facets.
  */
-const TWIG_CAPTURE_VERSION = "v1.3";
-const TWIG_CAPTURE_DATE = "20261121";
+const TWIG_CAPTURE_VERSION = "v2.0";
+const TWIG_CAPTURE_DATE = "20261221";
 
 const DEFAULT_CATALOG_URL =
   "https://catmaid2.hms.harvard.edu/twigcapture_aedes/";
