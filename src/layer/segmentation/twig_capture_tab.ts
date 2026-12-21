@@ -250,6 +250,29 @@ function copyRanges(r: Record<RangeKey, Range>): Record<RangeKey, Range> {
   return out;
 }
 
+/**
+ * Proofread marks the proofread facet asks for per list pass (see
+ * proofreadFiltered): 4 batches of 500 per proofreading table.
+ */
+const PROOFREAD_FILTER_LOOKUPS = 2000;
+
+/** The filter row's "i" panel: one short line per control. */
+const FILTER_INFO: readonly [string, string][] = [
+  ["p", "merge probability (the score chosen under 'score')"],
+  ["score", "+L2: CNN refined by the L2-context tree; CNN: the CNN alone"],
+  ["L2", "candidate size, in L2 nodes"],
+  ["syn", "synapses on the candidate"],
+  ["sites", "places it touches the neuron"],
+  ["contact", "contact size, in voxels"],
+  ["EM", "mean EM brightness of the candidate"],
+  ["mito", "likely mitochondrion"],
+  ["gap", "close to the neuron but not touching"],
+  ["large", `over ${LARGE_MERGE_L2} L2 nodes, or size unknown`],
+  ["proofread", "candidate is already a proofread cell"],
+  ["review", "verdicts recorded so far (anyone's)"],
+  ["sort", "order of the list"],
+];
+
 export class TwigCaptureState {
   changed = new NullarySignal();
   catalogUrl = "";
@@ -262,6 +285,13 @@ export class TwigCaptureState {
   mito = "any";
   /** "any" | "hide" | "only": rows found only through --contact_gap. */
   gap = "any";
+  /** "any" | "hide" | "only": partners above LARGE_MERGE_L2 (or unknown size). */
+  large = "any";
+  /**
+   * "any" | "hide" | "only": candidates a proofreading table already marks
+   * (or recorded as a new neuron), i.e. a merge would join two cells.
+   */
+  proofread = "any";
   /**
    * "any" | "none" | "done" | or one of the verdicts. Defaults to "none"
    * (not reviewed): a reviewer opening a neuron wants what is left to do,
@@ -290,6 +320,8 @@ export class TwigCaptureState {
     if (this.maxProb !== null) x.maxProb = this.maxProb;
     if (this.mito !== "any") x.mito = this.mito;
     if (this.gap !== "any") x.gap = this.gap;
+    if (this.large !== "any") x.large = this.large;
+    if (this.proofread !== "any") x.proofread = this.proofread;
     if (this.review !== "none") x.review = this.review;
     if (this.sortKey !== "prob") x.sortKey = this.sortKey;
     if (this.score !== "l2") x.score = this.score;
@@ -335,6 +367,10 @@ export class TwigCaptureState {
       o.hideMito === true ? "hide" : o.mitoOnly === true ? "only" : "any";
     if (["any", "hide", "only"].includes(o.mito)) this.mito = o.mito;
     this.gap = ["hide", "only"].includes(o.gap) ? o.gap : "any";
+    this.large = ["hide", "only"].includes(o.large) ? o.large : "any";
+    this.proofread = ["hide", "only"].includes(o.proofread)
+      ? o.proofread
+      : "any";
     this.review = [
       "any",
       "none",
@@ -903,6 +939,8 @@ export class TwigCaptureTab extends Tab {
   private catalogUrl = "";
   private mitoSelect: HTMLSelectElement | undefined;
   private gapSelect: HTMLSelectElement | undefined;
+  private largeSelect: HTMLSelectElement | undefined;
+  private proofreadSelect: HTMLSelectElement | undefined;
   private reviewSelect: HTMLSelectElement | undefined;
   private mergeAllButton = document.createElement("button");
   /** candidate id -> outcome, so a row is not offered twice. */
@@ -1103,6 +1141,25 @@ export class TwigCaptureTab extends Tab {
   private maxProb: number | null = null;
   private mito = "any";
   private gap = "any";
+  private large = "any";
+  /** The candidate-proofread facet (TwigCaptureState.proofread). */
+  private proofreadFilter = "any";
+  /** Bumped whenever proofread marks land, so the cached list is redone. */
+  private proofreadVersion = 0;
+  /** Rows the proofread facet could not decide yet (marks still loading). */
+  private proofreadUnknown = 0;
+  /**
+   * Is the candidate filter row open? Collapsed by default, like the neuron
+   * row; while closed every filter in force is named as a chip. Local only,
+   * as neuronFiltersOpen.
+   */
+  private filtersOpen = false;
+  private filterHead = document.createElement("span");
+  private filterChips = document.createElement("span");
+  private filterBody = document.createElement("span");
+  /** The filter row's "i" button and the short key it opens. */
+  private filterInfoButton = document.createElement("button");
+  private filterInfo = document.createElement("div");
   private review = "none";
   private sortKey: "prob" | "size" | "contact" | "synapses" = "prob";
   /**
@@ -1129,6 +1186,8 @@ export class TwigCaptureTab extends Tab {
     t.maxProb = this.maxProb;
     t.mito = this.mito;
     t.gap = this.gap;
+    t.large = this.large;
+    t.proofread = this.proofreadFilter;
     t.review = this.review;
     t.sortKey = this.sortKey;
     t.score = this.score;
@@ -1146,6 +1205,8 @@ export class TwigCaptureTab extends Tab {
     this.maxProb = saved.maxProb;
     this.mito = saved.mito;
     this.gap = saved.gap;
+    this.large = saved.large;
+    this.proofreadFilter = saved.proofread;
     this.review = saved.review;
     this.sortKey = saved.sortKey as typeof this.sortKey;
     this.score = saved.score === "cnn" ? "cnn" : "l2";
@@ -1164,6 +1225,7 @@ export class TwigCaptureTab extends Tab {
     element.appendChild(this.makeCatalogRow());
     element.appendChild(this.makeResultSelectRow());
     element.appendChild(this.makeFilterRow());
+    element.appendChild(this.filterInfo);
     this.neuronRow.classList.add("neuroglancer-twig-capture-filters");
     this.neuronRow.classList.add("neuroglancer-twig-capture-neuron-filters");
     this.neuronRow.style.display = "none";
@@ -1968,6 +2030,47 @@ export class TwigCaptureTab extends Tab {
   private makeFilterRow(): HTMLElement {
     const row = document.createElement("div");
     row.classList.add("neuroglancer-twig-capture-filters");
+    // Collapsible, like the neuron row below: the head toggles, the controls
+    // live in `body`, and while closed `chips` names each filter in force.
+    const head = this.filterHead;
+    head.classList.add("neuroglancer-twig-capture-neuron-head");
+    head.classList.add("neuroglancer-twig-capture-neuron-toggle");
+    head.addEventListener("click", () => {
+      this.filtersOpen = !this.filtersOpen;
+      this.renderFilterHead();
+    });
+    this.filterChips.classList.add("neuroglancer-twig-capture-filter-chips");
+    const body = this.filterBody;
+    body.classList.add("neuroglancer-twig-capture-filter-body");
+    // "i": one line per filter, under the row. The tooltips keep the detail.
+    const info = this.filterInfoButton;
+    info.classList.add("neuroglancer-twig-capture-merge");
+    info.classList.add("neuroglancer-twig-capture-info-button");
+    info.textContent = "i";
+    info.title = "What each filter does.";
+    const panel = this.filterInfo;
+    panel.classList.add("neuroglancer-twig-capture-keys");
+    panel.classList.add("neuroglancer-twig-capture-info");
+    panel.style.display = "none";
+    const grid = document.createElement("div");
+    grid.classList.add("neuroglancer-twig-capture-info-grid");
+    for (const [name, text] of FILTER_INFO) {
+      const k = document.createElement("span");
+      k.textContent = name;
+      const v = document.createElement("span");
+      v.textContent = text;
+      grid.append(k, v);
+    }
+    const foot = document.createElement("div");
+    foot.classList.add("neuroglancer-twig-capture-info-foot");
+    foot.textContent = "Empty box = no bound. Hover a filter for more.";
+    panel.append(grid, foot);
+    info.addEventListener("click", () => {
+      const open = panel.style.display === "none";
+      panel.style.display = open ? "" : "none";
+      info.classList.toggle("neuroglancer-twig-capture-overflow-open", open);
+    });
+    row.append(head, info, this.filterChips, body);
 
     // Each filter is a range, min then max; an empty box is no bound on
     // that side. p's min box empty means 0.
@@ -2013,7 +2116,7 @@ export class TwigCaptureTab extends Tab {
       lo.addEventListener("change", apply);
       hi.addEventListener("change", apply);
       wrap.append(lo, dash, hi);
-      row.appendChild(wrap);
+      body.appendChild(wrap);
       this.boundControls.push(sync);
     };
     addRange(
@@ -2081,7 +2184,7 @@ export class TwigCaptureTab extends Tab {
         this.render();
       });
       wrap.appendChild(sel);
-      row.appendChild(wrap);
+      body.appendChild(wrap);
       return sel;
     };
 
@@ -2133,6 +2236,35 @@ export class TwigCaptureTab extends Tab {
       (v) => (this.gap = v),
     );
 
+    this.largeSelect = addFacet(
+      "large",
+      `Partners above ${LARGE_MERGE_L2} L2 nodes, the largest the model was ` +
+        "trained on, or whose size is unknown: the rows tagged 'large merge'.",
+      [
+        ["any", "any"],
+        ["hide", "hide large"],
+        ["only", "large only"],
+      ],
+      () => this.large,
+      (v) => (this.large = v),
+    );
+
+    this.proofreadSelect = addFacet(
+      "proofread",
+      "Candidates a proofreading table already marks (backbone, first or " +
+        "second pass; or recorded as a new neuron): merging one joins two " +
+        "cells. Read live from CAVE for the listed rows, a batch at a time, " +
+        "so rows whose status is still loading stay listed under 'hide' " +
+        "until it arrives. Disabled for datasets without a proofreading table.",
+      [
+        ["any", "any"],
+        ["hide", "hide proofread"],
+        ["only", "proofread only"],
+      ],
+      () => this.proofreadFilter,
+      (v) => (this.proofreadFilter = v),
+    );
+
     this.reviewSelect = addFacet(
       "review",
       "Filter by the decisions in twig_capture_decisions, including other " +
@@ -2175,7 +2307,7 @@ export class TwigCaptureTab extends Tab {
       this.render();
     });
     sortWrap.appendChild(sort);
-    row.appendChild(sortWrap);
+    body.appendChild(sortWrap);
 
     return row;
   }
@@ -2516,6 +2648,73 @@ export class TwigCaptureTab extends Tab {
     this.pairColored.clear();
   }
 
+  /** The head of the candidate filter row, and its chips while closed. */
+  private renderFilterHead() {
+    const open = this.filtersOpen;
+    this.filterHead.textContent = `filters ${open ? "\u25be" : "\u25b8"}`;
+    this.filterHead.title = `Click to ${open ? "hide" : "show"} the filters.`;
+    this.filterBody.style.display = open ? "contents" : "none";
+    removeChildren(this.filterChips);
+    this.filterChips.style.display = open ? "none" : "contents";
+    if (open) return;
+    // Closed: name every filter in force, so none acts unseen.
+    for (const text of this.filterChipTexts()) {
+      const chip = document.createElement("span");
+      chip.classList.add("neuroglancer-twig-capture-tag");
+      chip.classList.add("neuroglancer-twig-capture-neuron-chip");
+      chip.textContent = text;
+      chip.title = "Filter in force. Click to show the filters.";
+      chip.addEventListener("click", () => {
+        this.filtersOpen = true;
+        this.renderFilterHead();
+      });
+      this.filterChips.appendChild(chip);
+    }
+  }
+
+  /** One short text per candidate filter (or sort, or score) not at its default. */
+  private filterChipTexts(): string[] {
+    const out: string[] = [];
+    const range = (label: string, [lo, hi]: Range) =>
+      lo !== null && hi !== null
+        ? `${label} ${lo}\u2013${hi}`
+        : lo !== null
+          ? `${label} \u2265 ${lo}`
+          : hi !== null
+            ? `${label} \u2264 ${hi}`
+            : undefined;
+    const p = range("p", [this.minProb || null, this.maxProb]);
+    if (p) out.push(p);
+    const labels: Record<RangeKey, string> = {
+      l2: "L2",
+      syn: "syn",
+      sites: "sites",
+      contact: "contact",
+      em: "EM",
+    };
+    for (const k of RANGE_KEYS) {
+      const t = range(labels[k], this.ranges[k]);
+      if (t) out.push(t);
+    }
+    if (this.score === "cnn") out.push("score CNN");
+    const facet = (v: string, what: string) => {
+      if (v === "hide") out.push(`hide ${what}`);
+      else if (v === "only") out.push(`${what} only`);
+    };
+    facet(this.mito, "mito");
+    facet(this.gap, "gap");
+    facet(this.large, "large");
+    if (proofreadTables(this.listDataset()).length > 0)
+      facet(this.proofreadFilter, "proofread");
+    if (this.review !== "any" && this.decisionsAllowed()) {
+      out.push(
+        this.reviewSelect?.selectedOptions[0]?.textContent ?? this.review,
+      );
+    }
+    if (this.sortKey !== "prob") out.push(`sort ${this.sortKey}`);
+    return out;
+  }
+
   /**
    * Re-sync the facet selects with state restored from a link, and grey out
    * the review facet when there are no decisions to filter on.
@@ -2523,6 +2722,16 @@ export class TwigCaptureTab extends Tab {
   private renderFilters() {
     if (this.mitoSelect !== undefined) this.mitoSelect.value = this.mito;
     if (this.gapSelect !== undefined) this.gapSelect.value = this.gap;
+    if (this.largeSelect !== undefined) this.largeSelect.value = this.large;
+    if (this.proofreadSelect !== undefined) {
+      // No table to read (Aedes) or the read failed: the facet would filter
+      // on nothing, so show "any" and grey it out, as review does.
+      const usable =
+        proofreadTables(this.listDataset()).length > 0 && !this.proofreadFailed;
+      this.proofreadSelect.disabled = !usable;
+      this.proofreadSelect.value = usable ? this.proofreadFilter : "any";
+    }
+    this.renderFilterHead();
     for (const sync of this.boundControls) sync();
     if (this.reviewSelect !== undefined) {
       // With no decisions to filter on the filter is skipped (see
@@ -2910,6 +3119,7 @@ export class TwigCaptureTab extends Tab {
       }
       if (this.proofreadFor !== datastack) return; // switched meanwhile
       for (const [root, mark] of marks) this.proofread.set(root, mark);
+      this.proofreadVersion++;
       this.render();
     } catch (e) {
       // Once: a missing login or a refused table would otherwise retry on
@@ -4820,6 +5030,9 @@ export class TwigCaptureTab extends Tab {
         this.ranges,
         this.mito,
         this.gap,
+        this.large,
+        this.proofreadFilter,
+        this.proofreadFilter !== "any" ? this.proofreadVersion : 0,
         this.review,
         this.sortKey,
         this.score,
@@ -4869,6 +5082,9 @@ export class TwigCaptureTab extends Tab {
       const gap = c.gap_contact === true;
       if (this.gap === "hide" && gap) return false;
       if (this.gap === "only" && !gap) return false;
+      const large = isLargeMerge(c);
+      if (this.large === "hide" && large) return false;
+      if (this.large === "only" && !large) return false;
       // Review state. Skipped entirely when decisions are not enabled for
       // this layer: this.decisions is then empty by construction, and
       // filtering on it would hide every row while claiming they are all
@@ -4916,7 +5132,48 @@ export class TwigCaptureTab extends Tab {
       return (b.contact_voxels ?? 0) - (a.contact_voxels ?? 0);
     });
     // Orphan-first chains: each deeper row directly under its parent row.
-    return groupBranches(rows);
+    return groupBranches(this.proofreadFiltered(rows));
+  }
+
+  /** Count-line suffix while the proofread facet waits on marks. */
+  private proofreadNote(): string {
+    return this.proofreadUnknown > 0
+      ? `  ·  proofread status loading for ${this.proofreadUnknown}`
+      : "";
+  }
+
+  /**
+   * The proofread facet. Marks come from CAVE, so they are looked up here
+   * for the rows that pass everything else, top of the sorted list first,
+   * at most PROOFREAD_FILTER_LOOKUPS per pass (each landing batch re-renders
+   * and the next pass asks for more). A row not yet known stays under
+   * "hide" and is left out of "only"; proofreadUnknown counts them so the
+   * list can say it is still settling.
+   */
+  private proofreadFiltered(rows: TwigCandidate[]): TwigCandidate[] {
+    this.proofreadUnknown = 0;
+    const want = this.proofreadFilter;
+    if (
+      want === "any" ||
+      proofreadTables(this.listDataset()).length === 0 ||
+      this.proofreadFailed
+    ) {
+      return rows;
+    }
+    let asked = 0;
+    return rows.filter((c) => {
+      const root = c.target_segment_id;
+      let mark = this.proofread.get(root);
+      if (mark === undefined && asked < PROOFREAD_FILTER_LOOKUPS) {
+        if (!this.proofreadQueue.has(root)) asked++;
+        mark = this.proofreadMark(root, c.merge_source?.supervoxel_id);
+      }
+      if (mark === undefined) {
+        this.proofreadUnknown++;
+        return want === "hide";
+      }
+      return isKnownCell(mark) === (want === "only");
+    });
   }
 
   /** Rows whose deeper rows are dropped down, by rowKey. */
@@ -5108,7 +5365,8 @@ export class TwigCaptureTab extends Tab {
       const picked = this.activeStage() !== undefined;
       this.countEl.textContent =
         `${rows.length} of ${result.candidates.length} candidates` +
-        (picked ? `  ·  ${this.stagedPicks().length} staged` : "");
+        (picked ? `  ·  ${this.stagedPicks().length} staged` : "") +
+        this.proofreadNote();
     }
 
     if (this.checking !== undefined) {
@@ -5219,9 +5477,9 @@ export class TwigCaptureTab extends Tab {
     const folded = this.folded(rows);
     const shown = folded.slice(0, this.allShown);
     this.countEl.textContent =
-      folded.length > shown.length
+      (folded.length > shown.length
         ? `${shown.length} of ${rows.length} matching shown (${all.length} candidates)`
-        : `${rows.length} of ${all.length} candidates`;
+        : `${rows.length} of ${all.length} candidates`) + this.proofreadNote();
     for (const candidate of shown) {
       this.listEl.appendChild(this.makeRow(candidate));
     }
@@ -5483,7 +5741,9 @@ export class TwigCaptureTab extends Tab {
       const alt = document.createElement("span");
       alt.classList.add("neuroglancer-twig-capture-prob-alt");
       const l2 = candidate.pred_l2;
-      const why = candidate.l2_status ? ` (l2_status: ${candidate.l2_status})` : "";
+      const why = candidate.l2_status
+        ? ` (l2_status: ${candidate.l2_status})`
+        : "";
       if (this.score === "cnn") {
         alt.textContent = l2 == null ? "no L2" : `+L2 ${fmt(l2)}`;
         alt.title =
@@ -5491,7 +5751,8 @@ export class TwigCaptureTab extends Tab {
             ? `The L2 tree did not score this row${why}; the run used the CNN's ${fmt(cnnProb(candidate))}.`
             : `With L2 context: ${fmt(l2)}, the score the run decided on.`;
       } else {
-        alt.textContent = l2 == null ? "CNN only" : `CNN ${fmt(cnnProb(candidate))}`;
+        alt.textContent =
+          l2 == null ? "CNN only" : `CNN ${fmt(cnnProb(candidate))}`;
         alt.title =
           l2 == null
             ? `The L2 tree did not score this row${why}: the number is the CNN's.`
