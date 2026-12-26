@@ -25,8 +25,8 @@ describe("TwigCaptureState legacy links", () => {
     expect(restored({ mitoOnly: true }).mito).toBe("only");
   });
 
-  it("leaves mito=any when neither is set", () => {
-    expect(restored({ minProb: 0.9 }).mito).toBe("any");
+  it("falls back to the default (hide) when neither is set", () => {
+    expect(restored({ minProb: 0.9 }).mito).toBe("hide");
   });
 
   it("keeps the other legacy fields", () => {
@@ -65,7 +65,7 @@ describe("TwigCaptureState legacy links", () => {
 
   it("ignores junk rather than throwing", () => {
     // A restoreState that throws takes the whole viewer down, not one tab.
-    expect(restored({ mito: "nonsense", review: 7 }).mito).toBe("any");
+    expect(restored({ mito: "nonsense", review: 7 }).mito).toBe("hide");
     expect(restored({ mito: "nonsense", review: 7 }).review).toBe("none");
     expect(() => restored(null)).not.toThrow();
     expect(() => restored("a string")).not.toThrow();
@@ -141,7 +141,7 @@ describe("TwigCaptureState ranges", () => {
     const s = restored({ l2Min: 21, l2Max: 200, sitesMax: 1, emMin: 110 });
     expect(s.ranges).toEqual({
       l2: [21, 200],
-      syn: [null, null],
+      syn: [1, null],
       sites: [null, 1],
       contact: [null, null],
       em: [110, null],
@@ -154,6 +154,22 @@ describe("TwigCaptureState ranges", () => {
     });
     expect(new TwigCaptureState().toJSON()).toBeUndefined();
     expect(restored({ l2Min: "big" }).ranges.l2).toEqual([null, null]);
+  });
+
+  it("defaults to p >= 0.8, one synapse and hidden mito, and links say when cleared", () => {
+    const s = new TwigCaptureState();
+    expect([s.minProb, s.mito, s.ranges.syn]).toEqual([0.8, "hide", [1, null]]);
+    s.minProb = 0.75;
+    s.mito = "any";
+    s.ranges.syn = [null, null];
+    const json = s.toJSON()!;
+    expect(json).toEqual({ minProb: 0.75, mito: "any", synMin: null });
+    const t = restored(json);
+    expect([t.minProb, t.mito, t.ranges.syn]).toEqual([
+      0.75,
+      "any",
+      [null, null],
+    ]);
   });
 
   it("reads the older single-bound links", () => {

@@ -251,6 +251,20 @@ function copyRanges(r: Record<RangeKey, Range>): Record<RangeKey, Range> {
 }
 
 /**
+ * What a fresh tab filters on (2026-12-26): p at or above
+ * 0.8, at least one synapse on the candidate, likely mitochondria hidden.
+ * Links carry only what differs from these, so a link that clears one of
+ * them says so explicitly (synMin: null, mito: "any").
+ */
+export const DEFAULT_MIN_PROB = 0.8;
+export const DEFAULT_MITO = "hide";
+export function defaultRanges(): Record<RangeKey, Range> {
+  const out = emptyRanges();
+  out.syn = [1, null];
+  return out;
+}
+
+/**
  * Proofread marks the proofread facet asks for per list pass (see
  * proofreadFiltered): 4 batches of 500 per proofreading table.
  */
@@ -293,11 +307,11 @@ export class TwigCaptureState {
   catalogUrl = "";
   file = "";
   candidate = "";
-  minProb = 0.75;
+  minProb = DEFAULT_MIN_PROB;
   /** Upper bound on p; null = none. */
   maxProb: number | null = null;
   /** "any" | "hide" | "only" -- replaced the hideMito/mitoOnly pair. */
-  mito = "any";
+  mito = DEFAULT_MITO;
   /** "any" | "hide" | "only": rows found only through --contact_gap. */
   gap = "any";
   /** "any" | "hide" | "only": enclosure >= ORGANELLE_ENCLOSURE. */
@@ -321,7 +335,7 @@ export class TwigCaptureState {
   /** Twig Linkage: chains with at least this many links. */
   minHops = 1;
   /** Min-max ranges on candidate fields; null = no bound on that side. */
-  ranges: Record<RangeKey, Range> = emptyRanges();
+  ranges: Record<RangeKey, Range> = defaultRanges();
   /** SeaTable neuron filters: field -> value; absent means any. */
   neuron: NeuronFilters = {};
 
@@ -333,9 +347,9 @@ export class TwigCaptureState {
     if (this.catalogUrl) x.catalogUrl = this.catalogUrl;
     if (this.file) x.file = this.file;
     if (this.candidate) x.candidate = this.candidate;
-    if (this.minProb !== 0.75) x.minProb = this.minProb;
+    if (this.minProb !== DEFAULT_MIN_PROB) x.minProb = this.minProb;
     if (this.maxProb !== null) x.maxProb = this.maxProb;
-    if (this.mito !== "any") x.mito = this.mito;
+    if (this.mito !== DEFAULT_MITO) x.mito = this.mito;
     if (this.gap !== "any") x.gap = this.gap;
     if (this.organelle !== "any") x.organelle = this.organelle;
     if (this.large !== "any") x.large = this.large;
@@ -344,10 +358,12 @@ export class TwigCaptureState {
     if (this.sortKey !== "prob") x.sortKey = this.sortKey;
     if (this.score !== "l2") x.score = this.score;
     if (this.minHops !== 1) x.minHops = this.minHops;
+    const d = defaultRanges();
     for (const k of RANGE_KEYS) {
       const [lo, hi] = this.ranges[k];
-      if (lo !== null) x[`${k}Min`] = lo;
-      if (hi !== null) x[`${k}Max`] = hi;
+      // null is written when it clears a default bound (synMin: null).
+      if (lo !== d[k][0]) x[`${k}Min`] = lo;
+      if (hi !== d[k][1]) x[`${k}Max`] = hi;
     }
     if (hasNeuronFilters(this.neuron)) {
       const n: { [k: string]: string } = {};
@@ -382,7 +398,11 @@ export class TwigCaptureState {
     // those links are already pasted into chats and tickets. Read them, then
     // let the new key win if both somehow appear.
     this.mito =
-      o.hideMito === true ? "hide" : o.mitoOnly === true ? "only" : "any";
+      o.hideMito === true
+        ? "hide"
+        : o.mitoOnly === true
+          ? "only"
+          : DEFAULT_MITO;
     if (["any", "hide", "only"].includes(o.mito)) this.mito = o.mito;
     this.gap = ["hide", "only"].includes(o.gap) ? o.gap : "any";
     this.organelle = ["hide", "only"].includes(o.organelle)
@@ -411,9 +431,16 @@ export class TwigCaptureState {
       typeof o.minHops === "number" && o.minHops >= 1
         ? Math.round(o.minHops)
         : 1;
-    this.ranges = emptyRanges();
+    // An absent key is the default bound; a key present as null clears it.
+    const d = defaultRanges();
+    this.ranges = defaultRanges();
     for (const k of RANGE_KEYS) {
-      this.ranges[k] = [num(o[`${k}Min`]), num(o[`${k}Max`])];
+      const lo = `${k}Min`;
+      const hi = `${k}Max`;
+      this.ranges[k] = [
+        lo in o ? num(o[lo]) : d[k][0],
+        hi in o ? num(o[hi]) : d[k][1],
+      ];
     }
     // Links made on 2026-12-09 before ranges: one bound and its side.
     for (const k of ["l2", "syn"] as const) {
@@ -1220,9 +1247,9 @@ export class TwigCaptureTab extends Tab {
   private countEl = document.createElement("div");
 
   // filters
-  private minProb = 0.75;
+  private minProb = DEFAULT_MIN_PROB;
   private maxProb: number | null = null;
-  private mito = "any";
+  private mito = DEFAULT_MITO;
   private gap = "any";
   private large = "any";
   private organelle = "any";
@@ -1252,7 +1279,7 @@ export class TwigCaptureTab extends Tab {
    * run decided on), "cnn" = pred_local. The other is shown small beside it.
    */
   private score: "l2" | "cnn" = "l2";
-  private ranges: Record<RangeKey, Range> = emptyRanges();
+  private ranges: Record<RangeKey, Range> = defaultRanges();
   private boundControls: (() => void)[] = [];
 
   /**
@@ -5184,7 +5211,11 @@ export class TwigCaptureTab extends Tab {
       if (c._lite && !this.neuronPasses(c._root ?? "")) return false;
       for (const k of RANGE_KEYS) {
         const [lo, hi] = this.ranges[k];
-        if (!passesRange(rangeValue(c, k), lo, hi)) return false;
+        const v = rangeValue(c, k);
+        // The default synapse bound only applies where synapses were
+        // counted: FANC runs carry none, and it would hide every row there.
+        if (k === "syn" && v == null && lo === 1 && hi === null) continue;
+        if (!passesRange(v, lo, hi)) return false;
       }
       const mito = c.likely_mito === true;
       if (this.mito === "hide" && mito) return false;
